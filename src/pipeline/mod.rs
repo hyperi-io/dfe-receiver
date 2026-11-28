@@ -1126,7 +1126,7 @@ impl PipelineState {
             return outcome;
         };
         // A slow destination must not hold the answer past the sender's deadline.
-        let hold_ends = tokio::time::Instant::from_std(ticket.deadline());
+        let hold_ends = ticket.deadline();
         let dispatched = self.dispatch(payloads, target, ingest, Some(&ticket), &mut outcome);
         let Ok(usage) = tokio::time::timeout_at(hold_ends, dispatched).await else {
             // A send cut off here may still land: the resend is a duplicate, never a loss.

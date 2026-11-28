@@ -27,6 +27,9 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+// A build at the x86-64-v3 floor refuses an older CPU with a message instead of SIGILL.
+scalo::require_cpu_floor!();
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
