@@ -666,13 +666,14 @@ impl PipelineState {
         governor: Option<&scalo::SelfRegulationGovernor>,
         runtime_memory_guard: Option<Arc<MemoryGuard>>,
     ) -> Result<Self> {
-        Self::build(
+        // Boxed: the build future passes clippy's large_futures bound.
+        Box::pin(Self::build(
             shared_config,
             shutdown,
             governor,
             runtime_memory_guard,
             None,
-        )
+        ))
         .await
     }
 
@@ -1673,7 +1674,8 @@ impl PipelineState {
     /// published config both stay on the last good version. A destination
     /// whose sender fails to build is reported and skipped, not returned.
     pub async fn reload_config(&self, new_config: Config) -> Result<()> {
-        self.rebuild_components(&new_config).await?;
+        // Boxed: the rebuild future passes clippy's large_futures bound.
+        Box::pin(self.rebuild_components(&new_config)).await?;
 
         // Published only once the routes it describes are live.
         self.shared_config.update(new_config);
@@ -2325,13 +2327,14 @@ impl Orchestrator {
         runtime_memory_guard: Option<Arc<MemoryGuard>>,
     ) -> Result<Self> {
         let shared_config = SharedConfig::new(config);
-        let state = PipelineState::build(
+        // Boxed: the build future passes clippy's large_futures bound.
+        let state = Box::pin(PipelineState::build(
             shared_config.clone(),
             shutdown.clone(),
             governor,
             runtime_memory_guard,
             Some(Arc::clone(&metrics)),
-        )
+        ))
         .await?;
 
         Ok(Self {
