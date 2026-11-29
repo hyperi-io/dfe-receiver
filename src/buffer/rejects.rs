@@ -425,7 +425,7 @@ mod tests {
         tickets
             .admit(
                 1,
-                std::time::Instant::now() + std::time::Duration::from_secs(10),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(10),
             )
             .unwrap()
     }
