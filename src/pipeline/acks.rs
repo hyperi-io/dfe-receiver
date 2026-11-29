@@ -20,7 +20,7 @@
 //! scalo's [`Tickets`]. The pipeline's own pressure brake and memory lease stay
 //! in front of them.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use scalo::transport::AcknowledgementsConfig;
 use scalo::transport::ack::{
@@ -28,6 +28,7 @@ use scalo::transport::ack::{
 };
 use scalo::transport::grpc::hold_budget;
 use scalo::transport::hold::{HoldLadder, Rung};
+use tokio::time::Instant;
 
 /// The receiver's rung on scalo's hold ladder: it is the first hop.
 #[allow(clippy::expect_used)]
