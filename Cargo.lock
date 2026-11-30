@@ -4327,9 +4327,9 @@ dependencies = [
 
 [[package]]
 name = "scalo"
-version = "2.14.48"
+version = "2.14.52"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cd8d1e804b4a087ac0373cb3a650d355b6926fbb491c6b46e7823565f2bbc6c"
+checksum = "22c8c870f24464091ada50e7647259e261b9415a2bf4624c9dd14a518973a1a8"
 dependencies = [
  "aes-gcm",
  "aho-corasick",
