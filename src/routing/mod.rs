@@ -339,8 +339,8 @@ impl FieldSource for Record<'_> {
         }
     }
 
-    fn cel_value(&self, name: &str) -> Option<cel::Value> {
-        self.json.cel_value(name)
+    fn json(&self) -> Option<Cow<'_, [u8]>> {
+        self.json.json()
     }
 
     /// Another target's rows see a `_source` no row set only when the listener
@@ -352,22 +352,11 @@ impl FieldSource for Record<'_> {
             _ => self.json.lookup(path),
         }
     }
-
-    fn unassigned_target_cel(&self, name: &str) -> Option<cel::Value> {
-        match name {
-            SOURCE_FIELD if self.stamped => self.json.cel_value(name),
-            SOURCE_FIELD | ORG_FIELD => None,
-            _ => self.json.cel_value(name),
-        }
-    }
 }
 
-/// The text a lookup found, when it found non-empty text.
+/// The text a lookup found, when it found non-empty text: a string, boolean or number.
 fn text<'a>(found: &'a Lookup<'_>) -> Option<&'a str> {
-    match found {
-        Lookup::Text(text) if !text.is_empty() => Some(text.as_ref()),
-        _ => None,
-    }
+    found.text().filter(|text| !text.is_empty())
 }
 
 /// Router: the compiled rules, the bindings they are clamped to, and the
