@@ -1346,6 +1346,68 @@ mod tests {
         }
     }
 
+    /// A `when` on another target's rows sees neither the sender's `_org_id`
+    /// nor a `_source` the listener did not stamp, even with both left in the
+    /// bytes: each reads as absent. CEL's `has()` takes only a member, so a
+    /// `!=` probes presence. The control row reads its own target's field.
+    #[test]
+    fn a_when_on_another_targets_rows_sees_no_sender_org_or_source() {
+        // (row, the record, whether the row fires)
+        let cases = [
+            (
+                RuleConfig::new(
+                    "org-present",
+                    SOURCE_FIELD,
+                    SetAction::value("beta_secrets"),
+                )
+                .when(r#"_org_id != "nobody""#),
+                r#"{"_org_id":"beta","a":1}"#,
+                false,
+            ),
+            (
+                RuleConfig::new("org-absent", SOURCE_FIELD, SetAction::value("beta_secrets"))
+                    .when(r#"_org_id != "nobody""#),
+                r#"{"a":1}"#,
+                false,
+            ),
+            (
+                RuleConfig::new("org-equals", SOURCE_FIELD, SetAction::value("beta_secrets"))
+                    .when(r#"_org_id == "beta""#),
+                r#"{"_org_id":"beta","a":1}"#,
+                false,
+            ),
+            (
+                RuleConfig::new("source-present", ORG_FIELD, SetAction::value("acme-dev"))
+                    .when(r#"_source != "nobody""#),
+                r#"{"_source":"auth","a":1}"#,
+                false,
+            ),
+            (
+                RuleConfig::new("source-equals", ORG_FIELD, SetAction::value("acme-dev"))
+                    .when(r#"_source == "auth""#),
+                r#"{"_source":"auth","a":1}"#,
+                false,
+            ),
+            (
+                RuleConfig::new("own-source", SOURCE_FIELD, SetAction::value("seen"))
+                    .when(r#"_source != "nobody""#),
+                r#"{"_source":"auth","a":1}"#,
+                true,
+            ),
+        ];
+        for (row, record, fires) in cases {
+            let id = row.id.clone();
+            let mut config = with_bindings(config_with(vec![row]));
+            config.routing.source_org_id = SourceOrgId::Allow;
+            let r = router(&config);
+            let (_, value, org) = route(&r, &credential("acme-agents"), record);
+            assert_eq!(hits(&r, &id), u64::from(fires), "{id}");
+            let source = if fires { "seen" } else { "main" };
+            assert_eq!(value["_source"], source, "{id}");
+            assert_eq!(org, "acme", "{id}");
+        }
+    }
+
     #[test]
     fn under_allow_the_senders_org_goes_first_and_is_clamped() {
         let mut config = with_bindings(config_with(vec![equals(
