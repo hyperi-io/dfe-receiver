@@ -65,6 +65,8 @@ pub struct GelfFrameDecoder {
     /// An oversize message is being passed, and is already counted.
     passing: bool,
     discarded: u64,
+    /// Empty between reads, kept so a read allocates no event list.
+    events: Vec<StreamEvent<'static>>,
 }
 
 impl GelfFrameDecoder {
@@ -78,6 +80,7 @@ impl GelfFrameDecoder {
             pushed: 0,
             passing: false,
             discarded: 0,
+            events: Vec::new(),
         }
     }
 
@@ -88,10 +91,10 @@ impl GelfFrameDecoder {
 
     /// Frame one read, keeping each message as a slice of it.
     fn push(&mut self, read: &Bytes) {
-        let mut events = Vec::new();
+        let mut events: Vec<StreamEvent<'_>> = std::mem::take(&mut self.events);
         self.framer.push(read, &mut events);
         self.pushed += read.len() as u64;
-        for event in events {
+        for event in events.drain(..) {
             match event {
                 StreamEvent::Record(Cow::Borrowed(message)) => {
                     self.ready.push_back(read.slice_ref(message));
@@ -101,6 +104,12 @@ impl GelfFrameDecoder {
                 _ => {}
             }
         }
+        // Collecting the empty list in place keeps its allocation and drops
+        // its borrow of the read.
+        self.events = events
+            .into_iter()
+            .map(|_| unreachable!("invariant: the event list was drained above"))
+            .collect();
         // The framer holds nothing of a message it is passing, so every byte
         // pushed is taken while it is mid-frame.
         if !self.passing && self.framer.mid_frame() && self.framer.taken() == self.pushed {
