@@ -3,6 +3,13 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.15.73](https://github.com/hyperi-io/dfe-receiver/compare/v1.15.72...v1.15.73) (2026-12-01)
+
+### What's Changed
+* fix(docs): set the house diagram frontmatter and name caption elements by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/327
+* fix: rebuild on scalo 2.14.48 by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/329
+* fix: rebuild on scalo 2.14.52 by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/330
+
 ## [1.15.72](https://github.com/hyperi-io/dfe-receiver/compare/v1.15.71...v1.15.72) (2026-11-27)
 
 ### What's Changed
