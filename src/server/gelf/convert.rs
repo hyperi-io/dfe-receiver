@@ -13,23 +13,12 @@
 //! Custom fields (prefixed with `_`) are preserved as-is.
 
 use bytes::Bytes;
+use scalo::grippo::format::syslog::severity_word;
 
 use crate::error::{Error, Result};
 
 /// The `_source` this listener stamps on every record it builds.
 pub const SOURCE: &str = "gelf";
-
-/// Severity level names matching syslog levels 0-7.
-const SEVERITY_NAMES: [&str; 8] = [
-    "emergency",
-    "alert",
-    "critical",
-    "error",
-    "warning",
-    "notice",
-    "informational",
-    "debug",
-];
 
 /// Convert a raw GELF JSON message to pipeline-ready JSON bytes.
 ///
@@ -63,12 +52,15 @@ pub fn gelf_to_json(raw: &[u8]) -> Result<Bytes> {
     }
 
     // Map numeric level to severity name
-    if let Some(level) = obj.get("level").and_then(serde_json::Value::as_u64)
-        && let Some(name) = SEVERITY_NAMES.get(level as usize)
+    if let Some(name) = obj
+        .get("level")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|level| u8::try_from(level).ok())
+        .and_then(severity_word)
     {
         obj.insert(
             "severity".to_string(),
-            serde_json::Value::String((*name).to_string()),
+            serde_json::Value::String(name.to_string()),
         );
     }
 
@@ -140,14 +132,38 @@ mod tests {
         assert_eq!(json["_source"], "gelf");
     }
 
+    /// Every `level` names the severity the pre-swap table named, and one past
+    /// it, negative, fractional or not a number names none.
     #[test]
     fn test_severity_mapping() {
-        for level in 0u64..8 {
+        // The pre-swap oracle: the receiver's own table before grippo's.
+        const SEVERITY_NAMES: [&str; 8] = [
+            "emergency",
+            "alert",
+            "critical",
+            "error",
+            "warning",
+            "notice",
+            "informational",
+            "debug",
+        ];
+        let levels = (0u64..=300)
+            .map(|n| n.to_string())
+            .chain(["18446744073709551615", "-1", "6.0", "\"6\"", "null"].map(String::from));
+        for level in levels {
             let raw =
                 format!(r#"{{"version":"1.1","host":"h","short_message":"m","level":{level}}}"#);
             let result = gelf_to_json(raw.as_bytes()).unwrap();
             let json: serde_json::Value = serde_json::from_slice(&result).unwrap();
-            assert_eq!(json["severity"], SEVERITY_NAMES[level as usize]);
+            let want = level
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| SEVERITY_NAMES.get(n as usize));
+            assert_eq!(
+                json.get("severity").and_then(|s| s.as_str()),
+                want.copied(),
+                "{level}"
+            );
         }
     }
 

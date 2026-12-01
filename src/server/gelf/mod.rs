@@ -12,12 +12,17 @@
 //! Standard port: 12201
 
 pub mod convert;
+#[cfg(test)]
+mod oracle;
 
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
+use scalo::grippo::parse::{StreamConfig, StreamEvent, StreamFramer, StreamSplit};
 use scalo::tls::{ServerTls, ServerTlsOptions};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -45,27 +50,37 @@ const TRANSPORT: &str = "gelf";
 // Null-byte framing codec
 // ---------------------------------------------------------------------------
 
-/// GELF TCP framing decoder -- splits on null bytes (`\0`).
+/// GELF TCP framing decoder: grippo's NUL-delimited stream framer as a codec.
 ///
-/// A message over the size limit costs that message and never the connection:
-/// it is discarded up to its delimiter and counted for
-/// [`GelfFrameDecoder::take_discarded`].
+/// A message over the size limit costs that message and never the connection.
+/// It is counted for [`GelfFrameDecoder::take_discarded`] once it passes the
+/// limit, and an empty message between two delimiters is no message. Bytes
+/// with no delimiter after them when the stream ends are an error.
 pub struct GelfFrameDecoder {
-    max_length: usize,
-    discarding: bool,
+    framer: StreamFramer,
+    /// Messages from the last read not yet handed out.
+    ready: VecDeque<Bytes>,
+    /// Stream bytes handed to the framer.
+    pushed: u64,
+    /// An oversize message is being passed, and is already counted.
+    passing: bool,
     discarded: u64,
-    /// Bytes at the front of the buffer already searched for a delimiter, so
-    /// a message sent a byte at a time is searched once, not once per read.
-    scanned: usize,
+    /// Empty between reads, kept so a read allocates no event list.
+    events: Vec<StreamEvent<'static>>,
 }
 
 impl GelfFrameDecoder {
     pub fn new(max_length: usize) -> Self {
+        let mut config = StreamConfig::default();
+        config.split = StreamSplit::Nul;
+        config.max_bytes = max_length;
         Self {
-            max_length,
-            discarding: false,
+            framer: StreamFramer::new(config),
+            ready: VecDeque::new(),
+            pushed: 0,
+            passing: false,
             discarded: 0,
-            scanned: 0,
+            events: Vec::new(),
         }
     }
 
@@ -73,11 +88,48 @@ impl GelfFrameDecoder {
     pub fn take_discarded(&mut self) -> u64 {
         std::mem::take(&mut self.discarded)
     }
+
+    /// Frame one read, keeping each message as a slice of it.
+    fn push(&mut self, read: &Bytes) {
+        let mut events: Vec<StreamEvent<'_>> = std::mem::take(&mut self.events);
+        self.framer.push(read, &mut events);
+        self.pushed += read.len() as u64;
+        for event in events.drain(..) {
+            match event {
+                StreamEvent::Record(Cow::Borrowed(message)) => {
+                    self.ready.push_back(read.slice_ref(message));
+                }
+                StreamEvent::Record(Cow::Owned(message)) => self.ready.push_back(message.into()),
+                StreamEvent::Oversize { .. } => self.oversize_ended(),
+                _ => {}
+            }
+        }
+        // Collecting the empty list in place keeps its allocation and drops
+        // its borrow of the read.
+        self.events = events
+            .into_iter()
+            .map(|_| unreachable!("invariant: the event list was drained above"))
+            .collect();
+        // The framer holds nothing of a message it is passing, so every byte
+        // pushed is taken while it is mid-frame.
+        if !self.passing && self.framer.mid_frame() && self.framer.taken() == self.pushed {
+            self.passing = true;
+            self.discarded += 1;
+        }
+    }
+
+    fn oversize_ended(&mut self) {
+        if self.passing {
+            self.passing = false;
+        } else {
+            self.discarded += 1;
+        }
+    }
 }
 
 impl crate::server::frame_clock::Framing for GelfFrameDecoder {
     fn mid_frame(&self) -> bool {
-        self.discarding
+        self.framer.mid_frame()
     }
 }
 
@@ -89,42 +141,31 @@ impl Decoder for GelfFrameDecoder {
         &mut self,
         src: &mut BytesMut,
     ) -> std::result::Result<Option<Self::Item>, Self::Error> {
-        loop {
-            if self.discarding {
-                let Some(null_pos) = memchr::memchr(b'\0', src) else {
-                    src.clear();
-                    return Ok(None);
-                };
-                src.advance(null_pos + 1);
-                self.discarding = false;
-            }
+        if self.ready.is_empty() && !src.is_empty() {
+            self.push(&src.split().freeze());
+        }
+        Ok(self.ready.pop_front())
+    }
 
-            let from = self.scanned.min(src.len());
-            let found = memchr::memchr(b'\0', &src[from..]).map(|at| from + at);
-            self.scanned = 0;
-            match found {
-                // An empty message between two delimiters is skipped.
-                Some(0) => src.advance(1),
-                Some(null_pos) if null_pos <= self.max_length => {
-                    let frame = src.split_to(null_pos + 1).freeze();
-                    return Ok(Some(frame.slice(..null_pos)));
-                }
-                Some(null_pos) => {
-                    self.discarded += 1;
-                    src.advance(null_pos + 1);
-                }
-                None if src.len() > self.max_length => {
-                    self.discarded += 1;
-                    src.clear();
-                    self.discarding = true;
-                    return Ok(None);
-                }
-                None => {
-                    self.scanned = src.len();
-                    return Ok(None);
-                }
+    fn decode_eof(
+        &mut self,
+        src: &mut BytesMut,
+    ) -> std::result::Result<Option<Self::Item>, Self::Error> {
+        if let Some(message) = self.decode(src)? {
+            return Ok(Some(message));
+        }
+        let unended = self.framer.taken() < self.pushed;
+        let mut events = Vec::new();
+        self.framer.finish(&mut events);
+        for event in events {
+            if let StreamEvent::Oversize { .. } = event {
+                self.oversize_ended();
             }
         }
+        if unended {
+            return Err(io::Error::other("bytes remaining on stream"));
+        }
+        Ok(None)
     }
 }
 
@@ -420,9 +461,74 @@ mod tests {
         assert!(decoder.decode(&mut buf).unwrap().is_none());
     }
 
+    /// Messages read from `chunks` fed in order, then the end of the stream,
+    /// by a decoder of the GELF codec's shape, and whether the frame clock
+    /// would see part of a message held after each read.
+    #[derive(Debug, PartialEq)]
+    struct Read {
+        frames: Vec<Vec<u8>>,
+        discarded: Vec<u64>,
+        holding: Vec<bool>,
+        unended: bool,
+    }
+
+    fn read<D: Decoder<Item = Bytes, Error = io::Error>>(
+        mut decoder: D,
+        chunks: &[&[u8]],
+        discarded: impl Fn(&mut D) -> u64,
+        mid_frame: impl Fn(&D) -> bool,
+    ) -> Read {
+        let mut buf = BytesMut::new();
+        let mut got = Read {
+            frames: Vec::new(),
+            discarded: Vec::new(),
+            holding: Vec::new(),
+            unended: false,
+        };
+        for chunk in chunks {
+            buf.extend_from_slice(chunk);
+            while let Some(frame) = decoder.decode(&mut buf).unwrap() {
+                got.frames.push(frame.to_vec());
+            }
+            got.discarded.push(discarded(&mut decoder));
+            got.holding.push(!buf.is_empty() || mid_frame(&decoder));
+        }
+        loop {
+            match decoder.decode_eof(&mut buf) {
+                Ok(Some(frame)) => got.frames.push(frame.to_vec()),
+                Ok(None) => break,
+                Err(_) => {
+                    got.unended = true;
+                    break;
+                }
+            }
+        }
+        got.discarded.push(discarded(&mut decoder));
+        got
+    }
+
+    fn read_new(max: usize, chunks: &[&[u8]]) -> Read {
+        read(
+            GelfFrameDecoder::new(max),
+            chunks,
+            GelfFrameDecoder::take_discarded,
+            GelfFrameDecoder::mid_frame,
+        )
+    }
+
+    fn read_old(max: usize, chunks: &[&[u8]]) -> Read {
+        read(
+            oracle::GelfFrameDecoder::new(max),
+            chunks,
+            oracle::GelfFrameDecoder::take_discarded,
+            oracle::GelfFrameDecoder::mid_frame,
+        )
+    }
+
     /// An oversize message costs itself and nothing after it, whether its
-    /// delimiter arrives in the same read or several reads later. The decoder
-    /// says it is mid-frame while it discards, so the frame timeout keeps running.
+    /// delimiter arrives in the same read or several reads later. Part of a
+    /// message held, or one being discarded, keeps the frame timeout running.
+    /// Each case reads the same through the pre-swap decoder.
     #[test]
     fn an_oversize_message_is_discarded_and_counted() {
         struct Case {
@@ -430,7 +536,7 @@ mod tests {
             chunks: &'static [&'static [u8]],
             frames: &'static [&'static str],
             discarded: u64,
-            mid_frame: bool,
+            holding: bool,
         }
         let cases = [
             Case {
@@ -438,49 +544,49 @@ mod tests {
                 chunks: &[b"a\0this is too long\0b\0"],
                 frames: &["a", "b"],
                 discarded: 1,
-                mid_frame: false,
+                holding: false,
             },
             Case {
                 name: "oversize split across reads",
                 chunks: &[b"a\0this is too", b" long and still going", b" on\0b\0"],
                 frames: &["a", "b"],
                 discarded: 1,
-                mid_frame: false,
+                holding: false,
             },
             Case {
                 name: "oversize still arriving",
                 chunks: &[b"a\0this is too long", b" and no delimiter yet"],
                 frames: &["a"],
                 discarded: 1,
-                mid_frame: true,
+                holding: true,
             },
             Case {
                 name: "two oversize messages back to back",
                 chunks: &[b"this is too long\0and so is this\0b\0"],
                 frames: &["b"],
                 discarded: 2,
-                mid_frame: false,
+                holding: false,
             },
             Case {
                 name: "exactly the limit is kept",
                 chunks: &[b"0123456789\0"],
                 frames: &["0123456789"],
                 discarded: 0,
-                mid_frame: false,
+                holding: false,
             },
             Case {
                 name: "empty messages are skipped",
                 chunks: &[b"\0\0a\0", b"\0b\0"],
                 frames: &["a", "b"],
                 discarded: 0,
-                mid_frame: false,
+                holding: false,
             },
             Case {
                 name: "a partial message waits",
                 chunks: &[b"a\0par"],
                 frames: &["a"],
                 discarded: 0,
-                mid_frame: false,
+                holding: true,
             },
             Case {
                 name: "a message a byte at a time, then one past the limit",
@@ -490,7 +596,7 @@ mod tests {
                 ],
                 frames: &["abc", "d"],
                 discarded: 1,
-                mid_frame: false,
+                holding: false,
             },
         ];
         let mut failed = Vec::new();
@@ -504,19 +610,75 @@ mod tests {
                     frames.push(String::from_utf8_lossy(&frame).into_owned());
                 }
             }
-            let got = (frames, decoder.take_discarded(), decoder.mid_frame());
+            let holding = !buf.is_empty() || decoder.mid_frame();
+            let got = (frames, decoder.take_discarded(), holding);
             let want = (
                 case.frames
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>(),
                 case.discarded,
-                case.mid_frame,
+                case.holding,
             );
             if got != want {
                 failed.push(format!("{}: got {got:?}, want {want:?}", case.name));
             }
+            if read_new(10, case.chunks) != read_old(10, case.chunks) {
+                failed.push(format!("{}: differs from the pre-swap decoder", case.name));
+            }
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// The bytes after the last delimiter are an error at the end of the
+    /// stream, unless they are part of an oversize message being discarded.
+    #[test]
+    fn the_stream_ends_as_it_did() {
+        let cases: [(&str, &[&[u8]], bool); 4] = [
+            ("ends on a delimiter", &[b"a\0"], false),
+            ("ends inside a message", &[b"a\0par"], true),
+            ("ends on whitespace", &[b"a\0 \n"], true),
+            (
+                "ends inside an oversize message",
+                &[b"a\0this is far too long"],
+                false,
+            ),
+        ];
+        for (name, chunks, unended) in cases {
+            let got = read_new(10, chunks);
+            assert_eq!(got.unended, unended, "{name}");
+            assert_eq!(got, read_old(10, chunks), "{name}");
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(20_000))]
+
+        /// Any stream, cut into reads anywhere, gives the pre-swap decoder's
+        /// messages, discard counts, held state and end of stream after every read.
+        #[test]
+        fn every_stream_reads_as_the_pre_swap_decoder_read_it(
+            tokens in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    &b"\0"[..], b"\n", b" ", b"\t", b"\r", b"a", b"b", b"x", b"{", b"}", b"\xe9",
+                ]),
+                0..48,
+            ),
+            cuts in proptest::collection::vec(0usize..64, 0..8),
+            max in 1usize..12,
+        ) {
+            let data: Vec<u8> = tokens.concat();
+            let mut at: Vec<usize> = cuts.into_iter().map(|c| c.min(data.len())).collect();
+            at.push(data.len());
+            at.sort_unstable();
+            at.dedup();
+            let mut chunks = Vec::new();
+            let mut from = 0;
+            for end in at {
+                chunks.push(&data[from..end]);
+                from = end;
+            }
+            proptest::prop_assert_eq!(read_new(max, &chunks), read_old(max, &chunks));
+        }
     }
 }
