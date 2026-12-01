@@ -209,7 +209,8 @@ fn tier_a_dockerfile_builds_and_image_runs() {
     let tag = format!("dfe-receiver:e2e-{}", std::process::id());
 
     let build = docker_cmd(docker_config.path())
-        .args(["build", "--quiet", "-t", &tag, "-f"])
+        // Plain progress keeps each RUN step's output, so a failed apt step says why.
+        .args(["build", "--progress=plain", "-t", &tag, "-f"])
         .arg(&dockerfile_path)
         .arg(ctx)
         .output()
