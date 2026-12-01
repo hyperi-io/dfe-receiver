@@ -339,8 +339,8 @@ impl FieldSource for Record<'_> {
         }
     }
 
-    fn cel_value(&self, name: &str) -> Option<cel::Value> {
-        self.json.cel_value(name)
+    fn json(&self) -> Option<Cow<'_, [u8]>> {
+        self.json.json()
     }
 
     /// Another target's rows see a `_source` no row set only when the listener
@@ -352,22 +352,11 @@ impl FieldSource for Record<'_> {
             _ => self.json.lookup(path),
         }
     }
-
-    fn unassigned_target_cel(&self, name: &str) -> Option<cel::Value> {
-        match name {
-            SOURCE_FIELD if self.stamped => self.json.cel_value(name),
-            SOURCE_FIELD | ORG_FIELD => None,
-            _ => self.json.cel_value(name),
-        }
-    }
 }
 
-/// The text a lookup found, when it found non-empty text.
+/// The text a lookup found, when it found non-empty text: a string, boolean or number.
 fn text<'a>(found: &'a Lookup<'_>) -> Option<&'a str> {
-    match found {
-        Lookup::Text(text) if !text.is_empty() => Some(text.as_ref()),
-        _ => None,
-    }
+    found.text().filter(|text| !text.is_empty())
 }
 
 /// Router: the compiled rules, the bindings they are clamped to, and the
@@ -1354,6 +1343,68 @@ mod tests {
             let value: serde_json::Value = serde_json::from_slice(&routed.payload).unwrap();
             assert_eq!(routed.org, "acme", "{source_org_id:?}");
             assert_eq!(value["_source"], "main", "{source_org_id:?}");
+        }
+    }
+
+    /// A `when` on another target's rows sees neither the sender's `_org_id`
+    /// nor a `_source` the listener did not stamp, even with both left in the
+    /// bytes: each reads as absent. CEL's `has()` takes only a member, so a
+    /// `!=` probes presence. The control row reads its own target's field.
+    #[test]
+    fn a_when_on_another_targets_rows_sees_no_sender_org_or_source() {
+        // (row, the record, whether the row fires)
+        let cases = [
+            (
+                RuleConfig::new(
+                    "org-present",
+                    SOURCE_FIELD,
+                    SetAction::value("beta_secrets"),
+                )
+                .when(r#"_org_id != "nobody""#),
+                r#"{"_org_id":"beta","a":1}"#,
+                false,
+            ),
+            (
+                RuleConfig::new("org-absent", SOURCE_FIELD, SetAction::value("beta_secrets"))
+                    .when(r#"_org_id != "nobody""#),
+                r#"{"a":1}"#,
+                false,
+            ),
+            (
+                RuleConfig::new("org-equals", SOURCE_FIELD, SetAction::value("beta_secrets"))
+                    .when(r#"_org_id == "beta""#),
+                r#"{"_org_id":"beta","a":1}"#,
+                false,
+            ),
+            (
+                RuleConfig::new("source-present", ORG_FIELD, SetAction::value("acme-dev"))
+                    .when(r#"_source != "nobody""#),
+                r#"{"_source":"auth","a":1}"#,
+                false,
+            ),
+            (
+                RuleConfig::new("source-equals", ORG_FIELD, SetAction::value("acme-dev"))
+                    .when(r#"_source == "auth""#),
+                r#"{"_source":"auth","a":1}"#,
+                false,
+            ),
+            (
+                RuleConfig::new("own-source", SOURCE_FIELD, SetAction::value("seen"))
+                    .when(r#"_source != "nobody""#),
+                r#"{"_source":"auth","a":1}"#,
+                true,
+            ),
+        ];
+        for (row, record, fires) in cases {
+            let id = row.id.clone();
+            let mut config = with_bindings(config_with(vec![row]));
+            config.routing.source_org_id = SourceOrgId::Allow;
+            let r = router(&config);
+            let (_, value, org) = route(&r, &credential("acme-agents"), record);
+            assert_eq!(hits(&r, &id), u64::from(fires), "{id}");
+            let source = if fires { "seen" } else { "main" };
+            assert_eq!(value["_source"], source, "{id}");
+            assert_eq!(org, "acme", "{id}");
         }
     }
 
