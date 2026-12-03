@@ -22,6 +22,7 @@ use jiff::civil::DateTime;
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, ZonedDateTime};
 use rustc_hash::FxHashSet;
+use scalo::grippo::format::syslog::severity_name;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use syslog_loose::{ProcId, Protocol, StructuredElement, SyslogFacility, SyslogSeverity, Variant};
 
@@ -499,8 +500,8 @@ impl Serialize for Output<'_, '_> {
         if let Some(facility) = r.facility {
             map.serialize_entry("facility", facility.as_str())?;
         }
-        if let Some(severity) = r.severity {
-            map.serialize_entry("severity", severity.as_str())?;
+        if let Some(severity) = r.severity.and_then(|s| severity_name(s as u8)) {
+            map.serialize_entry("severity", severity)?;
         }
         if let Some(ts) = &r.timestamp {
             map.serialize_entry("timestamp", &Display(Rfc3339::zoned(ts)))?;
