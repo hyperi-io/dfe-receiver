@@ -322,6 +322,7 @@ enum Wiring {
         endpoint: String,
         deadline_ms: u64,
         confirms_delivery: bool,
+        tls: Option<scalo::tls_config::ClientTlsConfig>,
     },
     /// The memory transport's loader.
     Discard,
@@ -346,6 +347,7 @@ impl Wiring {
                         acks::next_hop_deadline_ms()
                     },
                     confirms_delivery: grpc.confirms_delivery,
+                    tls: grpc.tls.clone(),
                 }),
                 (None, Some(bus)) => Ok(Self::Bus {
                     topic: bus.topic.as_deref().map(Arc::from),
@@ -400,9 +402,10 @@ impl Destination {
             Wiring::Grpc {
                 endpoint,
                 deadline_ms,
+                tls,
                 ..
             } => {
-                let primary = GrpcSink::new(endpoint, Some(*deadline_ms)).await?;
+                let primary = GrpcSink::new(endpoint, Some(*deadline_ms), tls.clone()).await?;
                 let spool = claim_spool(spools, grpc_spool(name))?;
                 DestinationSink::Grpc(
                     Delivery::build(primary, None, &spool, settings, rejects.clone()).await,
@@ -4235,7 +4238,7 @@ mod tests {
         let totals = CounterTotals::default();
         let _recorder = metrics::set_default_local_recorder(&totals);
         // Port 1 on loopback refuses every connection.
-        let primary = GrpcSink::new("http://127.0.0.1:1", Some(1_000))
+        let primary = GrpcSink::new("http://127.0.0.1:1", Some(1_000), None)
             .await
             .unwrap();
         let held = || vec![Bytes::from(r#"{"a":1}"#), Bytes::from(r#"{"a":2}"#)];

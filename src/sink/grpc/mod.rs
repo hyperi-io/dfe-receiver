@@ -16,6 +16,7 @@ use std::sync::atomic::AtomicU64;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use scalo::tls_config::ClientTlsConfig;
 use scalo::transport::{GrpcConfig, GrpcTransport, Record, SendResult};
 use scalo::transport::{TransportBase, TransportSender};
 use tracing::{debug, error, info, warn};
@@ -33,11 +34,16 @@ pub const SEND_FAILURES_TOTAL: &str = "receiver_destination_send_failures_total"
 const FAILURE_LOG_INTERVAL_MS: u64 = 10_000;
 
 /// The client config a sink dials with; `None` keeps scalo's own deadline.
-fn client_config(endpoint: &str, send_timeout_ms: Option<u64>) -> GrpcConfig {
+fn client_config(
+    endpoint: &str,
+    send_timeout_ms: Option<u64>,
+    tls: Option<ClientTlsConfig>,
+) -> GrpcConfig {
     let mut config = GrpcConfig::client(endpoint);
     if let Some(timeout) = send_timeout_ms {
         config.send_timeout_ms = timeout;
     }
+    config.tls = tls;
     config
 }
 
@@ -95,9 +101,17 @@ impl GrpcSink {
     /// connection and then stops answering cannot hold a sender task forever;
     /// `None` keeps scalo's 30s default.
     ///
+    /// `tls` is scalo's client `tls` section for an `https://` endpoint, which
+    /// takes scalo's defaults without one. A section beside an `http://`
+    /// endpoint fails here.
+    ///
     /// Uses lazy connection -- does not fail until the first RPC.
-    pub async fn new(endpoint: &str, send_timeout_ms: Option<u64>) -> Result<Self> {
-        let config = client_config(endpoint, send_timeout_ms);
+    pub async fn new(
+        endpoint: &str,
+        send_timeout_ms: Option<u64>,
+        tls: Option<ClientTlsConfig>,
+    ) -> Result<Self> {
+        let config = client_config(endpoint, send_timeout_ms, tls);
         let transport = GrpcTransport::new(&config)
             .await
             .map_err(|e| Error::Transport(format!("gRPC sink init failed: {e}")))?;
@@ -105,6 +119,7 @@ impl GrpcSink {
         info!(
             endpoint = %endpoint,
             send_timeout_ms = config.send_timeout_ms,
+            tls_profile = config.tls.as_ref().map(|tls| tls.profile.as_str()),
             "gRPC loader sink initialised"
         );
 
@@ -253,21 +268,40 @@ mod tests {
     #[tokio::test]
     async fn test_grpc_sink_lazy_connect() {
         // Lazy connection -- init succeeds even with no server at the endpoint
-        let sink = GrpcSink::new("http://localhost:19999", None).await.unwrap();
+        let sink = GrpcSink::new("http://localhost:19999", None, None)
+            .await
+            .unwrap();
         assert!(sink.is_healthy());
     }
 
     #[test]
     fn a_configured_deadline_bounds_the_push_rpc() {
-        let config = client_config("http://loader:6000", Some(1_500));
+        let config = client_config("http://loader:6000", Some(1_500), None);
         assert_eq!(config.send_timeout_ms, 1_500);
     }
 
     #[test]
     fn no_configured_deadline_keeps_scalos_own() {
         let default = GrpcConfig::client("http://loader:6000").send_timeout_ms;
-        let config = client_config("http://loader:6000", None);
+        let config = client_config("http://loader:6000", None, None);
         assert_eq!(config.send_timeout_ms, default);
+        assert_eq!(config.tls, None);
+    }
+
+    /// The `tls` section reaches the client config, and an `https://` sink
+    /// builds with it.
+    #[tokio::test]
+    async fn a_tls_section_reaches_the_client_config() {
+        let tls = ClientTlsConfig {
+            profile: scalo::tls::CryptoProfile::Cnsa2,
+            ..ClientTlsConfig::default()
+        };
+        let config = client_config("https://loader:6000", None, Some(tls.clone()));
+        assert_eq!(config.tls.as_ref(), Some(&tls));
+
+        GrpcSink::new("https://localhost:19997", None, Some(tls))
+            .await
+            .expect("an https:// sink with a tls section builds");
     }
 
     /// Only the record itself can prove a refusal permanent: a destination's
@@ -304,7 +338,9 @@ mod tests {
     #[tokio::test]
     async fn a_record_over_the_message_size_limit_is_rejected() {
         let limit = GrpcConfig::client("http://127.0.0.1:1").max_message_size;
-        let sink = GrpcSink::new("http://127.0.0.1:1", None).await.unwrap();
+        let sink = GrpcSink::new("http://127.0.0.1:1", None, None)
+            .await
+            .unwrap();
 
         let result = sink.send("t", Bytes::from(vec![b'x'; limit + 1])).await;
 
@@ -316,7 +352,9 @@ mod tests {
     #[tokio::test]
     async fn a_record_the_batch_cannot_frame_is_refused_up_front() {
         let limit = GrpcConfig::client("http://127.0.0.1:1").max_message_size;
-        let sink = GrpcSink::new("http://127.0.0.1:1", None).await.unwrap();
+        let sink = GrpcSink::new("http://127.0.0.1:1", None, None)
+            .await
+            .unwrap();
 
         assert!(sink.refuses(&Bytes::from(vec![b'x'; limit])).is_some());
         assert!(sink.refuses(&Bytes::from_static(b"{}")).is_none());
@@ -334,7 +372,9 @@ mod tests {
                 .unwrap()
                 .block_on(async {
                     // Port 1 on loopback refuses every connection.
-                    let sink = GrpcSink::new("http://127.0.0.1:1", None).await.unwrap();
+                    let sink = GrpcSink::new("http://127.0.0.1:1", None, None)
+                        .await
+                        .unwrap();
                     let records = [Bytes::from_static(b"{}"), Bytes::from_static(b"{}")];
                     sink.send_batch("t", &records).await
                 })
@@ -356,7 +396,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_grpc_sink_send_fails_no_server() {
-        let sink = GrpcSink::new("http://localhost:19998", None).await.unwrap();
+        let sink = GrpcSink::new("http://localhost:19998", None, None)
+            .await
+            .unwrap();
         let payload = Bytes::from(r#"{"test": "data"}"#);
 
         // Send will fail (no server) -- error is expected

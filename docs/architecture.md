@@ -139,6 +139,8 @@ The receiver resolves no secret itself. scalo does, through `scalo::secrets::res
 
 Records land on Kafka by default. `transport: grpc` (or `DFE_RECEIVER_TRANSPORT=grpc`), the same key dfe-loader and dfe-archiver read, sends them to the loader's Push listener with no broker in between. Under it an unset `destinations.default` becomes `loader` and an unset `loader.transport` becomes `grpc`, and a config that points either at the bus refuses to start. dfe-infra's slim and mesh profiles set both keys themselves.
 
+A gRPC destination runs TLS when its endpoint is `https://`. `loader.grpc_tls` and a declared destination's `grpc.tls` take scalo's client `tls` section (`profile`, `trust`, `ca_paths`, `server_name`, in scalo-rs `docs/api/tls.md`), and `loader.grpc_tls` turns the derived loader endpoint to `https://{address}`. A section beside an `http://` endpoint fails the sink's build.
+
 The public door differs by how the receiver is installed.
 
 - In a DFE deployment the public door is `exposure.groups.ingest` (`dfe-infra/docs/ingest-edge.md`). A load balancer renders once its allow list names someone, so an empty list means no public door at all. `publicService` stays off, and is refused if switched on.

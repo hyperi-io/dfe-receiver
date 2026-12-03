@@ -436,6 +436,7 @@ properties:
       transport: kafka
       timeout_ms: 20000
       grpc_endpoint: null
+      grpc_tls: null
   buffer:
     description: Buffer and memory configuration.
     $ref: "#/$defs/BufferConfig"
@@ -2368,8 +2369,123 @@ $defs:
           `best_effort` in `pipeline_delivery_guarantee`. Delivery is unchanged.
         type: boolean
         default: true
+      tls:
+        description: |-
+          Client TLS for an `https://` endpoint: scalo's client `tls` section. An
+          `https://` endpoint with none takes scalo's defaults, and a section
+          beside an `http://` endpoint is refused when the sink is built.
+        anyOf:
+        - $ref: "#/$defs/ClientTlsConfig"
+        - type: "null"
+        default: null
     required:
     - endpoint
+  ClientTlsConfig:
+    description: |-
+      The `tls:` section every TLS client reads: a profile, a trust choice, CA
+      files, an optional client certificate, key pins, the name the server's
+      certificate is checked against, and the key share sent first.
+
+      A transport that cannot honour a key says so at config load: Kafka takes no
+      pin, server name or key share, and `platform` trust only on Windows.
+    type: object
+    properties:
+      profile:
+        description: |-
+          `strong` (default), `commercial` or `cnsa2`. Per-profile settings, such
+          as `allow_tls12`, live in the `tls.profiles` cascade section.
+        $ref: "#/$defs/CryptoProfile"
+        default: strong
+      trust:
+        description: "`native` (default), `platform` or `bundle`, as in [`TrustChoice`]."
+        $ref: "#/$defs/TrustChoice"
+        default: native
+      ca_paths:
+        description: |-
+          CA PEM files, trusted beside the OS store under `native` and
+          `platform`, and alone under `bundle`. One path or a list.
+        anyOf:
+        - type: string
+        - type: array
+          items:
+            type: string
+        default: []
+      client_cert_path:
+        description: Client certificate PEM for mutual TLS, with `client_key_path`.
+        type:
+        - string
+        - "null"
+        default: null
+      client_key_path:
+        description: |-
+          Client private key PEM for mutual TLS, with `client_cert_path`. May
+          name the same file when it holds both.
+        type:
+        - string
+        - "null"
+        default: null
+      pin_sha256:
+        description: |-
+          SHA-256 pins on the server's public key, as in [`SpkiPin`]. Once the
+          chain verifies, the key must match one. Empty checks no key.
+        type: array
+        items:
+          $ref: "#/$defs/SpkiPin"
+        default: []
+      server_name:
+        description: |-
+          The name checked against the server's certificate and sent as SNI.
+          Default the endpoint's host.
+        type:
+        - string
+        - "null"
+        default: null
+      key_share:
+        description: |-
+          `profile` (default) sends the profile's first group, a post-quantum
+          one. `classical` sends a classical share first.
+        $ref: "#/$defs/KeyShare"
+        default: profile
+    additionalProperties: false
+  TrustChoice:
+    description: |-
+      Which certificates a client accepts a server's certificate from.
+
+      Every choice trusts the CA files given beside it, and `bundle` trusts
+      nothing else.
+    oneOf:
+    - description: |-
+        The OS root store, read through `rustls-native-certs` and checked by
+        rustls.
+      type: string
+      const: native
+    - description: |-
+        The OS verifier, through `rustls-platform-verifier`, so Windows and
+        macOS apply their own policy and revocation checks.
+      type: string
+      const: platform
+    - description: "Only the CA files given: an exclusive pin, with no OS root trusted."
+      type: string
+      const: bundle
+  SpkiPin:
+    description: >-
+      SHA-256 of a server certificate's SubjectPublicKeyInfo, in base64 or 64 hex
+      digits.
+    type: string
+    pattern: ^([0-9A-Fa-f]{64}|[A-Za-z0-9+/]{43}=)$
+  KeyShare:
+    description: Which key share a client sends first.
+    oneOf:
+    - description: "The profile's order: a post-quantum group first where it has one."
+      type: string
+      const: profile
+    - description: |-
+        A classical group first, with the post-quantum groups listed but not
+        shared, for a receiver behind a middlebox that drops the larger
+        ClientHello. A server that prefers a post-quantum group asks for it in
+        a second round trip.
+      type: string
+      const: classical
   KafkaDestination:
     description: A bus destination.
     type: object
@@ -2513,45 +2629,6 @@ $defs:
           one. `classical` sends a classical share first.
         $ref: "#/$defs/KeyShare"
         default: profile
-  TrustChoice:
-    description: |-
-      Which certificates a client accepts a server's certificate from.
-
-      Every choice trusts the CA files given beside it, and `bundle` trusts
-      nothing else.
-    oneOf:
-    - description: |-
-        The OS root store, read through `rustls-native-certs` and checked by
-        rustls.
-      type: string
-      const: native
-    - description: |-
-        The OS verifier, through `rustls-platform-verifier`, so Windows and
-        macOS apply their own policy and revocation checks.
-      type: string
-      const: platform
-    - description: "Only the CA files given: an exclusive pin, with no OS root trusted."
-      type: string
-      const: bundle
-  SpkiPin:
-    description: >-
-      SHA-256 of a server certificate's SubjectPublicKeyInfo, in base64 or 64 hex
-      digits.
-    type: string
-    pattern: ^([0-9A-Fa-f]{64}|[A-Za-z0-9+/]{43}=)$
-  KeyShare:
-    description: Which key share a client sends first.
-    oneOf:
-    - description: "The profile's order: a post-quantum group first where it has one."
-      type: string
-      const: profile
-    - description: |-
-        A classical group first, with the post-quantum groups listed but not
-        shared, for a receiver behind a middlebox that drops the larger
-        ClientHello. A server that prefers a post-quantum group asks for it in
-        a second round trip.
-      type: string
-      const: classical
   LoaderConfig:
     description: dfe-loader connection configuration.
     type: object
@@ -2577,10 +2654,20 @@ $defs:
       grpc_endpoint:
         description: |-
           gRPC endpoint URI for loader (only used when transport = "grpc").
-          Defaults to http://{address} if not set.
+          Defaults to `https://{address}` when `grpc_tls` is set, else
+          `http://{address}`.
         type:
         - string
         - "null"
+        default: null
+      grpc_tls:
+        description: |-
+          Client TLS for the gRPC loader: scalo's client `tls` section. Set, the
+          derived endpoint is `https://`. A section beside an `http://`
+          `grpc_endpoint` is refused when the sink is built.
+        anyOf:
+        - $ref: "#/$defs/ClientTlsConfig"
+        - type: "null"
         default: null
   BufferConfig:
     description: |-
