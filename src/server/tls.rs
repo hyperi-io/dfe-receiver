@@ -14,13 +14,24 @@
 //! `file:`), re-reads them every `tls.refresh_interval_secs`, and runs the
 //! handshake. A rotated certificate is served from the next handshake on every
 //! listener built from it, with no restart.
+//!
+//! The listeners take TLS 1.2 senders on the `standard` profile unless the
+//! site's `tls.profiles.standard` says otherwise. The sinks the receiver dials
+//! read `tls.profiles` as it is, so they stay TLS 1.3 only by default.
 
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
+use scalo::crypto::{CryptoProfile, TlsProfiles};
 use scalo::tls::{ClientAuth, ServerTls, ServerTlsConfig, ServerTlsOptions};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_rustls::rustls::ProtocolVersion;
 use tokio_rustls::server::TlsStream;
-use tracing::debug;
+use tracing::{debug, info};
 
 use crate::config::{ConnectionsConfig, TlsConfig};
 use crate::error::{Error, Result};
@@ -84,6 +95,61 @@ pub fn grpc_options() -> ServerTlsOptions {
     }
 }
 
+/// The listeners' per-profile settings: `site`, with TLS 1.2 on for `standard`
+/// unless the site sets that profile itself. rsyslog on RHEL 7 and Windows
+/// Server 2016 and 2019 send TLS 1.2 only.
+fn listener_profiles(site: TlsProfiles, site_sets_standard: bool) -> TlsProfiles {
+    if site_sets_standard {
+        site
+    } else {
+        site.with_tls12(CryptoProfile::Standard, true)
+    }
+}
+
+/// Whether `cascade` sets `tls.profiles.standard`, or a retired name scalo
+/// reads as it.
+fn site_sets_standard(cascade: Option<&scalo::config::Config>) -> bool {
+    cascade.is_some_and(|cfg| {
+        ["standard", "strong", "commercial"]
+            .iter()
+            .any(|name| cfg.contains(&format!("tls.profiles.{name}")))
+    })
+}
+
+/// How often the TLS 1.2 line repeats for one sender address. scalo counts
+/// every TLS 1.2 handshake on `tls_tls12_handshakes_total`.
+const TLS12_LOG_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// Sender addresses the TLS 1.2 line remembers before it starts over.
+const TLS12_LOG_SENDERS: usize = 4096;
+
+/// Log a TLS 1.2 sender, once per [`TLS12_LOG_INTERVAL`] for each address.
+fn note_tls12(peer: SocketAddr, version: ProtocolVersion) {
+    static LAST: LazyLock<Mutex<HashMap<IpAddr, Instant>>> = LazyLock::new(Mutex::default);
+    let now = Instant::now();
+    let due = {
+        let mut last = LAST.lock();
+        if last.len() >= TLS12_LOG_SENDERS {
+            last.clear();
+        }
+        match last.get(&peer.ip()) {
+            Some(at) if now.duration_since(*at) < TLS12_LOG_INTERVAL => false,
+            _ => {
+                last.insert(peer.ip(), now);
+                true
+            }
+        }
+    };
+    if due {
+        info!(
+            peer = %peer,
+            tls_version = ?version,
+            "TLS 1.2 sender accepted. tls.profiles.standard.allow_tls12: false refuses it. \
+             Repeats from this address are logged once an hour"
+        );
+    }
+}
+
 /// Load a listener's `tls:` block, `None` when `tls.enabled` is off.
 ///
 /// The handshake timeout is `connections.tls_handshake_timeout_ms`. Call inside
@@ -130,6 +196,13 @@ pub async fn load_server_tls(
         handshake_timeout_ms: connections.tls_handshake_timeout_ms,
         ..ServerTlsConfig::default()
     };
+    let options = match options.profiles {
+        Some(_) => options,
+        None => options.with_profiles(listener_profiles(
+            TlsProfiles::from_cascade().map_err(Error::Config)?,
+            site_sets_standard(scalo::config::try_get()),
+        )),
+    };
     // Boxed for the reason `secrets::read` boxes: the AWS provider's future, awaited
     // inline, overflows rustc's layout query depth in every listener's async block.
     Box::pin(ServerTls::load_with(&config, options))
@@ -146,7 +219,7 @@ pub async fn load_server_tls(
 pub(crate) async fn handshake<IO>(
     tls: &ServerTls,
     io: IO,
-    peer: std::net::SocketAddr,
+    peer: SocketAddr,
     metrics: &Metrics,
 ) -> Option<TlsStream<IO>>
 where
@@ -155,6 +228,10 @@ where
     match tls.accept(io, Some(peer)).await {
         Ok(stream) => {
             debug!(peer = %peer, "TLS connection established");
+            if let Some(version @ ProtocolVersion::TLSv1_2) = stream.get_ref().1.protocol_version()
+            {
+                note_tls12(peer, version);
+            }
             Some(stream)
         }
         Err(_) => {
@@ -220,15 +297,15 @@ mod tests {
     }
 
     /// A listener on the shipped default takes TLS 1.2 senders (rsyslog on RHEL 7,
-    /// Windows Server 2016 and 2019) as well as TLS 1.3. `strong` takes 1.3 only,
-    /// which is why it is not the receiver's default.
+    /// Windows Server 2016 and 2019) and logs them, and takes TLS 1.3. A site
+    /// that sets `tls.profiles.standard.allow_tls12: false`, and `cnsa2`, take
+    /// 1.3 only.
     #[tokio::test]
-    async fn the_default_listener_takes_tls_1_3_senders_only() {
+    async fn a_listener_takes_tls_1_2_senders_unless_the_site_or_profile_refuses_them() {
         use std::sync::Arc;
 
         use rustls::pki_types::{CertificateDer, ServerName};
         use rustls::version::{TLS12, TLS13};
-        use scalo::crypto::CryptoProfile;
 
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
@@ -244,31 +321,66 @@ mod tests {
             .add(CertificateDer::from(cert.der().to_vec()))
             .unwrap();
 
+        // The site's own setting, as an operator writes it in the environment.
+        let forced = temp_env::with_var(
+            "DFE_RECEIVER_TLS__PROFILES__STANDARD__ALLOW_TLS12",
+            Some("false"),
+            || {
+                let cascade = scalo::config::Config::new(scalo::config::ConfigOptions {
+                    env_prefix: crate::config::ENV_PREFIX.to_string(),
+                    ..Default::default()
+                })
+                .unwrap();
+                listener_profiles(TlsProfiles::default(), site_sets_standard(Some(&cascade)))
+            },
+        );
         assert_eq!(TlsConfig::default().profile, CryptoProfile::Standard);
-        for (profile, version, served) in [
-            (TlsConfig::default().profile, &TLS12, false),
-            (TlsConfig::default().profile, &TLS13, true),
-            (CryptoProfile::Cnsa2, &TLS12, false),
+        let lines = crate::metrics::testing::capture_logs();
+        for (name, profile, site, version, served) in [
+            (
+                "default, TLS 1.2",
+                CryptoProfile::Standard,
+                None,
+                &TLS12,
+                true,
+            ),
+            (
+                "default, TLS 1.3",
+                CryptoProfile::Standard,
+                None,
+                &TLS13,
+                true,
+            ),
+            (
+                "site forces 1.3, TLS 1.2",
+                CryptoProfile::Standard,
+                Some(forced),
+                &TLS12,
+                false,
+            ),
+            ("cnsa2, TLS 1.2", CryptoProfile::Cnsa2, None, &TLS12, false),
         ] {
+            let seen = lines.text().len();
             let tls = TlsConfig {
                 profile,
                 cert_file: Some(cert_file.to_string_lossy().into_owned()),
                 key_file: Some(key_file.to_string_lossy().into_owned()),
                 ..enabled()
             };
-            let server = load_server_tls(
-                &tls,
-                &ConnectionsConfig::default(),
-                ServerTlsOptions::default(),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let options = site.map_or_else(ServerTlsOptions::default, |profiles| {
+                ServerTlsOptions::default().with_profiles(profiles)
+            });
+            let server = load_server_tls(&tls, &ConnectionsConfig::default(), options)
+                .await
+                .unwrap()
+                .unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let accept = tokio::spawn(async move {
                 let (stream, peer) = listener.accept().await.unwrap();
-                server.accept(stream, Some(peer)).await.is_ok()
+                handshake(&server, stream, peer, &Metrics::default())
+                    .await
+                    .is_some()
             });
 
             let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -281,16 +393,22 @@ mod tests {
             let connected = tokio_rustls::TlsConnector::from(Arc::new(client))
                 .connect(ServerName::try_from("localhost").unwrap(), stream)
                 .await;
-            let label = format!("{profile:?} over {:?}", version.version);
-            assert_eq!(connected.is_ok(), served, "{label}: client side");
+            assert_eq!(connected.is_ok(), served, "{name}: client side");
             if let Ok(stream) = connected {
                 assert_eq!(
                     stream.get_ref().1.protocol_version(),
                     Some(version.version),
-                    "{label}"
+                    "{name}"
                 );
             }
-            assert_eq!(accept.await.unwrap(), served, "{label}: server side");
+            assert_eq!(accept.await.unwrap(), served, "{name}: server side");
+            let log = lines.text().split_off(seen);
+            let logged = log.contains("TLS 1.2 sender accepted");
+            assert_eq!(logged, name == "default, TLS 1.2", "{name}: {log}");
+            if logged {
+                assert!(log.contains("127.0.0.1:"), "{name}: {log}");
+                assert!(log.contains("TLSv1_2"), "{name}: {log}");
+            }
         }
     }
 

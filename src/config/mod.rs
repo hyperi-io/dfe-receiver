@@ -1345,9 +1345,10 @@ pub struct TlsConfig {
     /// Enable TLS.
     pub enabled: bool,
 
-    /// The TLS profile: `standard` (default), `cnsa2` or `cnsa2-strict`. Each takes
-    /// TLS 1.3 senders only, unless `tls.profiles.standard.allow_tls12` is set. See
-    /// scalo's tls-profiles.md.
+    /// The TLS profile: `standard` (default), `cnsa2` or `cnsa2-strict`. On
+    /// `standard` a listener takes TLS 1.2 senders too, and logs each sender
+    /// address once an hour. `tls.profiles.standard.allow_tls12: false` makes it
+    /// TLS 1.3 only, as `cnsa2` and `cnsa2-strict` are. See scalo's tls-profiles.md.
     pub profile: CryptoProfile,
 
     /// Path to the PEM certificate chain, leaf first. Set this or `cert_secret`, not both.
