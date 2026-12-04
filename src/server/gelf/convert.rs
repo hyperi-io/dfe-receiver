@@ -13,7 +13,7 @@
 //! Custom fields (prefixed with `_`) are preserved as-is.
 
 use bytes::Bytes;
-use scalo::grippo::format::syslog::severity_word;
+use scalo::grippo::format::syslog::severity_name;
 
 use crate::error::{Error, Result};
 
@@ -51,12 +51,12 @@ pub fn gelf_to_json(raw: &[u8]) -> Result<Bytes> {
         obj.entry("message".to_string()).or_insert(short_msg);
     }
 
-    // Map numeric level to severity name
+    // The syslog listener's names, so one filter matches both.
     if let Some(name) = obj
         .get("level")
         .and_then(serde_json::Value::as_u64)
         .and_then(|level| u8::try_from(level).ok())
-        .and_then(severity_word)
+        .and_then(severity_name)
     {
         obj.insert(
             "severity".to_string(),
@@ -95,7 +95,7 @@ mod tests {
         assert_eq!(json["short_message"], "Test message");
         assert_eq!(json["message"], "Test message");
         assert_eq!(json["level"], 6);
-        assert_eq!(json["severity"], "informational");
+        assert_eq!(json["severity"], "info");
         assert_eq!(json["_source"], "gelf");
         assert_eq!(json["_user_id"], "123");
     }
@@ -132,20 +132,12 @@ mod tests {
         assert_eq!(json["_source"], "gelf");
     }
 
-    /// Every `level` names the severity the pre-swap table named, and one past
-    /// it, negative, fractional or not a number names none.
+    /// Every `level` names its RFC 5424 severity keyword, and one past 7,
+    /// negative, fractional or not a number names none.
     #[test]
     fn test_severity_mapping() {
-        // The pre-swap oracle: the receiver's own table before grippo's.
         const SEVERITY_NAMES: [&str; 8] = [
-            "emergency",
-            "alert",
-            "critical",
-            "error",
-            "warning",
-            "notice",
-            "informational",
-            "debug",
+            "emerg", "alert", "crit", "err", "warning", "notice", "info", "debug",
         ];
         let levels = (0u64..=300)
             .map(|n| n.to_string())
@@ -164,6 +156,25 @@ mod tests {
                 want.copied(),
                 "{level}"
             );
+        }
+    }
+
+    /// A GELF `level` and a syslog PRI severity at the same code write the same
+    /// `severity`, so one filter matches both listeners.
+    #[test]
+    fn gelf_and_syslog_name_a_severity_alike() {
+        use crate::config::RawCapture;
+        use crate::server::syslog::convert::syslog_to_json;
+
+        for code in 0u8..8 {
+            let gelf =
+                format!(r#"{{"version":"1.1","host":"h","short_message":"m","level":{code}}}"#);
+            let gelf: serde_json::Value =
+                serde_json::from_slice(&gelf_to_json(gelf.as_bytes()).unwrap()).unwrap();
+            let syslog = format!("<{}>Jan  1 00:00:00 host app: m", 8 + code);
+            let syslog: serde_json::Value =
+                serde_json::from_slice(&syslog_to_json(&syslog, RawCapture::OFF).unwrap()).unwrap();
+            assert_eq!(gelf["severity"], syslog["severity"], "code {code}");
         }
     }
 
