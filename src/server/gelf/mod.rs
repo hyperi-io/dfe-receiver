@@ -15,14 +15,13 @@ pub mod convert;
 #[cfg(test)]
 mod oracle;
 
-use std::borrow::Cow;
-use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
-use scalo::grippo::parse::{StreamConfig, StreamEvent, StreamFramer, StreamSplit};
+use scalo::grippo::io::{Scanner, Step};
+use scalo::grippo::parse::{StreamConfig, StreamSplit};
 use scalo::tls::{ServerTls, ServerTlsOptions};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -50,23 +49,15 @@ const TRANSPORT: &str = "gelf";
 // Null-byte framing codec
 // ---------------------------------------------------------------------------
 
-/// GELF TCP framing decoder: grippo's NUL-delimited stream framer as a codec.
+/// GELF TCP framing decoder: grippo's NUL-delimited stream scanner as a codec.
 ///
 /// A message over the size limit costs that message and never the connection.
 /// It is counted for [`GelfFrameDecoder::take_discarded`] once it passes the
 /// limit, and an empty message between two delimiters is no message. Bytes
 /// with no delimiter after them when the stream ends are an error.
 pub struct GelfFrameDecoder {
-    framer: StreamFramer,
-    /// Messages from the last read not yet handed out.
-    ready: VecDeque<Bytes>,
-    /// Stream bytes handed to the framer.
-    pushed: u64,
-    /// An oversize message is being passed, and is already counted.
-    passing: bool,
+    scanner: Scanner,
     discarded: u64,
-    /// Empty between reads, kept so a read allocates no event list.
-    events: Vec<StreamEvent<'static>>,
 }
 
 impl GelfFrameDecoder {
@@ -75,12 +66,8 @@ impl GelfFrameDecoder {
         config.split = StreamSplit::Nul;
         config.max_bytes = max_length;
         Self {
-            framer: StreamFramer::new(config),
-            ready: VecDeque::new(),
-            pushed: 0,
-            passing: false,
+            scanner: Scanner::new(&config),
             discarded: 0,
-            events: Vec::new(),
         }
     }
 
@@ -88,48 +75,11 @@ impl GelfFrameDecoder {
     pub fn take_discarded(&mut self) -> u64 {
         std::mem::take(&mut self.discarded)
     }
-
-    /// Frame one read, keeping each message as a slice of it.
-    fn push(&mut self, read: &Bytes) {
-        let mut events: Vec<StreamEvent<'_>> = std::mem::take(&mut self.events);
-        self.framer.push(read, &mut events);
-        self.pushed += read.len() as u64;
-        for event in events.drain(..) {
-            match event {
-                StreamEvent::Record(Cow::Borrowed(message)) => {
-                    self.ready.push_back(read.slice_ref(message));
-                }
-                StreamEvent::Record(Cow::Owned(message)) => self.ready.push_back(message.into()),
-                StreamEvent::Oversize { .. } => self.oversize_ended(),
-                _ => {}
-            }
-        }
-        // Collecting the empty list in place keeps its allocation and drops
-        // its borrow of the read.
-        self.events = events
-            .into_iter()
-            .map(|_| unreachable!("invariant: the event list was drained above"))
-            .collect();
-        // The framer holds nothing of a message it is passing, so every byte
-        // pushed is taken while it is mid-frame.
-        if !self.passing && self.framer.mid_frame() && self.framer.taken() == self.pushed {
-            self.passing = true;
-            self.discarded += 1;
-        }
-    }
-
-    fn oversize_ended(&mut self) {
-        if self.passing {
-            self.passing = false;
-        } else {
-            self.discarded += 1;
-        }
-    }
 }
 
 impl crate::server::frame_clock::Framing for GelfFrameDecoder {
     fn mid_frame(&self) -> bool {
-        self.framer.mid_frame()
+        self.scanner.discarding()
     }
 }
 
@@ -137,35 +87,24 @@ impl Decoder for GelfFrameDecoder {
     type Item = Bytes;
     type Error = io::Error;
 
+    /// The next message, as a slice of the read that held it. The default
+    /// `decode_eof` makes bytes left after the last delimiter an error.
     fn decode(
         &mut self,
         src: &mut BytesMut,
     ) -> std::result::Result<Option<Self::Item>, Self::Error> {
-        if self.ready.is_empty() && !src.is_empty() {
-            self.push(&src.split().freeze());
-        }
-        Ok(self.ready.pop_front())
-    }
-
-    fn decode_eof(
-        &mut self,
-        src: &mut BytesMut,
-    ) -> std::result::Result<Option<Self::Item>, Self::Error> {
-        if let Some(message) = self.decode(src)? {
-            return Ok(Some(message));
-        }
-        let unended = self.framer.taken() < self.pushed;
-        let mut events = Vec::new();
-        self.framer.finish(&mut events);
-        for event in events {
-            if let StreamEvent::Oversize { .. } = event {
-                self.oversize_ended();
+        loop {
+            let step = self.scanner.next(src, false);
+            if step == Step::Need {
+                return Ok(None);
+            }
+            let taken = src.split_to(step.consume(src)).freeze();
+            match step {
+                Step::Record { record, .. } => return Ok(Some(taken.slice(record))),
+                Step::Oversize { .. } => self.discarded += 1,
+                _ => {}
             }
         }
-        if unended {
-            return Err(io::Error::other("bytes remaining on stream"));
-        }
-        Ok(None)
     }
 }
 

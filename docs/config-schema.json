@@ -38,7 +38,7 @@
         },
         "tls": {
           "enabled": false,
-          "profile": "commercial",
+          "profile": "standard",
           "cert_file": null,
           "key_file": null,
           "ca_files": [],
@@ -72,7 +72,7 @@
         "bind_address": "0.0.0.0:6000",
         "tls": {
           "enabled": false,
-          "profile": "commercial",
+          "profile": "standard",
           "cert_file": null,
           "key_file": null,
           "ca_files": [],
@@ -109,7 +109,7 @@
         "mode": "hyperdx",
         "tls": {
           "enabled": false,
-          "profile": "commercial",
+          "profile": "standard",
           "cert_file": null,
           "key_file": null,
           "ca_files": [],
@@ -145,7 +145,7 @@
         "bind_address": "0.0.0.0:5044",
         "tls": {
           "enabled": false,
-          "profile": "commercial",
+          "profile": "standard",
           "cert_file": null,
           "key_file": null,
           "ca_files": [],
@@ -182,7 +182,7 @@
         "request_timeout_ms": 30000,
         "tls": {
           "enabled": false,
-          "profile": "commercial",
+          "profile": "standard",
           "cert_file": null,
           "key_file": null,
           "ca_files": [],
@@ -230,7 +230,7 @@
         "idle_timeout_ms": 600000,
         "tls": {
           "enabled": false,
-          "profile": "commercial",
+          "profile": "standard",
           "cert_file": null,
           "key_file": null,
           "ca_files": [],
@@ -270,7 +270,7 @@
         "request_timeout_ms": 30000,
         "tls": {
           "enabled": false,
-          "profile": "commercial",
+          "profile": "standard",
           "cert_file": null,
           "key_file": null,
           "ca_files": [],
@@ -305,7 +305,7 @@
         "max_message_size": 33554432,
         "tls": {
           "enabled": false,
-          "profile": "commercial",
+          "profile": "standard",
           "cert_file": null,
           "key_file": null,
           "ca_files": [],
@@ -330,7 +330,7 @@
         "max_message_size": 1048576,
         "tls": {
           "enabled": false,
-          "profile": "commercial",
+          "profile": "standard",
           "cert_file": null,
           "key_file": null,
           "ca_files": [],
@@ -398,7 +398,7 @@
         "request_timeout_ms": 30000,
         "tls": {
           "enabled": false,
-          "profile": "commercial",
+          "profile": "standard",
           "cert_file": null,
           "key_file": null,
           "ca_files": [],
@@ -487,7 +487,7 @@
         "sasl": null,
         "tls": {
           "enabled": false,
-          "profile": "strong",
+          "profile": "standard",
           "trust": "native",
           "ca_paths": [],
           "client_cert_path": null,
@@ -642,7 +642,7 @@
           "$ref": "#/$defs/TlsConfig",
           "default": {
             "enabled": false,
-            "profile": "commercial",
+            "profile": "standard",
             "cert_file": null,
             "key_file": null,
             "ca_files": [],
@@ -786,9 +786,9 @@
           "default": false
         },
         "profile": {
-          "description": "The TLS profile: `commercial` (default) takes TLS 1.3 and 1.2 senders,\n`strong` and `cnsa2` take TLS 1.3 only. See scalo's tls-profiles.md.",
+          "description": "The TLS profile: `standard` (default), `cnsa2` or `cnsa2-strict`. On\n`standard` a listener takes TLS 1.2 senders too, and logs each sender\naddress once an hour. `tls.profiles.standard.allow_tls12: false` makes it\nTLS 1.3 only, as `cnsa2` and `cnsa2-strict` are. See scalo's tls-profiles.md.",
           "$ref": "#/$defs/CryptoProfile",
-          "default": "commercial"
+          "default": "standard"
         },
         "cert_file": {
           "description": "Path to the PEM certificate chain, leaf first. Set this or `cert_secret`, not both.",
@@ -856,22 +856,22 @@
       }
     },
     "CryptoProfile": {
-      "description": "A named TLS profile. `strong` is the default.",
+      "description": "A named TLS profile. `standard` is the default.",
       "oneOf": [
         {
-          "description": "TLS 1.3 only unless the profile sets `allow_tls12`, AES-256-GCM,\nChaCha20 and AES-128-GCM, hybrid post-quantum key exchange first.",
+          "description": "TLS 1.3, and TLS 1.2 only with `allow_tls12`, AES-256-GCM, hybrid\npost-quantum key exchange first with a classical fallback.",
           "type": "string",
-          "const": "strong"
+          "const": "standard"
         },
         {
-          "description": "TLS 1.3 and 1.2, every ECDHE AEAD suite, hybrid post-quantum key\nexchange first: the cheapest profile that is still current.",
-          "type": "string",
-          "const": "commercial"
-        },
-        {
-          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then P-384, ECDSA P-384 and\nML-DSA-87 signatures. The CNSA 2.0 shape.",
+          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then SecP384r1MLKEM1024 then\nP-384, ECDSA P-384 and ML-DSA-87 signatures. The CNSA 2.0 shape.",
           "type": "string",
           "const": "cnsa2"
+        },
+        {
+          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 and ML-DSA-87 signatures, with\nno classical fallback. The CNSA 2.0 TLS 1.3 profile.",
+          "type": "string",
+          "const": "cnsa2-strict"
         }
       ]
     },
@@ -1002,7 +1002,7 @@
           "$ref": "#/$defs/TlsConfig",
           "default": {
             "enabled": false,
-            "profile": "commercial",
+            "profile": "standard",
             "cert_file": null,
             "key_file": null,
             "ca_files": [],
@@ -1073,7 +1073,7 @@
           "$ref": "#/$defs/TlsConfig",
           "default": {
             "enabled": false,
-            "profile": "commercial",
+            "profile": "standard",
             "cert_file": null,
             "key_file": null,
             "ca_files": [],
@@ -1141,7 +1141,7 @@
           "$ref": "#/$defs/TlsConfig",
           "default": {
             "enabled": false,
-            "profile": "commercial",
+            "profile": "standard",
             "cert_file": null,
             "key_file": null,
             "ca_files": [],
@@ -1214,7 +1214,7 @@
           "$ref": "#/$defs/TlsConfig",
           "default": {
             "enabled": false,
-            "profile": "commercial",
+            "profile": "standard",
             "cert_file": null,
             "key_file": null,
             "ca_files": [],
@@ -1385,7 +1385,7 @@
           "$ref": "#/$defs/TlsConfig",
           "default": {
             "enabled": false,
-            "profile": "commercial",
+            "profile": "standard",
             "cert_file": null,
             "key_file": null,
             "ca_files": [],
@@ -1469,7 +1469,7 @@
           "$ref": "#/$defs/TlsConfig",
           "default": {
             "enabled": false,
-            "profile": "commercial",
+            "profile": "standard",
             "cert_file": null,
             "key_file": null,
             "ca_files": [],
@@ -1530,7 +1530,7 @@
           "$ref": "#/$defs/TlsConfig",
           "default": {
             "enabled": false,
-            "profile": "commercial",
+            "profile": "standard",
             "cert_file": null,
             "key_file": null,
             "ca_files": [],
@@ -1581,7 +1581,7 @@
           "$ref": "#/$defs/TlsConfig",
           "default": {
             "enabled": false,
-            "profile": "commercial",
+            "profile": "standard",
             "cert_file": null,
             "key_file": null,
             "ca_files": [],
@@ -1937,7 +1937,7 @@
           "$ref": "#/$defs/TlsConfig",
           "default": {
             "enabled": false,
-            "profile": "commercial",
+            "profile": "standard",
             "cert_file": null,
             "key_file": null,
             "ca_files": [],
@@ -2586,9 +2586,9 @@
       "type": "object",
       "properties": {
         "profile": {
-          "description": "`strong` (default), `commercial` or `cnsa2`. Per-profile settings, such\nas `allow_tls12`, live in the `tls.profiles` cascade section.",
+          "description": "`standard` (default), `cnsa2` or `cnsa2-strict`. Per-profile\nsettings, such as `allow_tls12`, live in the `tls.profiles` cascade\nsection.",
           "$ref": "#/$defs/CryptoProfile",
-          "default": "strong"
+          "default": "standard"
         },
         "trust": {
           "description": "`native` (default), `platform` or `bundle`, as in [`TrustChoice`].",
@@ -2738,7 +2738,7 @@
           "$ref": "#/$defs/KafkaTlsConfig",
           "default": {
             "enabled": false,
-            "profile": "strong",
+            "profile": "standard",
             "trust": "native",
             "ca_paths": [],
             "client_cert_path": null,
@@ -2800,9 +2800,9 @@
           "default": false
         },
         "profile": {
-          "description": "`strong` (default), `commercial` or `cnsa2`. Per-profile settings, such\nas `allow_tls12`, live in the `tls.profiles` cascade section.",
+          "description": "`standard` (default), `cnsa2` or `cnsa2-strict`. Per-profile\nsettings, such as `allow_tls12`, live in the `tls.profiles` cascade\nsection.",
           "$ref": "#/$defs/CryptoProfile",
-          "default": "strong"
+          "default": "standard"
         },
         "trust": {
           "description": "`native` (default), `platform` or `bundle`, as in [`TrustChoice`].",

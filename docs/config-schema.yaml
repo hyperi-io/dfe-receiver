@@ -36,7 +36,7 @@ properties:
         http2_max_concurrent_streams: 200
       tls:
         enabled: false
-        profile: commercial
+        profile: standard
         cert_file: null
         key_file: null
         ca_files: []
@@ -64,7 +64,7 @@ properties:
       bind_address: 0.0.0.0:6000
       tls:
         enabled: false
-        profile: commercial
+        profile: standard
         cert_file: null
         key_file: null
         ca_files: []
@@ -95,7 +95,7 @@ properties:
       mode: hyperdx
       tls:
         enabled: false
-        profile: commercial
+        profile: standard
         cert_file: null
         key_file: null
         ca_files: []
@@ -125,7 +125,7 @@ properties:
       bind_address: 0.0.0.0:5044
       tls:
         enabled: false
-        profile: commercial
+        profile: standard
         cert_file: null
         key_file: null
         ca_files: []
@@ -156,7 +156,7 @@ properties:
       request_timeout_ms: 30000
       tls:
         enabled: false
-        profile: commercial
+        profile: standard
         cert_file: null
         key_file: null
         ca_files: []
@@ -197,7 +197,7 @@ properties:
       idle_timeout_ms: 600000
       tls:
         enabled: false
-        profile: commercial
+        profile: standard
         cert_file: null
         key_file: null
         ca_files: []
@@ -231,7 +231,7 @@ properties:
       request_timeout_ms: 30000
       tls:
         enabled: false
-        profile: commercial
+        profile: standard
         cert_file: null
         key_file: null
         ca_files: []
@@ -260,7 +260,7 @@ properties:
       max_message_size: 33554432
       tls:
         enabled: false
-        profile: commercial
+        profile: standard
         cert_file: null
         key_file: null
         ca_files: []
@@ -281,7 +281,7 @@ properties:
       max_message_size: 1048576
       tls:
         enabled: false
-        profile: commercial
+        profile: standard
         cert_file: null
         key_file: null
         ca_files: []
@@ -337,7 +337,7 @@ properties:
       request_timeout_ms: 30000
       tls:
         enabled: false
-        profile: commercial
+        profile: standard
         cert_file: null
         key_file: null
         ca_files: []
@@ -418,7 +418,7 @@ properties:
       sasl: null
       tls:
         enabled: false
-        profile: strong
+        profile: standard
         trust: native
         ca_paths: []
         client_cert_path: null
@@ -562,7 +562,7 @@ $defs:
         $ref: "#/$defs/TlsConfig"
         default:
           enabled: false
-          profile: commercial
+          profile: standard
           cert_file: null
           key_file: null
           ca_files: []
@@ -743,10 +743,12 @@ $defs:
         default: false
       profile:
         description: |-
-          The TLS profile: `commercial` (default) takes TLS 1.3 and 1.2 senders,
-          `strong` and `cnsa2` take TLS 1.3 only. See scalo's tls-profiles.md.
+          The TLS profile: `standard` (default), `cnsa2` or `cnsa2-strict`. On
+          `standard` a listener takes TLS 1.2 senders too, and logs each sender
+          address once an hour. `tls.profiles.standard.allow_tls12: false` makes it
+          TLS 1.3 only, as `cnsa2` and `cnsa2-strict` are. See scalo's tls-profiles.md.
         $ref: "#/$defs/CryptoProfile"
-        default: commercial
+        default: standard
       cert_file:
         description: >-
           Path to the PEM certificate chain, leaf first. Set this or `cert_secret`, not
@@ -809,23 +811,23 @@ $defs:
         minimum: 0
         default: null
   CryptoProfile:
-    description: A named TLS profile. `strong` is the default.
+    description: A named TLS profile. `standard` is the default.
     oneOf:
     - description: |-
-        TLS 1.3 only unless the profile sets `allow_tls12`, AES-256-GCM,
-        ChaCha20 and AES-128-GCM, hybrid post-quantum key exchange first.
+        TLS 1.3, and TLS 1.2 only with `allow_tls12`, AES-256-GCM, hybrid
+        post-quantum key exchange first with a classical fallback.
       type: string
-      const: strong
+      const: standard
     - description: |-
-        TLS 1.3 and 1.2, every ECDHE AEAD suite, hybrid post-quantum key
-        exchange first: the cheapest profile that is still current.
-      type: string
-      const: commercial
-    - description: |-
-        TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then P-384, ECDSA P-384 and
-        ML-DSA-87 signatures. The CNSA 2.0 shape.
+        TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then SecP384r1MLKEM1024 then
+        P-384, ECDSA P-384 and ML-DSA-87 signatures. The CNSA 2.0 shape.
       type: string
       const: cnsa2
+    - description: |-
+        TLS 1.3 only, AES-256-GCM, ML-KEM-1024 and ML-DSA-87 signatures, with
+        no classical fallback. The CNSA 2.0 TLS 1.3 profile.
+      type: string
+      const: cnsa2-strict
   AuthConfig:
     description: Authentication configuration.
     type: object
@@ -959,7 +961,7 @@ $defs:
         $ref: "#/$defs/TlsConfig"
         default:
           enabled: false
-          profile: commercial
+          profile: standard
           cert_file: null
           key_file: null
           ca_files: []
@@ -1023,7 +1025,7 @@ $defs:
         $ref: "#/$defs/TlsConfig"
         default:
           enabled: false
-          profile: commercial
+          profile: standard
           cert_file: null
           key_file: null
           ca_files: []
@@ -1089,7 +1091,7 @@ $defs:
         $ref: "#/$defs/TlsConfig"
         default:
           enabled: false
-          profile: commercial
+          profile: standard
           cert_file: null
           key_file: null
           ca_files: []
@@ -1157,7 +1159,7 @@ $defs:
         $ref: "#/$defs/TlsConfig"
         default:
           enabled: false
-          profile: commercial
+          profile: standard
           cert_file: null
           key_file: null
           ca_files: []
@@ -1318,7 +1320,7 @@ $defs:
         $ref: "#/$defs/TlsConfig"
         default:
           enabled: false
-          profile: commercial
+          profile: standard
           cert_file: null
           key_file: null
           ca_files: []
@@ -1397,7 +1399,7 @@ $defs:
         $ref: "#/$defs/TlsConfig"
         default:
           enabled: false
-          profile: commercial
+          profile: standard
           cert_file: null
           key_file: null
           ca_files: []
@@ -1457,7 +1459,7 @@ $defs:
         $ref: "#/$defs/TlsConfig"
         default:
           enabled: false
-          profile: commercial
+          profile: standard
           cert_file: null
           key_file: null
           ca_files: []
@@ -1513,7 +1515,7 @@ $defs:
         $ref: "#/$defs/TlsConfig"
         default:
           enabled: false
-          profile: commercial
+          profile: standard
           cert_file: null
           key_file: null
           ca_files: []
@@ -1816,7 +1818,7 @@ $defs:
         $ref: "#/$defs/TlsConfig"
         default:
           enabled: false
-          profile: commercial
+          profile: standard
           cert_file: null
           key_file: null
           ca_files: []
@@ -2392,10 +2394,11 @@ $defs:
     properties:
       profile:
         description: |-
-          `strong` (default), `commercial` or `cnsa2`. Per-profile settings, such
-          as `allow_tls12`, live in the `tls.profiles` cascade section.
+          `standard` (default), `cnsa2` or `cnsa2-strict`. Per-profile
+          settings, such as `allow_tls12`, live in the `tls.profiles` cascade
+          section.
         $ref: "#/$defs/CryptoProfile"
-        default: strong
+        default: standard
       trust:
         description: "`native` (default), `platform` or `bundle`, as in [`TrustChoice`]."
         $ref: "#/$defs/TrustChoice"
@@ -2523,7 +2526,7 @@ $defs:
         $ref: "#/$defs/KafkaTlsConfig"
         default:
           enabled: false
-          profile: strong
+          profile: standard
           trust: native
           ca_paths: []
           client_cert_path: null
@@ -2575,10 +2578,11 @@ $defs:
         default: false
       profile:
         description: |-
-          `strong` (default), `commercial` or `cnsa2`. Per-profile settings, such
-          as `allow_tls12`, live in the `tls.profiles` cascade section.
+          `standard` (default), `cnsa2` or `cnsa2-strict`. Per-profile
+          settings, such as `allow_tls12`, live in the `tls.profiles` cascade
+          section.
         $ref: "#/$defs/CryptoProfile"
-        default: strong
+        default: standard
       trust:
         description: "`native` (default), `platform` or `bundle`, as in [`TrustChoice`]."
         $ref: "#/$defs/TrustChoice"
