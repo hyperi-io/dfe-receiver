@@ -322,6 +322,7 @@ enum Wiring {
         endpoint: String,
         deadline_ms: u64,
         confirms_delivery: bool,
+        tls: Option<scalo::tls_config::ClientTlsConfig>,
     },
     /// The memory transport's loader.
     Discard,
@@ -346,6 +347,7 @@ impl Wiring {
                         acks::next_hop_deadline_ms()
                     },
                     confirms_delivery: grpc.confirms_delivery,
+                    tls: grpc.tls.clone(),
                 }),
                 (None, Some(bus)) => Ok(Self::Bus {
                     topic: bus.topic.as_deref().map(Arc::from),
@@ -400,9 +402,10 @@ impl Destination {
             Wiring::Grpc {
                 endpoint,
                 deadline_ms,
+                tls,
                 ..
             } => {
-                let primary = GrpcSink::new(endpoint, Some(*deadline_ms)).await?;
+                let primary = GrpcSink::new(endpoint, Some(*deadline_ms), tls.clone()).await?;
                 let spool = claim_spool(spools, grpc_spool(name))?;
                 DestinationSink::Grpc(
                     Delivery::build(primary, None, &spool, settings, rejects.clone()).await,
@@ -3548,13 +3551,13 @@ mod tests {
         let config = test_config();
         assert!(config.validation.dlq_on_invalid, "the default dead-letters");
         let metrics = Arc::new(Metrics::default());
-        let state = PipelineState::build(
+        let state = Box::pin(PipelineState::build(
             SharedConfig::new(config),
             CancellationToken::new(),
             None,
             None,
             Some(Arc::clone(&metrics)),
-        )
+        ))
         .await
         .unwrap();
 
@@ -3586,13 +3589,13 @@ mod tests {
     #[tokio::test]
     async fn a_record_that_is_not_an_object_is_refused_and_counted() {
         let metrics = Arc::new(Metrics::default());
-        let state = PipelineState::build(
+        let state = Box::pin(PipelineState::build(
             SharedConfig::new(test_config()),
             CancellationToken::new(),
             None,
             None,
             Some(Arc::clone(&metrics)),
-        )
+        ))
         .await
         .unwrap();
 
@@ -3634,13 +3637,13 @@ mod tests {
     async fn a_flood_of_refused_records_logs_one_line_per_reason_and_no_record_bytes() {
         const RECORDS: u64 = 5;
         let metrics = Arc::new(Metrics::default());
-        let state = PipelineState::build(
+        let state = Box::pin(PipelineState::build(
             SharedConfig::new(test_config()),
             CancellationToken::new(),
             None,
             None,
             Some(Arc::clone(&metrics)),
-        )
+        ))
         .await
         .unwrap();
         let lines = crate::metrics::testing::capture_logs();
@@ -4235,7 +4238,7 @@ mod tests {
         let totals = CounterTotals::default();
         let _recorder = metrics::set_default_local_recorder(&totals);
         // Port 1 on loopback refuses every connection.
-        let primary = GrpcSink::new("http://127.0.0.1:1", Some(1_000))
+        let primary = GrpcSink::new("http://127.0.0.1:1", Some(1_000), None)
             .await
             .unwrap();
         let held = || vec![Bytes::from(r#"{"a":1}"#), Bytes::from(r#"{"a":2}"#)];

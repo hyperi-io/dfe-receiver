@@ -327,6 +327,7 @@ impl Config {
             TRANSPORT_GRPC => DestinationSpec {
                 grpc: Some(GrpcDestination {
                     endpoint: self.loader.effective_grpc_endpoint(),
+                    tls: self.loader.grpc_tls.clone(),
                     ..GrpcDestination::default()
                 }),
                 kafka: None,
@@ -2785,6 +2786,12 @@ pub struct GrpcDestination {
     /// `best_effort` in `pipeline_delivery_guarantee`. Delivery is unchanged.
     #[serde(default = "default_true")]
     pub confirms_delivery: bool,
+
+    /// Client TLS for an `https://` endpoint: scalo's client `tls` section. An
+    /// `https://` endpoint with none takes scalo's defaults, and a section
+    /// beside an `http://` endpoint is refused when the sink is built.
+    #[serde(default)]
+    pub tls: Option<scalo::tls_config::ClientTlsConfig>,
 }
 
 impl Default for GrpcDestination {
@@ -2792,6 +2799,7 @@ impl Default for GrpcDestination {
         Self {
             endpoint: String::new(),
             confirms_delivery: true,
+            tls: None,
         }
     }
 }
@@ -2918,8 +2926,14 @@ pub struct LoaderConfig {
     pub timeout_ms: u64,
 
     /// gRPC endpoint URI for loader (only used when transport = "grpc").
-    /// Defaults to http://{address} if not set.
+    /// Defaults to `https://{address}` when `grpc_tls` is set, else
+    /// `http://{address}`.
     pub grpc_endpoint: Option<String>,
+
+    /// Client TLS for the gRPC loader: scalo's client `tls` section. Set, the
+    /// derived endpoint is `https://`. A section beside an `http://`
+    /// `grpc_endpoint` is refused when the sink is built.
+    pub grpc_tls: Option<scalo::tls_config::ClientTlsConfig>,
 }
 
 impl Default for LoaderConfig {
@@ -2929,6 +2943,7 @@ impl Default for LoaderConfig {
             transport: TRANSPORT_KAFKA.to_string(),
             timeout_ms: crate::pipeline::acks::next_hop_deadline_ms(),
             grpc_endpoint: None,
+            grpc_tls: None,
         }
     }
 }
@@ -2936,10 +2951,13 @@ impl Default for LoaderConfig {
 impl LoaderConfig {
     /// Returns the effective gRPC endpoint URI.
     ///
-    /// Uses `grpc_endpoint` if set, otherwise derives `http://{address}`.
+    /// Uses `grpc_endpoint` if set, otherwise derives `https://{address}` with
+    /// `grpc_tls` set and `http://{address}` without.
     pub fn effective_grpc_endpoint(&self) -> String {
         if let Some(ref ep) = self.grpc_endpoint {
             ep.clone()
+        } else if self.grpc_tls.is_some() {
+            format!("https://{}", self.address)
         } else {
             format!("http://{}", self.address)
         }
@@ -4668,6 +4686,51 @@ webhook:
         assert_eq!(
             config.loader.effective_grpc_endpoint(),
             "http://dfe-loader:6000"
+        );
+    }
+
+    /// `loader.grpc_tls` and a named destination's `grpc.tls` load from the
+    /// file and reach the resolved destinations, and `grpc_tls` turns the
+    /// derived loader endpoint to `https://`.
+    #[test]
+    fn grpc_tls_sections_reach_the_resolved_destinations() {
+        use scalo::tls::{CryptoProfile, TrustChoice};
+
+        let yaml = "loader:\n  transport: grpc\n  grpc_tls:\n    profile: cnsa2\n    \
+                    trust: bundle\n    ca_paths: /etc/tls/ca.crt\n\
+                    destinations:\n  default: [loader, archive]\n  archive:\n    \
+                    grpc:\n      endpoint: https://dfe-archiver:6000\n      tls:\n        \
+                    profile: cnsa2\n";
+        let config: Config =
+            scalo::yaml::from_str(yaml, "config.yaml", scalo::yaml::Profile::Config).unwrap();
+        let expected = scalo::tls_config::ClientTlsConfig {
+            profile: CryptoProfile::Cnsa2,
+            trust: TrustChoice::Bundle,
+            ca_paths: vec!["/etc/tls/ca.crt".into()],
+            ..scalo::tls_config::ClientTlsConfig::default()
+        };
+        assert_eq!(
+            config.loader.effective_grpc_endpoint(),
+            "https://dfe-loader:6000"
+        );
+
+        let resolved = config.resolved_destinations();
+        let loader = resolved.named[LOADER_DESTINATION].grpc.as_ref().unwrap();
+        assert_eq!(loader.endpoint, "https://dfe-loader:6000");
+        assert_eq!(loader.tls.as_ref(), Some(&expected));
+        let archive = resolved.named["archive"].grpc.as_ref().unwrap();
+        assert_eq!(archive.endpoint, "https://dfe-archiver:6000");
+        assert_eq!(
+            archive.tls.as_ref().map(|tls| tls.profile),
+            Some(CryptoProfile::Cnsa2)
+        );
+
+        let mut explicit = config.loader.clone();
+        explicit.grpc_endpoint = Some("https://loader.example:7000".into());
+        assert_eq!(
+            explicit.effective_grpc_endpoint(),
+            "https://loader.example:7000",
+            "an explicit endpoint wins"
         );
     }
 

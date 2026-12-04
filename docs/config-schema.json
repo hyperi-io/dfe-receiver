@@ -508,7 +508,8 @@
         "address": "dfe-loader:6000",
         "transport": "kafka",
         "timeout_ms": 20000,
-        "grpc_endpoint": null
+        "grpc_endpoint": null,
+        "grpc_tls": null
       }
     },
     "buffer": {
@@ -2562,10 +2563,131 @@
           "description": "Whether the listener answers a push only once its records are durable.\nSet false for one that answers on receipt, as the archiver's direct\nlistener does: every listener whose records can reach it then reports\n`best_effort` in `pipeline_delivery_guarantee`. Delivery is unchanged.",
           "type": "boolean",
           "default": true
+        },
+        "tls": {
+          "description": "Client TLS for an `https://` endpoint: scalo's client `tls` section. An\n`https://` endpoint with none takes scalo's defaults, and a section\nbeside an `http://` endpoint is refused when the sink is built.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientTlsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
         "endpoint"
+      ]
+    },
+    "ClientTlsConfig": {
+      "description": "The `tls:` section every TLS client reads: a profile, a trust choice, CA\nfiles, an optional client certificate, key pins, the name the server's\ncertificate is checked against, and the key share sent first.\n\nA transport that cannot honour a key says so at config load: Kafka takes no\npin, server name or key share, and `platform` trust only on Windows.",
+      "type": "object",
+      "properties": {
+        "profile": {
+          "description": "`strong` (default), `commercial` or `cnsa2`. Per-profile settings, such\nas `allow_tls12`, live in the `tls.profiles` cascade section.",
+          "$ref": "#/$defs/CryptoProfile",
+          "default": "strong"
+        },
+        "trust": {
+          "description": "`native` (default), `platform` or `bundle`, as in [`TrustChoice`].",
+          "$ref": "#/$defs/TrustChoice",
+          "default": "native"
+        },
+        "ca_paths": {
+          "description": "CA PEM files, trusted beside the OS store under `native` and\n`platform`, and alone under `bundle`. One path or a list.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "default": []
+        },
+        "client_cert_path": {
+          "description": "Client certificate PEM for mutual TLS, with `client_key_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "client_key_path": {
+          "description": "Client private key PEM for mutual TLS, with `client_cert_path`. May\nname the same file when it holds both.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "pin_sha256": {
+          "description": "SHA-256 pins on the server's public key, as in [`SpkiPin`]. Once the\nchain verifies, the key must match one. Empty checks no key.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SpkiPin"
+          },
+          "default": []
+        },
+        "server_name": {
+          "description": "The name checked against the server's certificate and sent as SNI.\nDefault the endpoint's host.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_share": {
+          "description": "`profile` (default) sends the profile's first group, a post-quantum\none. `classical` sends a classical share first.",
+          "$ref": "#/$defs/KeyShare",
+          "default": "profile"
+        }
+      },
+      "additionalProperties": false
+    },
+    "TrustChoice": {
+      "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
+      "oneOf": [
+        {
+          "description": "The OS root store, read through `rustls-native-certs` and checked by\nrustls.",
+          "type": "string",
+          "const": "native"
+        },
+        {
+          "description": "The OS verifier, through `rustls-platform-verifier`, so Windows and\nmacOS apply their own policy and revocation checks.",
+          "type": "string",
+          "const": "platform"
+        },
+        {
+          "description": "Only the CA files given: an exclusive pin, with no OS root trusted.",
+          "type": "string",
+          "const": "bundle"
+        }
+      ]
+    },
+    "SpkiPin": {
+      "description": "SHA-256 of a server certificate's SubjectPublicKeyInfo, in base64 or 64 hex digits.",
+      "type": "string",
+      "pattern": "^([0-9A-Fa-f]{64}|[A-Za-z0-9+/]{43}=)$"
+    },
+    "KeyShare": {
+      "description": "Which key share a client sends first.",
+      "oneOf": [
+        {
+          "description": "The profile's order: a post-quantum group first where it has one.",
+          "type": "string",
+          "const": "profile"
+        },
+        {
+          "description": "A classical group first, with the post-quantum groups listed but not\nshared, for a receiver behind a middlebox that drops the larger\nClientHello. A server that prefers a post-quantum group asks for it in\na second round trip.",
+          "type": "string",
+          "const": "classical"
+        }
       ]
     },
     "KafkaDestination": {
@@ -2741,46 +2863,6 @@
         }
       }
     },
-    "TrustChoice": {
-      "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
-      "oneOf": [
-        {
-          "description": "The OS root store, read through `rustls-native-certs` and checked by\nrustls.",
-          "type": "string",
-          "const": "native"
-        },
-        {
-          "description": "The OS verifier, through `rustls-platform-verifier`, so Windows and\nmacOS apply their own policy and revocation checks.",
-          "type": "string",
-          "const": "platform"
-        },
-        {
-          "description": "Only the CA files given: an exclusive pin, with no OS root trusted.",
-          "type": "string",
-          "const": "bundle"
-        }
-      ]
-    },
-    "SpkiPin": {
-      "description": "SHA-256 of a server certificate's SubjectPublicKeyInfo, in base64 or 64 hex digits.",
-      "type": "string",
-      "pattern": "^([0-9A-Fa-f]{64}|[A-Za-z0-9+/]{43}=)$"
-    },
-    "KeyShare": {
-      "description": "Which key share a client sends first.",
-      "oneOf": [
-        {
-          "description": "The profile's order: a post-quantum group first where it has one.",
-          "type": "string",
-          "const": "profile"
-        },
-        {
-          "description": "A classical group first, with the post-quantum groups listed but not\nshared, for a receiver behind a middlebox that drops the larger\nClientHello. A server that prefers a post-quantum group asks for it in\na second round trip.",
-          "type": "string",
-          "const": "classical"
-        }
-      ]
-    },
     "LoaderConfig": {
       "description": "dfe-loader connection configuration.",
       "type": "object",
@@ -2803,10 +2885,22 @@
           "default": 20000
         },
         "grpc_endpoint": {
-          "description": "gRPC endpoint URI for loader (only used when transport = \"grpc\").\nDefaults to http://{address} if not set.",
+          "description": "gRPC endpoint URI for loader (only used when transport = \"grpc\").\nDefaults to `https://{address}` when `grpc_tls` is set, else\n`http://{address}`.",
           "type": [
             "string",
             "null"
+          ],
+          "default": null
+        },
+        "grpc_tls": {
+          "description": "Client TLS for the gRPC loader: scalo's client `tls` section. Set, the\nderived endpoint is `https://`. A section beside an `http://`\n`grpc_endpoint` is refused when the sink is built.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientTlsConfig"
+            },
+            {
+              "type": "null"
+            }
           ],
           "default": null
         }

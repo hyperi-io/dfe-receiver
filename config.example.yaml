@@ -554,6 +554,11 @@ destinations:
   #     # Its direct listener answers on receipt, so a listener whose records
   #     # can reach it reports best_effort in pipeline_delivery_guarantee.
   #     confirms_delivery: false
+  #     # scalo's client tls section, for an https:// endpoint only.
+  #     # tls:
+  #     #   profile: cnsa2
+  #     #   trust: bundle
+  #     #   ca_paths: ["/etc/tls/ca.crt"]
   # audit_bus:
   #   kafka:
   #     topic: "audit_land"     # unset = the record's own source topic
@@ -595,7 +600,12 @@ loader:
   # cannot hold a sender task open. Under the 25s hold, so a held answer
   # settles before its sender gives up.
   timeout_ms: 20000
-  # grpc_endpoint: "http://dfe-loader:6000"  # when transport=grpc (defaults to http://{address})
+  # grpc_endpoint: "http://dfe-loader:6000"  # when transport=grpc (defaults to http://{address}, https:// with grpc_tls)
+  # scalo's client tls section for the gRPC loader.
+  # grpc_tls:
+  #   profile: cnsa2
+  #   trust: bundle
+  #   ca_paths: ["/etc/tls/ca.crt"]
 
 # The in-memory queue a destination holds records in while its sink is down.
 # These bound that queue only. The 503 on process memory pressure comes from
