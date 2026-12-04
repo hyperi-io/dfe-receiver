@@ -1345,8 +1345,9 @@ pub struct TlsConfig {
     /// Enable TLS.
     pub enabled: bool,
 
-    /// The TLS profile: `commercial` (default) takes TLS 1.3 and 1.2 senders,
-    /// `strong` and `cnsa2` take TLS 1.3 only. See scalo's tls-profiles.md.
+    /// The TLS profile: `standard` (default), `cnsa2` or `cnsa2-strict`. Each takes
+    /// TLS 1.3 senders only, unless `tls.profiles.standard.allow_tls12` is set. See
+    /// scalo's tls-profiles.md.
     pub profile: CryptoProfile,
 
     /// Path to the PEM certificate chain, leaf first. Set this or `cert_secret`, not both.
@@ -1389,7 +1390,7 @@ impl Default for TlsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            profile: CryptoProfile::Commercial,
+            profile: CryptoProfile::Standard,
             cert_file: None,
             key_file: None,
             ca_files: Vec::new(),

@@ -223,7 +223,7 @@ mod tests {
     /// Windows Server 2016 and 2019) as well as TLS 1.3. `strong` takes 1.3 only,
     /// which is why it is not the receiver's default.
     #[tokio::test]
-    async fn the_default_listener_takes_tls_1_2_and_1_3_senders() {
+    async fn the_default_listener_takes_tls_1_3_senders_only() {
         use std::sync::Arc;
 
         use rustls::pki_types::{CertificateDer, ServerName};
@@ -244,11 +244,11 @@ mod tests {
             .add(CertificateDer::from(cert.der().to_vec()))
             .unwrap();
 
-        assert_eq!(TlsConfig::default().profile, CryptoProfile::Commercial);
+        assert_eq!(TlsConfig::default().profile, CryptoProfile::Standard);
         for (profile, version, served) in [
-            (TlsConfig::default().profile, &TLS12, true),
+            (TlsConfig::default().profile, &TLS12, false),
             (TlsConfig::default().profile, &TLS13, true),
-            (CryptoProfile::Strong, &TLS12, false),
+            (CryptoProfile::Cnsa2, &TLS12, false),
         ] {
             let tls = TlsConfig {
                 profile,
