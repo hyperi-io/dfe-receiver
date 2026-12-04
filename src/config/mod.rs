@@ -229,7 +229,6 @@ impl Config {
     /// 4. Config file (YAML)
     /// 5. Hard-coded defaults
     pub fn load(config_path: Option<&str>) -> Result<Self> {
-        // If an explicit config file is provided, load it directly
         if let Some(path) = config_path {
             return Self::load_from_file(path);
         }
@@ -252,7 +251,7 @@ impl Config {
             .unmarshal()
             .map_err(|e| Error::Config(format!("invalid config: {e}")))?;
 
-        // A cascade load has no file path to reload from.
+        // Only `load_from_file` names a file to reload from.
         config.config_path = None;
 
         // Apply flat env var overrides (DFE_RECEIVER_*)
@@ -263,17 +262,15 @@ impl Config {
         Ok(config)
     }
 
-    /// Load configuration from a YAML file directly (for backwards compatibility).
+    /// Load configuration from a YAML file as the settings layer of scalo's
+    /// cascade, so nested (`DFE_RECEIVER_LOADER__TRANSPORT`) and flat env
+    /// overrides both reach its fields.
     pub fn load_from_file(path: &str) -> Result<Self> {
-        // One read for both parses, so a file replaced mid-reload cannot pair one version's keys with another's values.
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| Error::Config(format!("failed to read config file '{path}': {e}")))?;
-        let mut config: Config = scalo::yaml::from_str(&text, path, scalo::yaml::Profile::Config)?;
-        let keys: TransportKeys = scalo::yaml::from_str(&text, path, scalo::yaml::Profile::Config)?;
+        // Built per call, so a reload rereads the file and the config and its transport keys share one read.
+        let loaded = config::load_typed_cascade::<Self>(Some(path), ENV_PREFIX, None)
+            .map_err(|e| Error::Config(format!("invalid config file '{path}': {e}")))?;
+        let mut config = Self::from_cascade(&loaded.cascade)?;
         config.config_path = Some(path.to_string());
-        config.apply_flat_env(ENV_PREFIX);
-        config.normalize();
-        config.apply_transport(&keys);
         Ok(config)
     }
 
@@ -5618,6 +5615,40 @@ scaling:
         assert!(!names.contains(&"lag"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A nested env var reaches its field beside a `--config` file, over what
+    /// the file sets and where the file sets nothing.
+    #[test]
+    fn nested_env_reaches_a_field_under_a_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        std::fs::write(
+            &file,
+            "kafka:\n  brokers: [kafka:9093]\n  tls:\n    enabled: true\n    trust: bundle\n    \
+             client_cert_path: /file/client.pem\n",
+        )
+        .unwrap();
+        temp_env::with_vars(
+            [
+                ("DFE_RECEIVER_KAFKA__TLS__CA_PATHS", Some("/env/ca.pem")),
+                (
+                    "DFE_RECEIVER_KAFKA__TLS__CLIENT_CERT_PATH",
+                    Some("/env/client.pem"),
+                ),
+            ],
+            || {
+                let config = Config::load(Some(file.to_str().unwrap())).unwrap();
+                let tls = config.kafka.tls.client.clone();
+                assert_eq!(tls.ca_paths, [std::path::PathBuf::from("/env/ca.pem")]);
+                assert_eq!(
+                    tls.client_cert_path.as_deref(),
+                    Some("/env/client.pem".as_ref())
+                );
+                assert_eq!(config.kafka.brokers, ["kafka:9093"]);
+                assert_eq!(config.config_path.as_deref(), file.to_str());
+            },
+        );
     }
 
     #[test]
