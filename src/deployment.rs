@@ -307,8 +307,8 @@ fn set_at(root: &mut serde_json::Value, pointer: &str, value: serde_json::Value)
 ///
 /// `Config::apply_flat_env` reads these names: flat env joins the prefix and
 /// the key with ONE underscore, and the user key is `USER`, not `USERNAME`.
-/// `entrypoint_args` pass `--config`, which never reads the cascade's
-/// double-underscore form. No group carries bearer tokens: each listener reads
+/// A `--config` load takes the cascade's double-underscore form too, but these
+/// flat names are the contract. No group carries bearer tokens: each listener reads
 /// its own from `auth.bearer.secret_source`.
 fn secrets() -> Vec<SecretGroupContract> {
     let env = |env_var: &str, key_name: &str, secret_key: &str| SecretEnvContract {
