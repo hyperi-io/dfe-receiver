@@ -361,6 +361,7 @@ async fn test_http_to_kafka() {
         .await
         .expect("Failed to create orchestrator");
     let pipeline = orchestrator.state();
+    let readiness = Arc::clone(&pipeline);
 
     // Spawn HTTP server
     let handler = HttpHandler::new(config.server.bind_address.clone(), pipeline, metrics);
@@ -368,6 +369,15 @@ async fn test_http_to_kafka() {
     let server_shutdown = shutdown.clone();
     let mut server_handle = tokio::spawn(async move { handler.start(server_shutdown).await });
     let addr = super::common::bound_addr("HTTP", &bound, &mut server_handle).await;
+
+    // Ingest answers 503 until the pipeline is ready, which a loaded runner can delay past the bind.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !readiness.is_ready() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("pipeline never became ready");
 
     // Send HTTP request
     let client = reqwest::Client::new();
