@@ -393,7 +393,7 @@ fn failure_reason(err: &KafkaError) -> String {
 fn producer_config(
     config: &scalo::transport::KafkaConfig,
     message_timeout: Option<Duration>,
-) -> ClientConfig {
+) -> scalo::transport::TransportResult<ClientConfig> {
     let timeout_ms = message_timeout.map(|timeout| timeout.as_millis().to_string());
     let propagation_ms = HELD_TOPIC_PROPAGATION.as_millis().to_string();
     let mut defaults = PRODUCER_HIGH_THROUGHPUT.to_vec();
@@ -591,6 +591,7 @@ impl KafkaSink {
 
         let producer: ThreadedProducer<DeliveryObserver> =
             producer_config(&scalo_config, held_message_timeout)
+                .map_err(|e| Error::Transport(format!("Kafka producer config: {e}")))?
                 .create_with_context(observer)
                 .map_err(|e| Error::Transport(format!("failed to create Kafka producer: {e}")))?;
 
@@ -817,7 +818,7 @@ mod tests {
         client.provider = Some("confluent-cloud".to_string());
 
         let producer =
-            producer_config(&crate::config::checked_client_config(client).unwrap(), None);
+            producer_config(&crate::config::checked_client_config(client).unwrap(), None).unwrap();
 
         assert_eq!(producer.get("security.protocol"), Some("sasl_ssl"));
         assert_eq!(producer.get("sasl.mechanism"), Some("PLAIN"));
@@ -836,7 +837,7 @@ mod tests {
         let scalo_config = KafkaConfig::default()
             .to_scalo_kafka_config_for_producer()
             .unwrap();
-        let client = producer_config(&scalo_config, None);
+        let client = producer_config(&scalo_config, None).unwrap();
         assert_eq!(client.get("statistics.interval.ms"), Some("0"));
     }
 
@@ -849,12 +850,16 @@ mod tests {
             .to_scalo_kafka_config_for_producer()
             .unwrap();
         assert_eq!(
-            producer_config(&scalo_config, None).get(MESSAGE_TIMEOUT_KEY),
+            producer_config(&scalo_config, None)
+                .unwrap()
+                .get(MESSAGE_TIMEOUT_KEY),
             None,
             "answers at enqueue keep librdkafka's own timeout"
         );
         assert_eq!(
-            producer_config(&scalo_config, held).get(MESSAGE_TIMEOUT_KEY),
+            producer_config(&scalo_config, held)
+                .unwrap()
+                .get(MESSAGE_TIMEOUT_KEY),
             Some("20000")
         );
 
@@ -862,7 +867,9 @@ mod tests {
             .to_scalo_kafka_config_for_producer()
             .unwrap();
         assert_eq!(
-            producer_config(&overridden, held).get(MESSAGE_TIMEOUT_KEY),
+            producer_config(&overridden, held)
+                .unwrap()
+                .get(MESSAGE_TIMEOUT_KEY),
             Some("5000")
         );
 
@@ -873,7 +880,8 @@ mod tests {
         let client = producer_config(
             &by_alias.to_scalo_kafka_config_for_producer().unwrap(),
             held,
-        );
+        )
+        .unwrap();
         assert_eq!(client.get("delivery.timeout.ms"), Some("5000"));
         assert_eq!(
             client.get(MESSAGE_TIMEOUT_KEY),
@@ -942,7 +950,8 @@ mod tests {
                 .librdkafka_overrides
                 .insert(key.to_string(), value.to_string());
         }
-        let client = producer_config(&named.to_scalo_kafka_config_for_producer().unwrap(), None);
+        let client =
+            producer_config(&named.to_scalo_kafka_config_for_producer().unwrap(), None).unwrap();
         assert_eq!(client.get("compression.type"), Some("lz4"));
         assert_eq!(client.get("linger.ms"), Some("5"));
         assert_eq!(
@@ -960,7 +969,8 @@ mod tests {
         let client = producer_config(
             &by_alias.to_scalo_kafka_config_for_producer().unwrap(),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(client.get("compression.codec"), Some("lz4"));
         assert_eq!(
             client.get("compression.type"),

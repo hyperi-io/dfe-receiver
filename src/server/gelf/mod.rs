@@ -20,8 +20,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
-use scalo::grippo::io::{Scanner, Step};
-use scalo::grippo::parse::{StreamConfig, StreamSplit};
+use scalo::grippo::framing::{ScanStep, Scanner, StreamConfig, StreamSplit};
 use scalo::tls::{ServerTls, ServerTlsOptions};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -95,13 +94,13 @@ impl Decoder for GelfFrameDecoder {
     ) -> std::result::Result<Option<Self::Item>, Self::Error> {
         loop {
             let step = self.scanner.next(src, false);
-            if step == Step::Need {
+            if step == ScanStep::Need {
                 return Ok(None);
             }
             let taken = src.split_to(step.consume(src)).freeze();
             match step {
-                Step::Record { record, .. } => return Ok(Some(taken.slice(record))),
-                Step::Oversize { .. } => self.discarded += 1,
+                ScanStep::Record { record, .. } => return Ok(Some(taken.slice(record))),
+                ScanStep::Oversize { .. } => self.discarded += 1,
                 _ => {}
             }
         }

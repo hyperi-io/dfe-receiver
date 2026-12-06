@@ -21,8 +21,8 @@ path = "src/lib.rs"
 doctest = false
 
 [dependencies]
-# The floor moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.68, <3", features = [
+# The grippo 0.4.0 branch of scalo, whose manifest has the 0.0.0 placeholder a `[patch]` can't match.
+scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "0e15a94fee8574e1b3cb78bfebf4cb22a7091791", features = [
     "config",
     "config-reload",
     "config-schema",
@@ -57,7 +57,7 @@ scalo = { version = ">=2.14.68, <3", features = [
     # grippo's stream framer splits GELF TCP on its NUL delimiters.
     "grippo-framing",
     # grippo's syslog tables name a GELF level's severity.
-    "grippo-parse-syslog",
+    "grippo-format-syslog",
 ] }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
@@ -170,7 +170,7 @@ sha2 = ">=0.11.1, <0.12"
 allocation-counter = "0.8.1"
 
 # Test support: contract e2e helpers, the Vector-compat gRPC client and the shared Kafka broker.
-scalo = { version = ">=2.14.68, <3", features = [
+scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "0e15a94fee8574e1b3cb78bfebf4cb22a7091791", features = [
     "deployment-test-support",
     "transport-grpc-vector-compat",
     "transport-kafka-test-support",
