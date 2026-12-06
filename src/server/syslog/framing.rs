@@ -23,7 +23,8 @@
 
 use std::io;
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
+use scalo::grippo::framing::{CarriageReturns, ScanStep, Scanner, StreamConfig, StreamSplit};
 use tokio_util::codec::Decoder;
 
 /// Default maximum syslog message size (64 KiB).
@@ -32,32 +33,9 @@ pub const DEFAULT_MAX_LENGTH: usize = 64 * 1024;
 /// Default largest octet count trusted as one (256 KiB).
 pub const DEFAULT_MAX_FRAME: usize = 256 * 1024;
 
-/// Where the decoder is between frames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    /// At the start of a frame.
-    Start,
-    /// Inside an oversize octet-counted message, with this many bytes left.
-    Skip(usize),
-    /// Inside an oversize line, up to its LF.
-    Discard,
-}
-
-/// How a frame opens.
-enum Opening {
-    /// `<count> <`: an octet-counted frame whose message starts after `header` bytes.
-    Counted { header: usize, count: usize },
-    /// Digits so far with nothing yet to tell a count from a line.
-    Undecided,
-    /// Anything else, framed by its LF.
-    Line,
-}
-
-/// Syslog TCP framing decoder implementing RFC 6587.
+/// Syslog TCP framing decoder: grippo's octet-counted stream scanner as a codec.
 pub struct SyslogFrameDecoder {
-    max_length: usize,
-    max_frame: usize,
-    state: State,
+    scanner: Scanner,
     discarded: u64,
 }
 
@@ -71,10 +49,15 @@ impl SyslogFrameDecoder {
     /// A decoder taking messages up to `max_length` bytes, with counts trusted
     /// up to `max_frame`, raised to `max_length` when below it.
     pub fn with_max_frame(max_length: usize, max_frame: usize) -> Self {
+        let mut config = StreamConfig::default();
+        config.split = StreamSplit::OctetCounted;
+        config.max_bytes = max_length;
+        config.max_frame_bytes = max_frame;
+        // A frame is its bytes: a `\r` and a leading byte order mark are the parser's to judge.
+        config.carriage_returns = CarriageReturns::Keep;
+        config.strip_bom = false;
         Self {
-            max_length,
-            max_frame: max_frame.max(max_length),
-            state: State::Start,
+            scanner: Scanner::new(&config),
             discarded: 0,
         }
     }
@@ -84,39 +67,26 @@ impl SyslogFrameDecoder {
         std::mem::take(&mut self.discarded)
     }
 
-    /// How the frame at the start of `src` opens.
-    fn opening(&self, src: &[u8]) -> Opening {
-        if !matches!(src.first(), Some(b'1'..=b'9')) {
-            return Opening::Line;
-        }
-        let mut count: usize = 0;
-        for (i, &b) in src.iter().enumerate() {
-            if b.is_ascii_digit() {
-                count = match count
-                    .checked_mul(10)
-                    .and_then(|c| c.checked_add(usize::from(b - b'0')))
-                {
-                    Some(c) if c <= self.max_frame => c,
-                    _ => return Opening::Line,
-                };
-                continue;
+    /// The next record in `src`, `eof` when no bytes follow it.
+    fn next(&mut self, src: &mut BytesMut, eof: bool) -> Option<Bytes> {
+        loop {
+            let step = self.scanner.next(src, eof);
+            if step == ScanStep::Need {
+                return None;
             }
-            return match (b, src.get(i + 1)) {
-                (b' ', Some(b'<')) => Opening::Counted {
-                    header: i + 1,
-                    count,
-                },
-                (b' ', None) => Opening::Undecided,
-                _ => Opening::Line,
-            };
+            let taken = src.split_to(step.consume(src)).freeze();
+            match step {
+                ScanStep::Record { record, .. } => return Some(taken.slice(record)),
+                ScanStep::Oversize { .. } => self.discarded += 1,
+                _ => {}
+            }
         }
-        Opening::Undecided
     }
 }
 
 impl crate::server::frame_clock::Framing for SyslogFrameDecoder {
     fn mid_frame(&self) -> bool {
-        self.state != State::Start
+        self.scanner.discarding()
     }
 }
 
@@ -131,89 +101,22 @@ impl Decoder for SyslogFrameDecoder {
     type Error = io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        loop {
-            match self.state {
-                State::Start => {}
-                State::Skip(left) => {
-                    let take = left.min(src.len());
-                    src.advance(take);
-                    if take < left {
-                        self.state = State::Skip(left - take);
-                        return Ok(None);
-                    }
-                    self.state = State::Start;
-                }
-                State::Discard => {
-                    let Some(lf) = memchr::memchr(b'\n', src) else {
-                        src.clear();
-                        return Ok(None);
-                    };
-                    src.advance(lf + 1);
-                    self.state = State::Start;
-                }
-            }
-
-            let blank = src.iter().take_while(|&&b| b == b'\n').count();
-            src.advance(blank);
-            if src.is_empty() {
-                return Ok(None);
-            }
-
-            match self.opening(src) {
-                Opening::Counted { header, count } if count > self.max_length => {
-                    self.discarded += 1;
-                    src.advance(header);
-                    self.state = State::Skip(count);
-                    continue;
-                }
-                Opening::Counted { header, count } => {
-                    let total = header + count;
-                    if src.len() < total {
-                        src.reserve(total - src.len());
-                        return Ok(None);
-                    }
-                    let frame = src.split_to(total).freeze();
-                    return Ok(Some(frame.slice(header..)));
-                }
-                Opening::Undecided => return Ok(None),
-                Opening::Line => {}
-            }
-
-            match memchr::memchr(b'\n', src) {
-                Some(lf) if lf <= self.max_length => {
-                    let frame = src.split_to(lf + 1).freeze();
-                    return Ok(Some(frame.slice(..lf)));
-                }
-                Some(lf) => {
-                    self.discarded += 1;
-                    src.advance(lf + 1);
-                }
-                None if src.len() > self.max_length => {
-                    self.discarded += 1;
-                    src.clear();
-                    self.state = State::Discard;
-                    return Ok(None);
-                }
-                None => return Ok(None),
-            }
-        }
+        Ok(self.next(src, false))
     }
 
     /// A sender that closes after a last line with no newline still sent that
-    /// line, so it is the final frame. A partial octet-counted frame is not.
+    /// line, trimmed, so it is the final frame. A partial octet-counted frame is not.
     fn decode_eof(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if let Some(frame) = self.decode(src)? {
+        if let Some(frame) = self.next(src, false) {
             return Ok(Some(frame));
         }
-        let rest = src.split();
-        let rest = rest.trim_ascii();
-        if rest.is_empty()
-            || self.state != State::Start
-            || matches!(self.opening(rest), Opening::Counted { .. })
-        {
-            return Ok(None);
+        while let Some(last) = self.next(src, true) {
+            let trimmed = last.trim_ascii();
+            if !trimmed.is_empty() {
+                return Ok(Some(last.slice_ref(trimmed)));
+            }
         }
-        Ok(Some(Bytes::copy_from_slice(rest)))
+        Ok(None)
     }
 }
 
