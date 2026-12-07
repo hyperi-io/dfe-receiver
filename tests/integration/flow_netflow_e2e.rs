@@ -100,7 +100,6 @@ fn flow_kafka_config(kf: &crate::common::KafkaTestConfig, topic_suffix: &str) ->
     config.routing.topic_suffix = topic_suffix.to_string();
     // Flow handler config -- unified mode, single port 0, NetFlow only.
     config.flow.enabled = true;
-    config.flow.experimental = false; // suppress WARN log noise
     config.flow.bind_address = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
     config.flow.ports = vec![0];
     // Smaller SO_RCVBUF -- system default may cap below 8MiB on some runners.

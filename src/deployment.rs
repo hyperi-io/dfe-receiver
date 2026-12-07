@@ -208,7 +208,7 @@ pub fn contract() -> DeploymentContract {
 
 /// The config keys the contract advertises as the deployment default. Each
 /// value is read from `Config::default()`, so the two cannot drift.
-const DEFAULT_CONFIG_KEYS: [&str; 48] = [
+const DEFAULT_CONFIG_KEYS: [&str; 47] = [
     "/server/bind_address",
     "/server/max_body_size",
     "/server/request_timeout_ms",
@@ -235,7 +235,6 @@ const DEFAULT_CONFIG_KEYS: [&str; 48] = [
     "/gelf/enabled",
     "/gelf/bind_address",
     "/flow/enabled",
-    "/flow/experimental",
     "/flow/bind_address",
     "/flow/ports",
     "/flow/output/mode",
@@ -359,7 +358,7 @@ fn capabilities() -> Vec<scalo::deployment::Capability> {
                 ingest("prometheus_rw", "Prometheus Remote Write."),
                 ingest("fluent", "Fluent Forward protocol."),
                 ingest("gelf", "Graylog Extended Log Format."),
-                ingest("flow", "NetFlow v5/v9 + IPFIX + sFlow v5.").maturity("alpha"),
+                ingest("flow", "NetFlow v5/v9 + IPFIX + sFlow v5."),
                 ingest("webhook", "Generic authenticated webhook intake: POST /webhook/{caller}, per-caller HMAC or static-header auth, per-caller topic."),
             ]),
         Capability::sink("destinations")

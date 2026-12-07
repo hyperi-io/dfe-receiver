@@ -68,7 +68,7 @@ pub enum NetflowError {
 /// netgauze reports a data set for a template not yet seen as an inner parsing
 /// error whose variant differs between v9 and IPFIX. So anything but
 /// `Incomplete` is a parse error, a template miss included, and
-/// `dfe_flow_template_misses_total` stays at 0 (hyperi-io/dfe-receiver#288).
+/// `dfe_flow_template_misses_total` stays at 0.
 fn map_netgauze_error(err: &FlowInfoCodecDecoderError) -> NetflowError {
     match err {
         FlowInfoCodecDecoderError::IoError(s) => NetflowError::Parse(format!("io: {s}")),
@@ -406,7 +406,7 @@ impl FlowDecoder for NetflowDecoder {
 
     /// True only for `NetflowError::TemplateMiss`, which the netgauze decode
     /// path never produces, so `dfe_transport_decode_err_total{reason=
-    /// "template_miss"}` stays at 0 (hyperi-io/dfe-receiver#288).
+    /// "template_miss"}` stays at 0.
     fn is_template_miss(err: &Self::DecodeError) -> bool {
         matches!(err, NetflowError::TemplateMiss { .. })
     }

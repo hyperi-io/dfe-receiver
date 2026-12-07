@@ -28,8 +28,6 @@ pub struct FlowMetrics {
     pub kernel_drops_total: Arc<dyn FlowCounter>,
     pub send_duration_seconds: Arc<dyn FlowHistogram>,
     pub unknown_version_total: Arc<dyn FlowCounter>,
-    /// Info-gauge: labels=handler, value=1 when experimental is true.
-    pub handler_experimental: Arc<dyn FlowLabelledGauge>,
 }
 
 pub trait FlowCounter: Send + Sync {
@@ -158,9 +156,6 @@ impl FlowMetrics {
             unknown_version_total: Arc::new(PromCounter {
                 name: "flow_unknown_version_total",
             }),
-            handler_experimental: Arc::new(PromLabelledGauge {
-                name: "handler_experimental",
-            }),
         })
     }
 }
@@ -245,12 +240,6 @@ const FLOW_SERIES: &[SeriesSpec] = &[
         &[],
         "Flow packets whose first 16 bits matched no known protocol version",
     ),
-    (
-        "handler_experimental",
-        MetricType::Gauge,
-        &["handler"],
-        "Set to 1 while a protocol handler is marked experimental",
-    ),
 ];
 
 /// Register every flow series on `manager`, so the manifest lists it.
@@ -313,7 +302,6 @@ pub mod mock {
             kernel_drops_total: Arc::new(MockCounter(AtomicU64::new(0))),
             send_duration_seconds: Arc::new(MockHistogram(AtomicU64::new(0))),
             unknown_version_total: Arc::new(MockCounter(AtomicU64::new(0))),
-            handler_experimental: Arc::new(MockLabelledGauge),
         }
     }
 
@@ -346,7 +334,6 @@ pub mod mock {
             m.drops_total
                 .inc(&[("transport", "netflow"), ("reason", "ip_filter")]);
             m.records_per_packet.observe(42.0);
-            m.handler_experimental.set(&[("handler", "flow")], 1.0);
             // Compile-only check: handles are usable.
         }
     }

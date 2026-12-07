@@ -10,8 +10,7 @@
 //!
 //! A data record referencing a never-declared template ID produces a
 //! `NetflowError::Parse(...)`. The decoder does not tell "template not yet
-//! received" from a hard parse error, so `is_template_miss` is false for it
-//! (hyperi-io/dfe-receiver#288).
+//! received" from a hard parse error, so `is_template_miss` is false for it.
 
 use crate::server::flow::decoder::FlowDecoder;
 use crate::server::flow::dispatch::ProtocolKind;

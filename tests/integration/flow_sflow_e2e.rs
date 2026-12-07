@@ -133,7 +133,6 @@ fn flow_kafka_config(kf: &crate::common::KafkaTestConfig, topic_suffix: &str) ->
     config.routing.topic_suffix = topic_suffix.to_string();
     // Flow handler -- sFlow-only on a single port 0.
     config.flow.enabled = true;
-    config.flow.experimental = false;
     config.flow.bind_address = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
     config.flow.ports = vec![0];
     config.flow.recv_buffer_bytes = 256 * 1024;

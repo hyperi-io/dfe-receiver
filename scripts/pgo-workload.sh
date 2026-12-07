@@ -279,7 +279,6 @@ gelf:
 # Unprivileged ports -- 2055/4739/6343 don't require root.
 flow:
   enabled: true
-  experimental: false
   bind_address: "127.0.0.1"
   ports:
     - 2055

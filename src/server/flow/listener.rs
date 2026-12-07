@@ -17,7 +17,7 @@
 //!
 //! On Linux, drains the socket on `AsyncFd::readable()` events to amortise
 //! readiness syscalls, one `recv_from` per datagram, with no `recvmmsg`
-//! batching (hyperi-io/dfe-receiver#288).
+//! batching.
 
 use std::net::SocketAddr;
 use std::sync::Arc;

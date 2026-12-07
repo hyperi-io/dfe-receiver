@@ -213,12 +213,6 @@ pub struct FlowConfig {
     /// If present, switches to split mode and `flow.enabled` MUST be false.
     pub split: Option<FlowSplitConfig>,
 
-    /// EXPERIMENTAL marker. When true (default), the handler emits a startup
-    /// WARN log and sets `dfe_handler_experimental{handler="flow"} 1`.
-    /// hyperi-io/dfe-receiver#288 tracks turning it off by default.
-    #[serde(default = "yes")]
-    pub experimental: bool,
-
     /// Raw-record capture override (inherits the common `raw_capture` block).
     ///
     /// `_raw` carries the decoder's verbatim record rendering: a JSON array
@@ -257,7 +251,6 @@ impl Default for FlowConfig {
             netflow: NetflowSubConfig::default(),
             sflow: SflowSubConfig::default(),
             split: None,
-            experimental: true,
             raw_capture: crate::config::RawCaptureConfig::default(),
         }
     }
@@ -338,7 +331,6 @@ enabled: true
         assert!(cfg.netflow.enabled);
         assert!(cfg.sflow.enabled);
         assert!(cfg.split.is_none());
-        assert!(cfg.experimental, "experimental defaults to true");
     }
 
     #[test]
@@ -462,17 +454,6 @@ split:
             split.validate().is_ok(),
             "a disabled split side binds nothing"
         );
-    }
-
-    #[test]
-    fn experimental_can_be_disabled() {
-        let yaml = r"
-enabled: true
-experimental: false
-";
-        let cfg: FlowConfig =
-            scalo::yaml::from_str(yaml, "flow.yaml", scalo::yaml::Profile::Config).unwrap();
-        assert!(!cfg.experimental);
     }
 
     #[test]

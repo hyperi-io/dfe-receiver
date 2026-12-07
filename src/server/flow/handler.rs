@@ -116,7 +116,7 @@ impl FlowHandler {
         FlowListenerConfig {
             enabled: self.cfg.enabled,
             bind_address: self.cfg.bind_address,
-            // The listener reads neither `ports` nor `channel_capacity` (hyperi-io/dfe-receiver#288).
+            // The listener reads neither `ports` nor `channel_capacity`.
             ports: self.cfg.ports.clone(),
             output: self.cfg.output.clone(),
             channel_capacity: self.cfg.channel_capacity,
@@ -316,20 +316,6 @@ impl ProtocolHandler for FlowHandler {
         if self.is_disabled() {
             info!("flow handler disabled (no unified or split config); skipping");
             return Ok(());
-        }
-
-        // EXPERIMENTAL marker: WARN log + info-gauge.
-        if self.cfg.experimental {
-            warn!(
-                handler = "flow",
-                "EXPERIMENTAL: flow handler (NetFlow + sFlow) is experimental; \
-                 behaviour may change between minor versions, and production use \
-                 is at your own risk. Set flow.experimental: false to suppress \
-                 this warning once the handler stabilises."
-            );
-            self.metrics
-                .handler_experimental
-                .set(&[("handler", "flow")], 1.0);
         }
 
         let mut listeners = Listeners::default();
