@@ -276,7 +276,6 @@ async fn flow_handler(config: &Config) -> FlowHandler {
 
 fn flow_config() -> Config {
     let mut config = base_config();
-    config.flow.experimental = false;
     config.flow.bind_address = std::net::Ipv4Addr::LOCALHOST.into();
     // The system default can cap SO_RCVBUF below the 8 MiB default.
     config.flow.recv_buffer_bytes = 256 * 1024;

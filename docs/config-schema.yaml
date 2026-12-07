@@ -322,7 +322,6 @@ properties:
         enabled: true
         topic: ""
       split: null
-      experimental: true
       raw_capture:
         enabled: null
         max_bytes: null
@@ -1599,13 +1598,6 @@ $defs:
         anyOf:
         - $ref: "#/$defs/FlowSplitConfig"
         - type: "null"
-      experimental:
-        description: |-
-          EXPERIMENTAL marker. When true (default), the handler emits a startup
-          WARN log and sets `dfe_handler_experimental{handler="flow"} 1`.
-          hyperi-io/dfe-receiver#288 tracks turning it off by default.
-        type: boolean
-        default: true
       raw_capture:
         description: |-
           Raw-record capture override (inherits the common `raw_capture` block).

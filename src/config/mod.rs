@@ -1025,9 +1025,6 @@ impl ApplyFlatEnv for Config {
         if let Some(v) = flat_env::flat_env_bool(prefix, "FLOW_ENABLED") {
             self.flow.enabled = v;
         }
-        if let Some(v) = flat_env::flat_env_bool(prefix, "FLOW_EXPERIMENTAL") {
-            self.flow.experimental = v;
-        }
         if let Some(v) = flat_env::flat_env_list(prefix, "FLOW_PORTS") {
             self.flow.ports = v.iter().filter_map(|s| s.parse::<u16>().ok()).collect();
         }
