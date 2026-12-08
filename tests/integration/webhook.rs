@@ -687,6 +687,11 @@ async fn a_record_the_filter_cannot_judge_is_refused_not_dropped() {
         ),
         (WebhookBody::Single, "severity", r#"{"severity":"high"}"#),
         (
+            WebhookBody::Single,
+            r#"tags.contains("pii")"#,
+            r#"{"tags":["pii"]}"#,
+        ),
+        (
             WebhookBody::Array,
             r#"severity == "high""#,
             r#"[{"severity":"high"},{"other":1}]"#,

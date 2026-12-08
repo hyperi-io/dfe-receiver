@@ -1,6 +1,4 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "ignoreDeps keeps cel on scalo's range, because the webhook filter holds a cel::Program scalo compiled.",
-  "extends": ["github>hyperi-io/renovate-config"],
-  "ignoreDeps": ["cel"]
+  "extends": ["github>hyperi-io/renovate-config"]
 }
