@@ -74,6 +74,14 @@ async fn logstash_ships_over_tls_with_http_and_lumberjack_outputs() {
         mtls_config.server.bind_address = mtls_http.to_string();
         mtls_config.server.auth.mode = "none".to_string();
         mtls_config.server.tls = pki.server_tls("required");
+        // cnsa2 takes no RSA client signature, and Logstash's HTTP client has only RSA keys.
+        mtls_config.server.tls.exception = Some(
+            scalo::crypto::TlsException::new(
+                "logstash-rsa",
+                "Logstash's HTTP client has RSA keys only",
+            )
+            .signatures(["public_pki"]),
+        );
         (mtls_config, vec![mtls_http], mtls_http)
     })
     .await
@@ -102,7 +110,7 @@ async fn logstash_ships_over_tls_with_http_and_lumberjack_outputs() {
         Case {
             id: "logstashcase-http-mtls",
             arrives: true,
-            output: http_output(mtls_http, "ca", Some("client")),
+            output: http_output(mtls_http, "ca", Some("client-rsa")),
         },
         Case {
             id: "logstashcase-http-tls",
@@ -122,7 +130,7 @@ async fn logstash_ships_over_tls_with_http_and_lumberjack_outputs() {
         Case {
             id: "logstashcase-http-mtls-rogue-client-cert",
             arrives: false,
-            output: http_output(mtls_http, "ca", Some("rogue-client")),
+            output: http_output(mtls_http, "ca", Some("rogue-client-rsa")),
         },
         Case {
             id: "logstashcase-http-wrong-ca",

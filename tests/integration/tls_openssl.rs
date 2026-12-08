@@ -333,6 +333,10 @@ async fn client_certificates_are_required_on_every_mtls_listener() {
             format!("{name}/rogue"),
             s_client(listener.addr, "ca", Some("rogue-client"), Hold::UntilClosed),
         ));
+        jobs.push((
+            format!("{name}/rsa"),
+            s_client(listener.addr, "ca", Some("client-rsa"), Hold::UntilClosed),
+        ));
     }
     let done = sh_all(&peer, jobs).await;
 
@@ -357,6 +361,12 @@ async fn client_certificates_are_required_on_every_mtls_listener() {
             &format!("{name}: a certificate from another CA is turned away"),
             rogue.output.contains("alert"),
             || rogue.output.clone(),
+        );
+        let rsa = &done[&format!("{name}/rsa")];
+        cases.check(
+            &format!("{name}: an RSA certificate from the trusted CA is turned away on cnsa2"),
+            rsa.output.contains("alert"),
+            || rsa.output.clone(),
         );
     }
     for listener in &listeners {

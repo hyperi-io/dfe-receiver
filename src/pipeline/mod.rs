@@ -322,7 +322,8 @@ enum Wiring {
         endpoint: String,
         deadline_ms: u64,
         confirms_delivery: bool,
-        tls: Option<scalo::tls_config::ClientTlsConfig>,
+        /// Boxed, as the TLS section outweighs every other variant.
+        tls: Option<Box<scalo::tls_config::ClientTlsConfig>>,
     },
     /// The memory transport's loader.
     Discard,
@@ -347,7 +348,7 @@ impl Wiring {
                         acks::next_hop_deadline_ms()
                     },
                     confirms_delivery: grpc.confirms_delivery,
-                    tls: grpc.tls.clone(),
+                    tls: grpc.tls.clone().map(Box::new),
                 }),
                 (None, Some(bus)) => Ok(Self::Bus {
                     topic: bus.topic.as_deref().map(Arc::from),
@@ -405,7 +406,8 @@ impl Destination {
                 tls,
                 ..
             } => {
-                let primary = GrpcSink::new(endpoint, Some(*deadline_ms), tls.clone()).await?;
+                let primary =
+                    GrpcSink::new(endpoint, Some(*deadline_ms), tls.as_deref().cloned()).await?;
                 let spool = claim_spool(spools, grpc_spool(name))?;
                 DestinationSink::Grpc(
                     Delivery::build(primary, None, &spool, settings, rejects.clone()).await,

@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use scalo::SensitiveString;
 use scalo::config;
 use scalo::config::flat_env::{self, ApplyFlatEnv, Normalize};
-use scalo::crypto::CryptoProfile;
+use scalo::crypto::{CryptoProfile, TlsException};
 use scalo::tls_config::Removed;
 use scalo::transport::AcknowledgementsConfig;
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,7 @@ use scalo::scaling::{ScalingComponent, ScalingPressure, ScalingPressureConfig};
 
 use crate::error::{Error, Result};
 use crate::server::tls::{Handshake, parse_client_auth};
-use scalo::tls::ClientAuth;
+use scalo::tls::{ClientAuth, KeyShare, ProfileSettings};
 
 /// Environment variable prefix for configuration.
 pub const ENV_PREFIX: &str = "DFE_RECEIVER";
@@ -562,6 +562,7 @@ impl Config {
         ] {
             known_client_auth(scope, tls)?;
             one_source_each(scope, tls)?;
+            exception_resolves(scope, tls)?;
         }
 
         // A mode the parser does not recognise is refused on every listener,
@@ -806,6 +807,18 @@ fn one_source_each(scope: &str, tls: &TlsConfig) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuse an enabled listener's TLS exception that its profile can't take or
+/// that names something the TLS stack doesn't have, as the listener would at start.
+fn exception_resolves(scope: &str, tls: &TlsConfig) -> Result<()> {
+    let (true, Some(exception)) = (tls.enabled, &tls.exception) else {
+        return Ok(());
+    };
+    ProfileSettings::new(tls.profile, KeyShare::Profile)
+        .with_exception(exception)
+        .map(|_| ())
+        .map_err(|e| Error::Config(format!("{scope}.tls.exception: {e}")))
 }
 
 /// Refuse a listener whose wire protocol carries no credential unless its
@@ -1342,11 +1355,14 @@ pub struct TlsConfig {
     /// Enable TLS.
     pub enabled: bool,
 
-    /// The TLS profile: `standard` (default), `cnsa2` or `cnsa2-strict`. On
-    /// `standard` a listener takes TLS 1.2 senders too, and logs each sender
-    /// address once an hour. `tls.profiles.standard.allow_tls12: false` makes it
-    /// TLS 1.3 only, as `cnsa2` and `cnsa2-strict` are. See scalo's tls-profiles.md.
+    /// The TLS profile: `cnsa2` (default) or `cnsa2-strict`, both TLS 1.3 only.
+    /// See scalo's tls-profiles.md.
     pub profile: CryptoProfile,
+
+    /// What this listener adds to `cnsa2` for senders that can't meet it:
+    /// `name`, `reason`, and any of `versions`, `ciphers`, `groups` and
+    /// `signatures`. `versions: tls12` takes TLS 1.2 senders. Logged at start.
+    pub exception: Option<TlsException>,
 
     /// Path to the PEM certificate chain, leaf first. Set this or `cert_secret`, not both.
     pub cert_file: Option<String>,
@@ -1388,7 +1404,8 @@ impl Default for TlsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            profile: CryptoProfile::Standard,
+            profile: CryptoProfile::default(),
+            exception: None,
             cert_file: None,
             key_file: None,
             ca_files: Vec::new(),
@@ -2887,7 +2904,7 @@ impl std::fmt::Debug for SaslConfig {
 }
 
 /// Kafka TLS configuration: `enabled` beside scalo's client `tls` section
-/// (`profile`, `trust`, `ca_paths`, `client_cert_path`, `client_key_path`).
+/// (`profile`, `exception`, `trust`, `ca_paths`, `client_cert_path`, `client_key_path`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct KafkaTlsConfig {
@@ -3870,6 +3887,42 @@ mod tests {
             let mut config = auth_base();
             config.server.tls.client_auth = value.to_string();
             config.validate().unwrap_or_else(|e| panic!("{value}: {e}"));
+        }
+    }
+
+    /// An enabled listener's exception that its profile can't take, or that
+    /// names a suite the TLS stack lacks, is refused naming the listener.
+    #[test]
+    fn a_listener_exception_the_listener_would_refuse_is_refused() {
+        use CryptoProfile::{Cnsa2, Cnsa2Strict};
+
+        let tls12 = TlsException::new("old-senders", "a reason").versions(["tls12"]);
+        let unknown = TlsException::new("old-senders", "a reason").ciphers(["TLS_NO_SUCH_SUITE"]);
+        // (case, profile, exception, listener enabled, refused)
+        let cases = [
+            ("tls12 on cnsa2", Cnsa2, &tls12, true, false),
+            ("on cnsa2-strict", Cnsa2Strict, &tls12, true, true),
+            ("an unknown suite", Cnsa2, &unknown, true, true),
+            ("a disabled listener", Cnsa2Strict, &tls12, false, false),
+        ];
+        for (case, profile, exception, enabled, refused) in cases {
+            let mut config = auth_base();
+            config.server.tls = TlsConfig {
+                enabled,
+                profile,
+                exception: Some(exception.clone()),
+                ..TlsConfig::default()
+            };
+            match config.validate() {
+                Ok(()) => assert!(!refused, "{case}: accepted"),
+                Err(e) => {
+                    assert!(refused, "{case}: {e}");
+                    assert!(
+                        e.to_string().contains("server.tls.exception"),
+                        "{case}: {e}"
+                    );
+                }
+            }
         }
     }
 
