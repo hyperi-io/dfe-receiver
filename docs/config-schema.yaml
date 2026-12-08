@@ -425,6 +425,7 @@ properties:
         pin_sha256: []
         server_name: null
         key_share: profile
+      allow_insecure_transport: false
       librdkafka_overrides:
         statistics.interval.ms: "0"
   loader:
@@ -2526,6 +2527,13 @@ $defs:
           pin_sha256: []
           server_name: null
           key_share: profile
+      allow_insecure_transport:
+        description: |-
+          Let production produce over `plaintext` or `sasl_plaintext`, for
+          in-cluster traffic a mesh already encrypts. Default `false`. SASL PLAIN
+          still needs TLS.
+        type: boolean
+        default: false
       librdkafka_overrides:
         description: |-
           Raw librdkafka configuration overrides (highest priority), the one

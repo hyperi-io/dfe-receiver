@@ -142,6 +142,7 @@ kafka:
     # password stays out of the file: set DFE_RECEIVER_KAFKA_SASL_PASSWORD
   tls:
     enabled: true              # SASL_SSL for external listeners; omit for internal K8s
+  allow_insecure_transport: false  # production refuses plaintext unless true, and SASL PLAIN always needs TLS
   librdkafka_overrides:        # producer tuning over scalo's high-throughput profile
     linger.ms: "20"
 

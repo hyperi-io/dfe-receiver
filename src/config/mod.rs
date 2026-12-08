@@ -2501,6 +2501,7 @@ impl KafkaConfig {
             brokers: self.brokers.clone(),
             client_id: format!("{}{}", self.client_id, suffix),
             group: String::new(),
+            allow_insecure_transport: self.allow_insecure_transport,
             ..Default::default()
         };
 
@@ -2562,7 +2563,8 @@ impl KafkaConfig {
 ///
 /// [`Error::Config`] for an unknown provider, SASL PLAIN on anything but
 /// `sasl_ssl` in any environment, and in production (`scalo::env::is_production`)
-/// `ssl_skip_verify` or an unencrypted transport.
+/// `ssl_skip_verify`, or an unencrypted transport without
+/// `kafka.allow_insecure_transport`.
 pub fn checked_client_config(
     mut config: scalo::transport::KafkaConfig,
 ) -> Result<scalo::transport::KafkaConfig> {
@@ -2828,6 +2830,11 @@ pub struct KafkaConfig {
     /// TLS configuration.
     pub tls: KafkaTlsConfig,
 
+    /// Let production produce over `plaintext` or `sasl_plaintext`, for
+    /// in-cluster traffic a mesh already encrypts. Default `false`. SASL PLAIN
+    /// still needs TLS.
+    pub allow_insecure_transport: bool,
+
     /// Raw librdkafka configuration overrides (highest priority), the one
     /// place producer batching, linger, compression and acks are tuned.
     pub librdkafka_overrides: std::collections::HashMap<String, String>,
@@ -2846,6 +2853,7 @@ impl Default for KafkaConfig {
             client_id: "dfe-receiver".to_string(),
             sasl: None,
             tls: KafkaTlsConfig::default(),
+            allow_insecure_transport: false,
             librdkafka_overrides: overrides,
         }
     }
@@ -5194,29 +5202,33 @@ kafka:
     #[test]
     fn plain_over_a_plaintext_transport_is_refused_in_any_environment() {
         for app_env in [None, Some("development"), Some("production")] {
-            in_app_env(app_env, || {
-                let message = sasl_bus("plain", false)
-                    .validate()
-                    .expect_err("PLAIN over sasl_plaintext")
-                    .to_string();
-                assert!(
-                    message.contains("SASL PLAIN requires security_protocol=sasl_ssl"),
-                    "{app_env:?}: {message}"
-                );
-                assert!(message.contains("kafka.tls.enabled"), "{message}");
-                assert!(
-                    sasl_bus("plain", true).validate().is_ok(),
-                    "{app_env:?}: PLAIN over TLS"
-                );
-            });
+            for allow_insecure_transport in [false, true] {
+                in_app_env(app_env, || {
+                    let mut config = sasl_bus("plain", false);
+                    config.kafka.allow_insecure_transport = allow_insecure_transport;
+                    let message = config
+                        .validate()
+                        .expect_err("PLAIN over sasl_plaintext")
+                        .to_string();
+                    assert!(
+                        message.contains("SASL PLAIN requires security_protocol=sasl_ssl"),
+                        "{app_env:?}: {message}"
+                    );
+                    assert!(message.contains("kafka.tls.enabled"), "{message}");
+                    assert!(
+                        sasl_bus("plain", true).validate().is_ok(),
+                        "{app_env:?}: PLAIN over TLS"
+                    );
+                });
+            }
         }
     }
 
     /// SCRAM over a plaintext transport starts outside production. In
-    /// production the unencrypted transport is refused, and the receiver has no
-    /// `allow_insecure_transport` to opt back in.
+    /// production the unencrypted transport is refused unless
+    /// `kafka.allow_insecure_transport` opts in.
     #[test]
-    fn an_unencrypted_transport_is_refused_only_in_production() {
+    fn an_unencrypted_transport_is_refused_in_production_without_the_opt_in() {
         in_app_env(None, || {
             assert!(sasl_bus("SCRAM-SHA-512", false).validate().is_ok());
         });
@@ -5226,8 +5238,41 @@ kafka:
                 .expect_err("sasl_plaintext in production")
                 .to_string();
             assert!(message.contains("not permitted in production"), "{message}");
+            assert!(message.contains("allow_insecure_transport"), "{message}");
             assert!(sasl_bus("SCRAM-SHA-512", true).validate().is_ok());
+
+            let mut opted_in = sasl_bus("SCRAM-SHA-512", false);
+            opted_in.kafka.allow_insecure_transport = true;
+            opted_in
+                .validate()
+                .expect("the opt-in starts over sasl_plaintext");
+            for producer in [
+                opted_in.kafka.to_scalo_kafka_config_for_producer(),
+                opted_in.kafka.to_scalo_kafka_config(),
+            ] {
+                assert!(
+                    producer
+                        .expect("the opt-in builds")
+                        .allow_insecure_transport
+                );
+            }
         });
+    }
+
+    /// `kafka.allow_insecure_transport` is off by default and reaches the
+    /// config from both double-underscore env forms.
+    #[test]
+    fn the_kafka_opt_in_reaches_the_config_from_the_env() {
+        assert!(!Config::default().kafka.allow_insecure_transport);
+        for name in [
+            "DFE_RECEIVER_KAFKA__ALLOW_INSECURE_TRANSPORT",
+            "DFE_RECEIVER__KAFKA__ALLOW_INSECURE_TRANSPORT",
+        ] {
+            let config =
+                temp_env::with_var(name, Some("true"), || Config::from_cascade(&cascade()))
+                    .unwrap();
+            assert!(config.kafka.allow_insecure_transport, "{name}");
+        }
     }
 
     /// The documented underscore spellings reach librdkafka as its hyphenated names.
