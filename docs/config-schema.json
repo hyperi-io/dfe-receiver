@@ -495,6 +495,7 @@
           "server_name": null,
           "key_share": "profile"
         },
+        "allow_insecure_transport": false,
         "librdkafka_overrides": {
           "statistics.interval.ms": "0"
         }
@@ -2741,6 +2742,11 @@
             "server_name": null,
             "key_share": "profile"
           }
+        },
+        "allow_insecure_transport": {
+          "description": "Let production produce over `plaintext` or `sasl_plaintext`, for\nin-cluster traffic a mesh already encrypts. Default `false`. SASL PLAIN\nstill needs TLS.",
+          "type": "boolean",
+          "default": false
         },
         "librdkafka_overrides": {
           "description": "Raw librdkafka configuration overrides (highest priority), the one\nplace producer batching, linger, compression and acks are tuned.",
