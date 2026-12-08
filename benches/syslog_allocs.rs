@@ -53,6 +53,10 @@ fn frames_per_stream(stream: &[u8]) -> (f64, f64) {
 }
 
 fn main() {
+    // nextest runs every target with `--list`, and this bench has no tests to name.
+    if std::env::args().any(|a| a == "--list") {
+        return;
+    }
     println!("{:<28} {:>12} {:>12}", "case", "allocs/msg", "bytes/msg");
     for (name, line) in CORPUS {
         let (allocs, bytes) = per_message(|| {

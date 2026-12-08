@@ -61,7 +61,7 @@ routing:
 
 ## Configuration
 
-[docs/config-schema.yaml](docs/config-schema.yaml) lists every setting with its default, generated from the code, and [config.example.yaml](config.example.yaml) is an annotated starting point. Started with `--config`, as the image is, the receiver reads a fixed set of flat environment variables over the file, such as `DFE_RECEIVER_BIND_ADDRESS` and `DFE_RECEIVER_KAFKA_BROKERS`. Started without it, scalo's cascade reads any key as its path with double underscores as well, `DFE_RECEIVER_SERVER__BIND_ADDRESS`. `server.auth.mode` is `none`, `header`, `bearer`, `mtls` or `both`.
+[docs/config-schema.yaml](docs/config-schema.yaml) lists every setting with its default, generated from the code, and [config.example.yaml](config.example.yaml) is an annotated starting point. Environment variables override the file. Any key is read as its path with double underscores, such as `DFE_RECEIVER_SERVER__BIND_ADDRESS`, with or without `--config`. A fixed set of flat names, such as `DFE_RECEIVER_BIND_ADDRESS` and `DFE_RECEIVER_KAFKA_BROKERS`, is read as well. `server.auth.mode` is `none`, `header`, `bearer`, `mtls` or `both`.
 
 ## Documentation
 
