@@ -120,6 +120,8 @@ kafka:
             .arg(format!("127.0.0.1:{}", free_port()))
             .arg("run")
             .env("SSL_CERT_FILE", broker.pki.file("ca.crt"))
+            // The image sets it, and scalo refuses a Kafka TLS client without the floor file.
+            .env("OPENSSL_CONF", dir.path().join("openssl.cnf"))
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()

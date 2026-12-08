@@ -144,35 +144,38 @@ pub fn free_addr() -> SocketAddr {
 ///
 /// `ca.crt` signs `server` (valid for `localhost` and `127.0.0.1`) and `client`.
 /// `rogue-ca.crt` is an unrelated CA that signs `rogue-client`, for the cases
-/// where a peer must refuse or be refused. The client keys are RSA because
-/// Logstash's HTTP client reads no other kind, and the rest are P-256. Every
-/// file is world-readable, since a peer container may run as any user and
-/// these keys are throwaway.
+/// where a peer must refuse or be refused. Keys are P-384 signed with SHA-384,
+/// which the listeners' default `cnsa2` profile takes. `client-rsa` and
+/// `rogue-client-rsa` are the same pair on RSA keys, for Logstash's HTTP
+/// client, which reads no other kind. Every file is world-readable, since a
+/// peer container may run as any user and these keys are throwaway.
 pub struct Pki {
     dir: tempfile::TempDir,
 }
 
 const PKI_SCRIPT: &str = r#"set -e
 mkdir /pki && cd /pki
-key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1"; }
+key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$1"; }
 rsakey() { openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$1"; }
 ca() {
   key "$1.key"
-  openssl req -x509 -new -key "$1.key" -subj "/CN=$1" -days 2 \
+  openssl req -x509 -new -sha384 -key "$1.key" -subj "/CN=$1" -days 2 \
     -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out "$1.crt"
 }
 leaf() {
   "${4:-key}" "$1.key"
   openssl req -new -key "$1.key" -subj "/CN=$1" -out "$1.csr"
   printf '%s\n' "basicConstraints=CA:FALSE" "$3" > "$1.ext"
-  openssl x509 -req -in "$1.csr" -CA "$2.crt" -CAkey "$2.key" -CAcreateserial -days 2 -extfile "$1.ext" -out "$1.crt"
+  openssl x509 -req -sha384 -in "$1.csr" -CA "$2.crt" -CAkey "$2.key" -CAcreateserial -days 2 -extfile "$1.ext" -out "$1.crt"
 }
 ca ca
 ca rogue-ca
 leaf server ca "subjectAltName=DNS:localhost,IP:127.0.0.1
 extendedKeyUsage=serverAuth"
-leaf client ca "extendedKeyUsage=clientAuth" rsakey
-leaf rogue-client rogue-ca "extendedKeyUsage=clientAuth" rsakey
+leaf client ca "extendedKeyUsage=clientAuth"
+leaf rogue-client rogue-ca "extendedKeyUsage=clientAuth"
+leaf client-rsa ca "extendedKeyUsage=clientAuth" rsakey
+leaf rogue-client-rsa rogue-ca "extendedKeyUsage=clientAuth" rsakey
 rm -f *.csr *.ext *.srl
 chmod 644 *
 tar -cf - .

@@ -13,7 +13,7 @@
 //! producer is constructed here rather than taken from scalo because the
 //! delivery callback lives on the context handed to librdkafka at creation and
 //! scalo's context has no delivery body (scalo-rs#26). That builder applies no
-//! provider preset and refuses nothing, so the config goes through
+//! provider preset and checks only the TLS settings, so the config goes through
 //! [`crate::config::checked_client_config`] first, as `KafkaTransport::new`
 //! checks its own.
 //!
@@ -390,10 +390,15 @@ fn failure_reason(err: &KafkaError) -> String {
 /// scalo's high-throughput profile and `message_timeout`, as
 /// `message.timeout.ms`, form the profile-defaults layer, so the sizing
 /// surface and an operator's override under either librdkafka name win over both.
+///
+/// # Errors
+///
+/// [`Error::Config`] when scalo refuses the TLS settings, including a TLS
+/// client with `OPENSSL_CONF` unset and no `versions: tls12` exception.
 fn producer_config(
     config: &scalo::transport::KafkaConfig,
     message_timeout: Option<Duration>,
-) -> ClientConfig {
+) -> Result<ClientConfig> {
     let timeout_ms = message_timeout.map(|timeout| timeout.as_millis().to_string());
     let propagation_ms = HELD_TOPIC_PROPAGATION.as_millis().to_string();
     let mut defaults = PRODUCER_HIGH_THROUGHPUT.to_vec();
@@ -401,7 +406,7 @@ fn producer_config(
         defaults.push((MESSAGE_TIMEOUT_KEY, ms.as_str()));
         defaults.push((TOPIC_PROPAGATION_KEY, propagation_ms.as_str()));
     }
-    producer_client_config(config, &defaults)
+    producer_client_config(config, &defaults).map_err(|e| Error::Config(e.to_string()))
 }
 
 /// The librdkafka key bounding how long a topic the cluster does not serve is
@@ -566,9 +571,9 @@ impl KafkaSink {
     ///
     /// # Errors
     ///
-    /// [`Error::Config`] when the config names an unknown provider or a
-    /// transport scalo refuses; no client is built. [`Error::Transport`] when
-    /// librdkafka refuses to create the producer.
+    /// [`Error::Config`] when the config names an unknown provider, or a
+    /// transport or TLS settings scalo refuses. No client is built then.
+    /// [`Error::Transport`] when librdkafka refuses to create the producer.
     pub fn new(config: &KafkaConfig, held_message_timeout: Option<Duration>) -> Result<Self> {
         let scalo_config = config.to_scalo_kafka_config_for_producer()?;
         let delivery = Arc::new(DeliveryState::new());
@@ -590,7 +595,7 @@ impl KafkaSink {
         }
 
         let producer: ThreadedProducer<DeliveryObserver> =
-            producer_config(&scalo_config, held_message_timeout)
+            producer_config(&scalo_config, held_message_timeout)?
                 .create_with_context(observer)
                 .map_err(|e| Error::Transport(format!("failed to create Kafka producer: {e}")))?;
 
@@ -815,9 +820,15 @@ mod tests {
             .to_scalo_kafka_config_for_producer()
             .unwrap();
         client.provider = Some("confluent-cloud".to_string());
+        let checked = crate::config::checked_client_config(client).unwrap();
 
-        let producer =
-            producer_config(&crate::config::checked_client_config(client).unwrap(), None);
+        // scalo refuses a Kafka TLS client with no TLS 1.3 floor file.
+        let dir = tempfile::tempdir().unwrap();
+        let floor = dir.path().join("openssl.cnf");
+        let producer = temp_env::with_var("OPENSSL_CONF", Some(&floor), || {
+            producer_config(&checked, None)
+        })
+        .unwrap();
 
         assert_eq!(producer.get("security.protocol"), Some("sasl_ssl"));
         assert_eq!(producer.get("sasl.mechanism"), Some("PLAIN"));
@@ -836,7 +847,7 @@ mod tests {
         let scalo_config = KafkaConfig::default()
             .to_scalo_kafka_config_for_producer()
             .unwrap();
-        let client = producer_config(&scalo_config, None);
+        let client = producer_config(&scalo_config, None).unwrap();
         assert_eq!(client.get("statistics.interval.ms"), Some("0"));
     }
 
@@ -849,12 +860,16 @@ mod tests {
             .to_scalo_kafka_config_for_producer()
             .unwrap();
         assert_eq!(
-            producer_config(&scalo_config, None).get(MESSAGE_TIMEOUT_KEY),
+            producer_config(&scalo_config, None)
+                .unwrap()
+                .get(MESSAGE_TIMEOUT_KEY),
             None,
             "answers at enqueue keep librdkafka's own timeout"
         );
         assert_eq!(
-            producer_config(&scalo_config, held).get(MESSAGE_TIMEOUT_KEY),
+            producer_config(&scalo_config, held)
+                .unwrap()
+                .get(MESSAGE_TIMEOUT_KEY),
             Some("20000")
         );
 
@@ -862,7 +877,9 @@ mod tests {
             .to_scalo_kafka_config_for_producer()
             .unwrap();
         assert_eq!(
-            producer_config(&overridden, held).get(MESSAGE_TIMEOUT_KEY),
+            producer_config(&overridden, held)
+                .unwrap()
+                .get(MESSAGE_TIMEOUT_KEY),
             Some("5000")
         );
 
@@ -873,7 +890,8 @@ mod tests {
         let client = producer_config(
             &by_alias.to_scalo_kafka_config_for_producer().unwrap(),
             held,
-        );
+        )
+        .unwrap();
         assert_eq!(client.get("delivery.timeout.ms"), Some("5000"));
         assert_eq!(
             client.get(MESSAGE_TIMEOUT_KEY),
@@ -942,7 +960,8 @@ mod tests {
                 .librdkafka_overrides
                 .insert(key.to_string(), value.to_string());
         }
-        let client = producer_config(&named.to_scalo_kafka_config_for_producer().unwrap(), None);
+        let client =
+            producer_config(&named.to_scalo_kafka_config_for_producer().unwrap(), None).unwrap();
         assert_eq!(client.get("compression.type"), Some("lz4"));
         assert_eq!(client.get("linger.ms"), Some("5"));
         assert_eq!(
@@ -960,7 +979,8 @@ mod tests {
         let client = producer_config(
             &by_alias.to_scalo_kafka_config_for_producer().unwrap(),
             None,
-        );
+        )
+        .unwrap();
         assert_eq!(client.get("compression.codec"), Some("lz4"));
         assert_eq!(
             client.get("compression.type"),
