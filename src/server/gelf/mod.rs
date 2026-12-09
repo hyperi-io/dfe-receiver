@@ -20,8 +20,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
-use scalo::grippo::io::{Scanner, Step};
-use scalo::grippo::parse::{StreamConfig, StreamSplit};
+use scalo::grippo::framing::{ScanStep, Scanner, StreamConfig, StreamSplit};
 use scalo::tls::{ServerTls, ServerTlsOptions};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -94,14 +93,17 @@ impl Decoder for GelfFrameDecoder {
         src: &mut BytesMut,
     ) -> std::result::Result<Option<Self::Item>, Self::Error> {
         loop {
+            let discarding = self.scanner.discarding();
             let step = self.scanner.next(src, false);
-            if step == Step::Need {
+            if step == ScanStep::Need {
                 return Ok(None);
             }
             let taken = src.split_to(step.consume(src)).freeze();
+            // grippo reports an oversize message where it ends, so count it where it passes the limit.
             match step {
-                Step::Record { record, .. } => return Ok(Some(taken.slice(record))),
-                Step::Oversize { .. } => self.discarded += 1,
+                ScanStep::Record { record, .. } => return Ok(Some(taken.slice(record))),
+                ScanStep::Oversize { .. } if !discarding => self.discarded += 1,
+                _ if !discarding && self.scanner.discarding() => self.discarded += 1,
                 _ => {}
             }
         }

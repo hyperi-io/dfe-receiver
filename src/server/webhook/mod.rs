@@ -129,7 +129,7 @@ struct Caller {
     topic: String,
     auth: CallerAuth,
     body: WebhookBody,
-    filter: Option<cel::Program>,
+    filter: Option<scalo::expression::Expression>,
 }
 
 impl Caller {
@@ -187,7 +187,7 @@ impl Caller {
     /// non-zero. A filter that errors on the record, or answers with anything
     /// else, is a failure and not a drop.
     fn keeps(&self, record: &[u8]) -> std::result::Result<bool, Unpreparable> {
-        let Some(program) = &self.filter else {
+        let Some(expression) = &self.filter else {
             return Ok(true);
         };
         let Ok(serde_json::Value::Object(map)) =
@@ -197,13 +197,9 @@ impl Caller {
                 "record_not_json".into(),
             )));
         };
-        let context = scalo::expression::build_context(&map)
-            .map_err(|e| Unpreparable::Filter(format!("context: {e}")))?;
-        match program.execute(&context) {
-            Ok(cel::Value::Bool(b)) => Ok(b),
-            Ok(cel::Value::Int(n)) => Ok(n != 0),
-            Ok(cel::Value::UInt(n)) => Ok(n != 0),
-            Ok(cel::Value::Float(f)) => Ok(f != 0.0),
+        match expression.evaluate(&map) {
+            Ok(serde_json::Value::Bool(b)) => Ok(b),
+            Ok(serde_json::Value::Number(n)) => Ok(n.as_f64().is_some_and(|f| f != 0.0)),
             Ok(other) => Err(Unpreparable::Filter(format!(
                 "answered {other:?}, not a boolean or a number"
             ))),
@@ -561,18 +557,21 @@ mod tests {
 
     #[test]
     fn every_kept_element_is_kept_whole_and_the_drops_are_counted() {
-        let records = vec![
-            Bytes::from(r#"{"n":1}"#),
-            Bytes::from(r#"{"n":2}"#),
-            Bytes::from(r#"{"n":3}"#),
-        ];
-        let prepared = array_caller(Some("n != 2")).prepare(records).unwrap();
-        assert_eq!(prepared.dropped, 1);
-        let texts: Vec<String> = prepared
-            .records
-            .iter()
-            .map(|r| String::from_utf8(r.to_vec()).unwrap())
-            .collect();
-        assert_eq!(texts, [r#"{"n":1}"#, r#"{"n":3}"#]);
+        // A boolean verdict, and a number read as kept when non-zero.
+        for filter in ["n != 2", "n - 2"] {
+            let records = vec![
+                Bytes::from(r#"{"n":1}"#),
+                Bytes::from(r#"{"n":2}"#),
+                Bytes::from(r#"{"n":3}"#),
+            ];
+            let prepared = array_caller(Some(filter)).prepare(records).unwrap();
+            assert_eq!(prepared.dropped, 1, "{filter}");
+            let texts: Vec<String> = prepared
+                .records
+                .iter()
+                .map(|r| String::from_utf8(r.to_vec()).unwrap())
+                .collect();
+            assert_eq!(texts, [r#"{"n":1}"#, r#"{"n":3}"#], "{filter}");
+        }
     }
 }

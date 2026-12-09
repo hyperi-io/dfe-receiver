@@ -844,6 +844,12 @@ $defs:
         exception.
       type: string
       const: cnsa2-strict
+    - description: |-
+        Clients only: `cnsa2`, then TLS 1.2, AES-128-GCM, the ECDHE AES-GCM
+        TLS 1.2 suites, X25519MLKEM768, X25519 and P-256, and the RSA and
+        ECDSA schemes public CAs sign with.
+      type: string
+      const: public-web
   TlsException:
     description: |-
       A [`TlsException`] as config writes it. Each axis takes a list, or one
@@ -2468,7 +2474,9 @@ $defs:
     type: object
     properties:
       profile:
-        description: "`cnsa2` (default) or `cnsa2-strict`."
+        description: |-
+          `cnsa2` (default), `cnsa2-strict`, or `public-web` for an HTTP client
+          reaching public sites. A Kafka connection rejects `public-web`.
         $ref: "#/$defs/CryptoProfile"
         default: cnsa2
       exception:
@@ -2666,7 +2674,9 @@ $defs:
         type: boolean
         default: false
       profile:
-        description: "`cnsa2` (default) or `cnsa2-strict`."
+        description: |-
+          `cnsa2` (default), `cnsa2-strict`, or `public-web` for an HTTP client
+          reaching public sites. A Kafka connection rejects `public-web`.
         $ref: "#/$defs/CryptoProfile"
         default: cnsa2
       exception:

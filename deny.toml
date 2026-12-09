@@ -12,8 +12,7 @@ all-features = true
 
 [advisories]
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable, and no patched release exists. dfe-receiver uses it directly, and scalo, cel, file-rotate, netgauze-flow-pkt and syslog_loose depend on it too. Drop when the lock no longer resolves chrono." },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained, not vulnerable, and no patched release exists. cel 0.16's chrono feature pulls it, and CEL's timestamp() and duration() need it. Drop when cel moves off it." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable, and no patched release exists. netgauze-flow-pkt depends on it, and the netflow tests use it directly. Drop when the lock no longer resolves chrono." },
 ]
 
 [licenses]

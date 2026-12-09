@@ -135,23 +135,17 @@ fn parse(raw: &str, zone: Offset, now: fn() -> Timestamp) -> Record<'_> {
         .trim_end_matches(|c: char| c == '\0' || c.is_whitespace());
     let (pri, rest) = split_pri(line);
     if pri.is_some() && rest.starts_with("1 ") {
-        // syslog_loose takes and returns chrono types, converted here and in `from_chrono`.
-        let chrono_zone = chrono::FixedOffset::east_opt(zone.seconds());
-        let msg =
-            syslog_loose::parse_message_with_year_tz(line, |_| 0, chrono_zone, Variant::RFC5424);
+        let msg = syslog_loose::parse_message_with_year_tz(
+            line,
+            |_| 0,
+            Some(TimeZone::fixed(zone)),
+            Variant::RFC5424,
+        );
         if matches!(msg.protocol, Protocol::RFC5424(_)) {
             return from_5424(line, msg);
         }
     }
     parse_3164(pri, rest, zone, now)
-}
-
-/// A stamp `syslog_loose` read, in its own offset. A leap second is the :59
-/// second, as its civil fields read.
-fn from_chrono(at: chrono::DateTime<chrono::FixedOffset>) -> Option<ZonedDateTime> {
-    let nanos = at.timestamp_subsec_nanos() % 1_000_000_000;
-    let zone = TimeZone::fixed(Offset::from_seconds(at.offset().local_minus_utc()).ok()?);
-    Some(time_text::instant(at.timestamp(), nanos)?.to_zoned_datetime(zone))
 }
 
 /// The PRI value and the text after it, when `line` opens with a valid `<PRI>`.
@@ -188,7 +182,7 @@ fn from_5424<'a>(line: &'a str, msg: syslog_loose::Message<&'a str>) -> Record<'
     Record {
         facility: msg.facility,
         severity: msg.severity,
-        timestamp: msg.timestamp.and_then(from_chrono),
+        timestamp: msg.timestamp,
         hostname: msg.hostname,
         appname: msg.appname,
         procid: msg.procid.map(|p| match p {
@@ -1133,6 +1127,32 @@ mod tests {
                 east,
                 Some("2026-01-15T12:00:00-05:00"),
             ),
+            (
+                "<14>1 2026-03-01T08:05:09.123456789+11:00 h a - - - hi",
+                utc,
+                Some("2026-03-01T08:05:09.123456789+11:00"),
+            ),
+            (
+                "<14>1 2026-03-01T08:05:09.123456-05:30 h a - - - hi",
+                utc,
+                Some("2026-03-01T08:05:09.123456-05:30"),
+            ),
+            (
+                "<14>1 2026-03-01T08:05:09.5Z h a - - - hi",
+                east,
+                Some("2026-03-01T08:05:09.500+00:00"),
+            ),
+            (
+                "<14>1 2026-03-01T08:05:09.000000001Z h a - - - hi",
+                utc,
+                Some("2026-03-01T08:05:09.000000001+00:00"),
+            ),
+            // A leap second is the :59 second, its fraction kept.
+            (
+                "<14>1 2016-12-31T23:59:60.5Z h a - - - hi",
+                utc,
+                Some("2016-12-31T23:59:59.500+00:00"),
+            ),
             // A stamp that is not a date is no stamp.
             ("<14>Feb 30 10:00:00 host app: hi", utc, None),
             ("<14>Oct 11 25:14:15 host app: hi", utc, None),
@@ -1166,30 +1186,6 @@ mod tests {
             (1, at(2026, 1), 2026),
         ] {
             assert_eq!(year_for(month, &now), want, "month {month} at {now}");
-        }
-    }
-
-    #[test]
-    fn rfc3339_matches_chrono() {
-        use chrono::{TimeZone as _, Timelike as _};
-
-        let zones = [0, 11 * 3600, -(5 * 3600 + 30 * 60)];
-        let nanos = [0, 500_000_000, 123_000_000, 123_456_000, 123_456_789, 1];
-        for offset in zones {
-            for n in nanos {
-                let zone = chrono::FixedOffset::east_opt(offset).unwrap();
-                let ts = zone
-                    .with_ymd_and_hms(2026, 3, 1, 8, 5, 9)
-                    .unwrap()
-                    .with_nanosecond(n)
-                    .unwrap();
-                let converted = from_chrono(ts).unwrap();
-                assert_eq!(
-                    Rfc3339::zoned(&converted).to_string(),
-                    ts.to_rfc3339(),
-                    "{ts:?}"
-                );
-            }
         }
     }
 

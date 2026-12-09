@@ -22,7 +22,7 @@ doctest = false
 
 [dependencies]
 # The floor moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.73, <3", features = [
+scalo = { version = ">=2.14.74, <3", features = [
     "config",
     "config-reload",
     "config-schema",
@@ -57,7 +57,7 @@ scalo = { version = ">=2.14.73, <3", features = [
     # grippo's stream framer splits GELF TCP on its NUL delimiters.
     "grippo-framing",
     # grippo's syslog tables name a GELF level's severity.
-    "grippo-parse-syslog",
+    "grippo-format-syslog",
 ] }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
@@ -75,16 +75,16 @@ tokio-util = { version = "0.7.20", features = ["rt", "codec"] }
 tokio-stream = "0.1.19"
 futures-core = "0.3.34"
 
-sonic-rs = "0.5.11"
+sonic-rs = "0.5.12"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 
 axum = "0.8.9"
-bytes = "1.12.1"
+bytes = "1.12.2"
 tower = { version = "0.5.3", features = ["limit", "load-shed"] }
 tower-http = { version = "0.7.1", features = ["timeout", "limit"] }
-http = "1.5.0"
-hyper = { version = "1.12.0", features = ["server", "http1", "http2"] }
+http = "1.6.0"
+hyper = { version = "1.13.1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-auto", "service"] }
 
 # aws-lc-rs only: with ring compiled in too, rustls cannot pick a provider and every TLS listener panics.
@@ -97,29 +97,26 @@ tokio-rustls = "0.26.6"
 
 tower_governor = { version = "0.8", features = ["axum"] }
 
-ipnet = "2.12.2"
+ipnet = "2.12.3"
 ipnet-trie = "0.3.1"
 
 # Token hashing and webhook HMAC on the provider rustls and tonic already use.
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 
-# scalo compiles CEL but does not re-export `Program`, which the webhook filter holds. Same range as scalo.
-cel = { version = ">=0.16.1, <0.17", features = ["json"] }
-
-memchr = "2.8.3"
-rustc-hash = "2.1.3"
+memchr = "2.8.4"
+rustc-hash = "2.1.4"
 parking_lot = "0.13.0"
 arc-swap = "1.9.5"
 
 thiserror = "2.0.21"
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 
-clap = { version = "4.6.7", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
 
-syslog_loose = "0.23"
+syslog_loose = "0.24.0"
 
 # Fluent Forward. rmp, already under rmpv, gives the markers the Forward scanner reads.
 rmpv = "1.3.1"
@@ -130,10 +127,8 @@ snap = "1.1.2"
 
 base64 = "0.23.1"
 
-jiff = ">=1.0.0, <2"
-# Only where syslog_loose and netgauze take or return chrono types.
-chrono = "0.4.45"
-uuid = { version = "1.29.2", features = ["v4"] }
+jiff = ">=1.1.0, <2"
+uuid = { version = "1.29.3", features = ["v4"] }
 async-trait = "0.1.92"
 
 netgauze-flow-pkt = { version = ">=0.14.0, <0.15", features = ["serde", "codec"] }
@@ -144,7 +139,7 @@ quinn-udp = { version = ">=0.6.3, <0.7", default-features = false }
 dashmap = ">=6.2.1, <7"
 
 # Optional allocator. DFE policy is jemalloc only.
-tikv-jemallocator = { version = "0.7", optional = true }
+tikv-jemallocator = { version = "0.8.0", optional = true }
 
 reqwest = { version = "0.13.5", features = ["json"], optional = true }
 
@@ -159,18 +154,20 @@ tokio-test = "0.4.6"
 reqwest = { version = "0.13.5", features = ["json"] }
 dotenvy = "0.15.7"
 # The TLS client the listener tests handshake with.
-rustls = "0.23.46"
+rustls = "0.23.48"
 # aws-lc-rs only, like the runtime: ring beside it leaves rustls without a default provider.
-rcgen = { version = ">=0.14.10, <0.15", default-features = false, features = ["pem", "aws_lc_rs"] }
+rcgen = { version = ">=0.14.12, <0.15", default-features = false, features = ["pem", "aws_lc_rs"] }
 rdkafka = { version = ">=0.40.0, <0.41", features = ["cmake-build", "ssl", "sasl"] }
 temp-env = { version = "0.3.6", features = ["async_closure"] }
 pcap-file = ">=3.0.0, <4"
-sha2 = ">=0.11.1, <0.12"
+# The netflow tests build netgauze's chrono timestamps.
+chrono = "0.4.45"
+sha2 = ">=0.11.3, <0.12"
 # Allocation counts for benches/syslog_allocs.rs only.
 allocation-counter = "0.8.1"
 
 # Test support: contract e2e helpers, the Vector-compat gRPC client and the shared Kafka broker.
-scalo = { version = ">=2.14.73, <3", features = [
+scalo = { version = ">=2.14.74, <3", features = [
     "deployment-test-support",
     "transport-grpc-vector-compat",
     "transport-kafka-test-support",
