@@ -19,6 +19,7 @@ pub mod content_encoding;
 pub mod flow;
 pub mod fluent;
 mod frame_clock;
+mod frame_scan;
 pub mod gelf;
 pub mod grpc;
 mod hold;
