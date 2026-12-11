@@ -273,8 +273,16 @@ fn log_to_hyperdx_json(
         log.severity_text.clone()
     };
 
+    // An unset event time takes the observed time, as the OTel ClickHouse
+    // exporter does: otel_logs.Timestamp has no default.
+    let event_nanos = if log.time_unix_nano == 0 {
+        log.observed_time_unix_nano
+    } else {
+        log.time_unix_nano
+    };
+
     serde_json::json!({
-        "Timestamp": nanos_to_ch_datetime(log.time_unix_nano),
+        "Timestamp": nanos_to_ch_datetime(event_nanos),
         "ObservedTimestamp": nanos_to_ch_datetime(log.observed_time_unix_nano),
         "TraceId": bytes_to_hex(&log.trace_id),
         "SpanId": bytes_to_hex(&log.span_id),
@@ -1245,6 +1253,44 @@ mod tests {
         assert_eq!(sid.len(), 16, "SpanId should be 16 hex chars: {sid}");
         assert_eq!(json["ServiceName"], "api");
         assert_eq!(json["SeverityText"], "ERROR");
+    }
+
+    #[test]
+    fn test_convert_logs_hyperdx_timestamp_falls_back_to_observed() {
+        const EVENT: u64 = 1_771_459_200_000_000_000;
+        const OBSERVED: u64 = 1_771_459_260_500_000_000;
+        // (time_unix_nano, observed_time_unix_nano, nanos Timestamp should carry)
+        let cases = [
+            (EVENT, OBSERVED, EVENT),
+            (0, OBSERVED, OBSERVED),
+            (EVENT, 0, EVENT),
+            (0, 0, 0),
+        ];
+        for (time, observed, expected) in cases {
+            let request = pb::collector::logs::v1::ExportLogsServiceRequest {
+                resource_logs: vec![pb::logs::v1::ResourceLogs {
+                    resource: None,
+                    scope_logs: vec![pb::logs::v1::ScopeLogs {
+                        scope: None,
+                        log_records: vec![pb::logs::v1::LogRecord {
+                            time_unix_nano: time,
+                            observed_time_unix_nano: observed,
+                            ..Default::default()
+                        }],
+                        schema_url: String::new(),
+                    }],
+                    schema_url: String::new(),
+                }],
+            };
+            let payloads = convert_logs(&request, OtlpMode::HyperDx).unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&payloads[0].json).unwrap();
+            assert_eq!(
+                json["Timestamp"],
+                nanos_to_ch_datetime(expected),
+                "time {time}, observed {observed}"
+            );
+            assert_eq!(json["ObservedTimestamp"], nanos_to_ch_datetime(observed));
+        }
     }
 
     #[test]
