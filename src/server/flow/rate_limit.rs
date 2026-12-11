@@ -67,15 +67,23 @@ impl PerSourceRateLimiter {
 
     /// `try_acquire` at a supplied clock reading, so tests run without real time.
     fn acquire_at(&self, src: IpAddr, now_us: u32) -> bool {
-        if self.buckets.len() >= self.cfg.cache_size && !self.buckets.contains_key(&src) {
+        // A known source takes one shard read lock. `len()` read-locks every
+        // shard, so only a new source pays for it.
+        if let Some(entry) = self.buckets.get(&src) {
+            return self.take_token(entry.value(), now_us);
+        }
+        if self.buckets.len() >= self.cfg.cache_size {
             self.make_room(now_us);
         }
         let entry = self
             .buckets
             .entry(src)
             .or_insert_with(|| AtomicBucket::new(self.cfg.burst, now_us));
-        let bucket = entry.value();
+        self.take_token(entry.value(), now_us)
+    }
 
+    /// Take one token from `bucket` after refilling it to `now_us`.
+    fn take_token(&self, bucket: &AtomicBucket, now_us: u32) -> bool {
         loop {
             let cur = bucket.state.load(Ordering::Acquire);
             let (mut tokens, last_us) = unpack(cur);
