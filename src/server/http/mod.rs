@@ -1151,30 +1151,32 @@ fn split_batch_body(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
 /// more than one non-blank line AND the first parses as a complete value. A
 /// later malformed line is left to per-event validation, which routes it to
 /// the DLQ without taking the rest of the batch with it.
+///
+/// Each payload shares the body's buffer, so the body stays allocated until
+/// the last event of the batch is dropped.
 fn split_ndjson(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
-    let lines: Vec<&[u8]> = body
+    let mut lines = body
         .split(|&b| b == b'\n')
         .map(<[u8]>::trim_ascii)
-        .filter(|line| !line.is_empty())
-        // Bound the scan itself: without it a body of "1\n" repeated builds a
-        // slice per two bytes before the cap below could reject it.
-        .take(MAX_BATCH_EVENTS + 1)
-        .collect();
-
-    if lines.len() < 2 {
-        return None;
-    }
+        .filter(|line| !line.is_empty());
+    let first = lines.next()?;
+    let second = lines.next()?;
     // Too deep to parse stays unsplit, and the pipeline refuses the whole body.
-    if !json_depth_within(lines[0], MAX_PARSE_DEPTH) {
+    if !json_depth_within(first, MAX_PARSE_DEPTH) {
         return None;
     }
-    sonic_rs::from_slice::<sonic_rs::LazyValue>(lines[0]).ok()?;
-    if lines.len() > MAX_BATCH_EVENTS {
-        return Some(Err(Error::Validation(format!(
-            "batch exceeds {MAX_BATCH_EVENTS} events"
-        ))));
+    sonic_rs::from_slice::<sonic_rs::LazyValue>(first).ok()?;
+    let mut payloads = vec![body.slice_ref(first), body.slice_ref(second)];
+    for line in lines {
+        // Checked per line, so a body of "1\n" repeated stops at the cap.
+        if payloads.len() == MAX_BATCH_EVENTS {
+            return Some(Err(Error::Validation(format!(
+                "batch exceeds {MAX_BATCH_EVENTS} events"
+            ))));
+        }
+        payloads.push(body.slice_ref(line));
     }
-    Some(Ok(lines.into_iter().map(Bytes::copy_from_slice).collect()))
+    Some(Ok(payloads))
 }
 
 /// Split a top-level JSON array body into one payload per element.
@@ -1185,8 +1187,9 @@ fn split_ndjson(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
 /// stays a single event. Every other transport already splits before the
 /// pipeline.
 ///
-/// Each element is copied out as its original bytes: an integer wider than
-/// `u64` does not survive a parse to a value tree and back.
+/// Each element keeps its original bytes, as a view into the body's buffer:
+/// an integer wider than `u64` does not survive a parse to a value tree and
+/// back.
 ///
 /// `Some(Err(..))` is an array that exceeded [`MAX_BATCH_EVENTS`] and must be
 /// rejected rather than forwarded whole.
@@ -1201,8 +1204,8 @@ pub(crate) fn split_json_array(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
     // The element iterator stops at the closing bracket, so anything trailing
     // it would be dropped silently; this rejects the whole body instead.
     sonic_rs::from_slice::<sonic_rs::LazyValue>(body).ok()?;
-    // A &[u8] input keeps every LazyValue borrowed from the body; a &Bytes
-    // input would copy it into a FastStr first.
+    // A &[u8] input keeps every LazyValue borrowed from the body, which
+    // slice_ref needs. A &Bytes input would copy it into a FastStr first.
     let mut payloads = Vec::new();
     for element in sonic_rs::to_array_iter(&body[..]) {
         if payloads.len() == MAX_BATCH_EVENTS {
@@ -1210,9 +1213,7 @@ pub(crate) fn split_json_array(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
                 "batch exceeds {MAX_BATCH_EVENTS} events"
             ))));
         }
-        payloads.push(Bytes::copy_from_slice(
-            element.ok()?.as_raw_str().as_bytes(),
-        ));
+        payloads.push(body.slice_ref(element.ok()?.as_raw_str().as_bytes()));
     }
     Some(Ok(payloads))
 }
@@ -1316,15 +1317,31 @@ mod tests {
     }
 
     fn split_ok(body: &Bytes) -> Vec<Bytes> {
-        split_json_array(body)
+        let payloads = split_json_array(body)
             .expect("an array body splits")
-            .expect("within the batch cap")
+            .expect("within the batch cap");
+        assert_shares_body(body, &payloads);
+        payloads
     }
 
     fn batch_ok(body: &Bytes) -> Vec<Bytes> {
-        split_batch_body(body)
+        let payloads = split_batch_body(body)
             .expect("a batched body splits")
-            .expect("within the batch cap")
+            .expect("within the batch cap");
+        assert_shares_body(body, &payloads);
+        payloads
+    }
+
+    /// Every payload is a view into the body's buffer, never a copy.
+    fn assert_shares_body(body: &Bytes, payloads: &[Bytes]) {
+        let body = body.as_ptr_range();
+        for payload in payloads {
+            let part = payload.as_ptr_range();
+            assert!(
+                body.start <= part.start && part.end <= body.end,
+                "payload copied out of the body"
+            );
+        }
     }
 
     #[test]
