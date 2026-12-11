@@ -2,6 +2,75 @@
 
 How the published binary is optimised, the dials that change throughput at run time, and how to profile the receiver. The allocator is jemalloc and nothing else.
 
+It also holds the `instr` bench's instruction counts for the ingest paths. Every count table shares this provenance:
+
+- CPU: x86_64, a 12th-generation Intel Core mobile CPU with performance and efficiency cores, the run pinned to one performance-core thread. DFE's default nodes are arm64 and there is no arm64 bench host, so there are no arm64 counts.
+- Build: the `bench` profile, which is the release profile's opt-level 3 and one codegen unit with thin LTO and unwinding panics. The shipped release build adds fat LTO, PGO and BOLT and aborts on panic, so a count here is not the shipped binary's.
+- Allocator: jemalloc, through the `jemalloc` feature, as shipped.
+- Runner: Gungraun and `gungraun-runner` at the version `Cargo.lock` resolves, recorded with each row.
+- Backend and event: Gungraun's perf backend in direct mode, counting `instructions:u`. That is every userspace instruction any thread of the process runs between the start and the end of an arm's iterations.
+
+## Running the instruction counts
+
+On an idle Linux host, in this order:
+
+1. Check the 1-minute load average is under 0.1.
+2. Build unpinned: `cargo bench --bench instr --features jemalloc,bench-internals --no-run`.
+3. Warm CPU 0 for 45 s: `taskset -c 0 timeout 45 sh -c 'while :; do :; done'`.
+4. Run pinned to CPU 0, with `perf` on `PATH` and `gungraun-runner` at the version `Cargo.lock` resolves. `hyperi-ci bench install-runner` installs it.
+
+```bash
+taskset -c 0 cargo bench -p dfe-receiver --bench instr --features jemalloc,bench-internals -- --default-tool=perf --nocapture
+```
+
+On a hybrid CPU, perf reports `cpu_core` and `cpu_atom` lines, and the two are summed. `BENCH_CORPUS` points the bench at another fixture root, else it reads `benches/instr/fixtures` from the package root. Each arm's teardown prints one JSON line prefixed `BENCH_ROW`, record `observed`, and fails the run when the count, the result digest or the thread set is wrong. The run writes one `inventory` row an arm, with its N, B, unit, path and declared threads, to `instr-inventory.jsonl` under `target/gungraun/dfe-receiver/instr/`. The tables below come from [performance.tsv](performance.tsv), one row an arm a revision.
+
+`bench-internals` exposes two crate-private functions to the bench, the HTTP body split and the syslog text decode. The shipped build never enables it.
+
+## Techniques
+
+Techniques that won on a W bench, carried to the rest of the code. None yet: a row needs a conclusive win against a baseline.
+
+| Technique | What it does | Where it won | Gain | Code it needs |
+|---|---|---|---|---|
+
+Tried and lost, none yet:
+
+| Technique | Where | What it cost |
+|---|---|---|
+
+## Workloads
+
+W1 is one HTTP POST body of B = 100 NDJSON records, cycled from 4 Elastic Agent and Filebeat records (`benches/instr/fixtures/w1/events.ndjson`), taken one stage further by each arm. The router runs a rule for each record's dataset, and the HTTP listener is bound to one org.
+
+| Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint |
+|---|---|---|---|---|---|---|---|---|---|
+| `control_copy_batch_b100` | A copy of each record, the drift check no receiver change touches | control | 20,000 | 100 | batch | baseline pending `hyperi-ci bench table` | - | - | - |
+| `split_batch_b100` | The NDJSON split, one payload a record | ndjson | 20,000 | 100 | batch | baseline pending `hyperi-ci bench table` | - | - | - |
+| `depth_batch_b100` | The nesting-depth check | ndjson | 20,000 | 100 | batch | baseline pending `hyperi-ci bench table` | - | - | - |
+| `validate_batch_b100` | Validation as a JSON object | ndjson | 20,000 | 100 | batch | baseline pending `hyperi-ci bench table` | - | - | - |
+| `route_batch_b100` | The `_org_id` and original-event strips, the rules, the org clamp and the header fields | ndjson, sent | 20,000 | 100 | batch | baseline pending `hyperi-ci bench table` | - | - | - |
+| `pipeline_batch_b100` | The pipeline's own batch handling and dispatch to the discard destination | ndjson, sent, discard | 20,000 | 100 | batch | baseline pending `hyperi-ci bench table` | - | - | - |
+
+The pipeline arm runs the pipeline on a current-thread Tokio runtime, one `block_on` a batch, with `loader.transport: memory`. The receiver maps that to an in-process sink that drops each routed record at dispatch, with no buffer and no scalo transport behind it. Outside every arm: the socket, the HTTP handler's admission check, its request metrics, the gzip decode and the gRPC or Kafka wire framing.
+
+W1 path files: `src/server/http/mod.rs` (the body split), `src/validation/`, `src/routing/`, `src/tenancy.rs`, `src/pipeline/` and `src/metrics/mod.rs`.
+
+W2 is a syslog TCP stream: B = 100 lines off one TCP read, cycled from 8 lines (`benches/instr/fixtures/w2/lines.txt`): each W1 record's device log line as RFC 3164, then the same line under an RFC 5424 header. The frame arms are A/B, LF against octet-counted framing. The convert arm and every arm after it frame on LF.
+
+| Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint |
+|---|---|---|---|---|---|---|---|---|---|
+| `control_copy_batch_b100` | A copy of each line, the drift check no receiver change touches | control | 20,000 | 100 | batch | baseline pending `hyperi-ci bench table` | - | - | - |
+| `frame_lf_batch_b100` | RFC 6587 framing of an LF-delimited stream | lf | 20,000 | 100 | batch | baseline pending `hyperi-ci bench table` | - | - | - |
+| `frame_octet_batch_b100` | RFC 6587 framing of an octet-counted stream | octet | 20,000 | 100 | batch | baseline pending `hyperi-ci bench table` | - | - | - |
+| `convert_batch_b100` | The text decode and the RFC 3164 or RFC 5424 parse to JSON | lf, 3164 and 5424 | 20,000 | 100 | batch | baseline pending `hyperi-ci bench table` | - | - | - |
+| `route_batch_b100` | The depth check, validation, the strips, the rules, the org clamp and the header fields | lf, 3164 and 5424, built | 20,000 | 100 | batch | baseline pending `hyperi-ci bench table` | - | - | - |
+| `pipeline_batch_b100` | The pipeline's own batch handling and dispatch to the discard destination | lf, 3164 and 5424, built, discard | 20,000 | 100 | batch | baseline pending `hyperi-ci bench table` | - | - | - |
+
+The pipeline arm runs as W1's does. Outside every arm: the socket read, the listener's per-frame metrics and the hold loop around the pipeline.
+
+W2 path files: `src/server/syslog/framing.rs`, `src/server/frame_scan.rs`, `src/server/syslog/mod.rs` (the text decode), `src/server/syslog/convert.rs`, `src/server/time_text.rs`, `src/server/raw_capture.rs`, and W1's `src/validation/`, `src/routing/`, `src/tenancy.rs`, `src/pipeline/` and `src/metrics/mod.rs`.
+
 ## The build
 
 hyperi-ci builds the binary at an optimisation tier set by the release channel, with no opt-in. The rules are in hyperi-ci's [docs/runtime/pgo-bolt.md](https://github.com/hyperi-io/hyperi-ci/blob/main/docs/runtime/pgo-bolt.md).

@@ -173,12 +173,18 @@ scalo = { version = ">=2.14.74, <3", features = [
     "transport-kafka-test-support",
 ] }
 
+# Instruction counts for benches/instr only. Its perf mode runs on Linux alone.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gungraun = "0.20.1"
+
 [features]
 default = ["otlp"]
 otlp = []
 jemalloc = ["dep:tikv-jemallocator"]
 # PGO workload driver (scripts/pgo-workload.sh). It sends OTLP logs, so it needs otlp.
 pgo-driver = ["dep:reqwest", "otlp"]
+# Crate-private hot paths, exposed to benches/instr and nothing else.
+bench-internals = []
 
 [profile.release]
 lto = "thin"
@@ -223,6 +229,12 @@ harness = false
 [[bench]]
 name = "gelf"
 harness = false
+
+[[bench]]
+name = "instr"
+path = "benches/instr/main.rs"
+harness = false
+required-features = ["jemalloc", "bench-internals"]
 
 [[bin]]
 name = "pgo-driver"

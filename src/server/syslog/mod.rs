@@ -53,7 +53,7 @@ fn listener_ingest() -> Ingest {
 /// promises UTF-8 only behind a BOM, so a message that is not valid UTF-8 is
 /// kept with each invalid sequence replaced by U+FFFD and counted. Valid input
 /// is borrowed, not copied.
-fn decode_lossy<'a>(bytes: &'a [u8], metrics: &Metrics) -> Cow<'a, str> {
+pub(crate) fn decode_lossy<'a>(bytes: &'a [u8], metrics: &Metrics) -> Cow<'a, str> {
     let text = String::from_utf8_lossy(bytes);
     if matches!(text, Cow::Owned(_)) {
         metrics.inc_lossy_decode(TRANSPORT);
