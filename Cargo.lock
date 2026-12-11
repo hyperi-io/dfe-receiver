@@ -1170,7 +1170,7 @@ dependencies = [
  "ciborium",
  "clap",
  "criterion-plot",
- "itertools 0.13.0",
+ "itertools",
  "num-traits",
  "oorandom",
  "page_size",
@@ -1190,7 +1190,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8d80a2f4f5b554395e47b5d8305bc3d27813bacb73493eb1001e8f76dae29ea"
 dependencies = [
  "cast",
- "itertools 0.13.0",
+ "itertools",
 ]
 
 [[package]]
@@ -1932,12 +1932,13 @@ dependencies = [
 [[package]]
 name = "grippo"
 version = "0.1.0"
-source = "git+https://github.com/hyperi-io/grippo-rs?rev=f3af880ab2f8cd310b3f506fdc4ce273bda5d098#f3af880ab2f8cd310b3f506fdc4ce273bda5d098"
+source = "git+https://github.com/hyperi-io/grippo-rs?rev=bb3d4e1a0c2ff246d077f46654c07a6e5bd2e825#bb3d4e1a0c2ff246d077f46654c07a6e5bd2e825"
 dependencies = [
  "ahash",
  "aho-corasick",
  "cel",
  "encoding_rs",
+ "hashbrown 0.17.2",
  "hmac",
  "iban_validate",
  "jiff",
@@ -2398,15 +2399,6 @@ name = "itertools"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
-dependencies = [
- "either",
-]
-
-[[package]]
-name = "itertools"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
 dependencies = [
  "either",
 ]
@@ -3583,7 +3575,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
- "itertools 0.15.0",
+ "itertools",
  "log",
  "multimap",
  "petgraph",
@@ -3604,7 +3596,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.15.0",
+ "itertools",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -4391,7 +4383,7 @@ dependencies = [
 [[package]]
 name = "scalo"
 version = "0.0.0"
-source = "git+https://github.com/hyperi-io/scalo-rs?rev=8c22b32f7bf537dbe3bb489ba91381b13c6b5722#8c22b32f7bf537dbe3bb489ba91381b13c6b5722"
+source = "git+https://github.com/hyperi-io/scalo-rs?rev=de115823a8128bd5e1021b47582b218c283172e1#de115823a8128bd5e1021b47582b218c283172e1"
 dependencies = [
  "aes-gcm",
  "arc-swap",

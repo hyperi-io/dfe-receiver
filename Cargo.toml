@@ -10,6 +10,7 @@
 name = "dfe-receiver"
 version = "1.15.10"
 edition = "2024"
+rust-version = "1.100"
 description = "The front door of a DFE deployment: takes events in the protocols agents already speak and hands them on as JSON."
 license-file = "LICENSE"
 repository = "https://github.com/hyperi-io/dfe-receiver"
@@ -23,7 +24,7 @@ doctest = false
 [dependencies]
 # A scalo-rs commit until a scalo release carries grippo's public Fields::write_json.
 # Back on a version range, its floor moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "8c22b32f7bf537dbe3bb489ba91381b13c6b5722", version = "0.0.0", features = [
+scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "de115823a8128bd5e1021b47582b218c283172e1", version = "0.0.0", features = [
     "config",
     "config-reload",
     "config-schema",
@@ -174,7 +175,7 @@ sha2 = ">=0.11.3, <0.12"
 allocation-counter = "0.8.1"
 
 # Test support: contract e2e helpers, the Vector-compat gRPC client and the shared Kafka broker.
-scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "8c22b32f7bf537dbe3bb489ba91381b13c6b5722", version = "0.0.0", features = [
+scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "de115823a8128bd5e1021b47582b218c283172e1", version = "0.0.0", features = [
     "deployment-test-support",
     "transport-grpc-vector-compat",
     "transport-kafka-test-support",
