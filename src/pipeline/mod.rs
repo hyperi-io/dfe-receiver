@@ -3426,10 +3426,11 @@ mod tests {
         assert_eq!(state.sink_confirmation, SinkConfirmation::None);
     }
 
-    /// Held, a record too large for the topic and for a Kafka-only DLQ is
-    /// answered refused for good: retrying would be refused the same, for ever.
+    /// Held, a record too large for the topic goes to a Kafka-only DLQ capped,
+    /// never dropped as too large for it. That DLQ's broker is unreachable, so
+    /// the sender is told to retry.
     #[tokio::test]
-    async fn a_record_too_large_for_the_bus_and_its_dlq_is_answered_not_retried() {
+    async fn a_record_too_large_for_the_bus_goes_to_its_capped_dlq() {
         let mut config = test_config();
         unroutable_bus(&mut config);
         config.routing.dlq = crate::config::DlqConfig {
@@ -3449,14 +3450,12 @@ mod tests {
             state.process_batch_acked(&[record], &holding(&state), None, &http()),
         )
         .await
-        .expect("answered without waiting on the DLQ");
+        .expect("answered once the DLQ write fails");
 
-        assert!(outcome.unavailable.is_none(), "{:?}", outcome.unavailable);
-        assert_eq!(outcome.rejected, 1, "refused for good, not a retry");
+        assert_eq!(outcome.rejected, 0, "not dropped as too large for the DLQ");
         assert!(
-            outcome
-                .into_error()
-                .is_some_and(|e| matches!(e, Error::Rejected(_)))
+            outcome.into_error().is_some_and(|e| e.is_retryable()),
+            "the sender keeps the record"
         );
     }
 
