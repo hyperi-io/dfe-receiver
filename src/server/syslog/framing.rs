@@ -23,8 +23,11 @@
 
 use std::io;
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
+use scalo::grippo::framing::{CarriageReturns, StreamConfig, StreamSplit};
 use tokio_util::codec::Decoder;
+
+use crate::server::frame_scan::FrameScan;
 
 /// Default maximum syslog message size (64 KiB).
 pub const DEFAULT_MAX_LENGTH: usize = 64 * 1024;
@@ -32,33 +35,9 @@ pub const DEFAULT_MAX_LENGTH: usize = 64 * 1024;
 /// Default largest octet count trusted as one (256 KiB).
 pub const DEFAULT_MAX_FRAME: usize = 256 * 1024;
 
-/// Where the decoder is between frames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    /// At the start of a frame.
-    Start,
-    /// Inside an oversize octet-counted message, with this many bytes left.
-    Skip(usize),
-    /// Inside an oversize line, up to its LF.
-    Discard,
-}
-
-/// How a frame opens.
-enum Opening {
-    /// `<count> <`: an octet-counted frame whose message starts after `header` bytes.
-    Counted { header: usize, count: usize },
-    /// Digits so far with nothing yet to tell a count from a line.
-    Undecided,
-    /// Anything else, framed by its LF.
-    Line,
-}
-
-/// Syslog TCP framing decoder implementing RFC 6587.
+/// Syslog TCP framing decoder: grippo's octet-counted stream scanner as a codec.
 pub struct SyslogFrameDecoder {
-    max_length: usize,
-    max_frame: usize,
-    state: State,
-    discarded: u64,
+    frames: FrameScan,
 }
 
 impl SyslogFrameDecoder {
@@ -71,52 +50,27 @@ impl SyslogFrameDecoder {
     /// A decoder taking messages up to `max_length` bytes, with counts trusted
     /// up to `max_frame`, raised to `max_length` when below it.
     pub fn with_max_frame(max_length: usize, max_frame: usize) -> Self {
+        let mut config = StreamConfig::default();
+        config.split = StreamSplit::OctetCounted;
+        config.max_bytes = max_length;
+        config.max_frame_bytes = max_frame;
+        // A frame is its bytes: the parser deals with a `\r` and a leading byte order mark.
+        config.carriage_returns = CarriageReturns::Keep;
+        config.strip_bom = false;
         Self {
-            max_length,
-            max_frame: max_frame.max(max_length),
-            state: State::Start,
-            discarded: 0,
+            frames: FrameScan::new(&config),
         }
     }
 
     /// Messages discarded for their size since the last call.
     pub fn take_discarded(&mut self) -> u64 {
-        std::mem::take(&mut self.discarded)
-    }
-
-    /// How the frame at the start of `src` opens.
-    fn opening(&self, src: &[u8]) -> Opening {
-        if !matches!(src.first(), Some(b'1'..=b'9')) {
-            return Opening::Line;
-        }
-        let mut count: usize = 0;
-        for (i, &b) in src.iter().enumerate() {
-            if b.is_ascii_digit() {
-                count = match count
-                    .checked_mul(10)
-                    .and_then(|c| c.checked_add(usize::from(b - b'0')))
-                {
-                    Some(c) if c <= self.max_frame => c,
-                    _ => return Opening::Line,
-                };
-                continue;
-            }
-            return match (b, src.get(i + 1)) {
-                (b' ', Some(b'<')) => Opening::Counted {
-                    header: i + 1,
-                    count,
-                },
-                (b' ', None) => Opening::Undecided,
-                _ => Opening::Line,
-            };
-        }
-        Opening::Undecided
+        self.frames.take_discarded()
     }
 }
 
 impl crate::server::frame_clock::Framing for SyslogFrameDecoder {
     fn mid_frame(&self) -> bool {
-        self.state != State::Start
+        self.frames.discarding()
     }
 }
 
@@ -131,89 +85,22 @@ impl Decoder for SyslogFrameDecoder {
     type Error = io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        loop {
-            match self.state {
-                State::Start => {}
-                State::Skip(left) => {
-                    let take = left.min(src.len());
-                    src.advance(take);
-                    if take < left {
-                        self.state = State::Skip(left - take);
-                        return Ok(None);
-                    }
-                    self.state = State::Start;
-                }
-                State::Discard => {
-                    let Some(lf) = memchr::memchr(b'\n', src) else {
-                        src.clear();
-                        return Ok(None);
-                    };
-                    src.advance(lf + 1);
-                    self.state = State::Start;
-                }
-            }
-
-            let blank = src.iter().take_while(|&&b| b == b'\n').count();
-            src.advance(blank);
-            if src.is_empty() {
-                return Ok(None);
-            }
-
-            match self.opening(src) {
-                Opening::Counted { header, count } if count > self.max_length => {
-                    self.discarded += 1;
-                    src.advance(header);
-                    self.state = State::Skip(count);
-                    continue;
-                }
-                Opening::Counted { header, count } => {
-                    let total = header + count;
-                    if src.len() < total {
-                        src.reserve(total - src.len());
-                        return Ok(None);
-                    }
-                    let frame = src.split_to(total).freeze();
-                    return Ok(Some(frame.slice(header..)));
-                }
-                Opening::Undecided => return Ok(None),
-                Opening::Line => {}
-            }
-
-            match memchr::memchr(b'\n', src) {
-                Some(lf) if lf <= self.max_length => {
-                    let frame = src.split_to(lf + 1).freeze();
-                    return Ok(Some(frame.slice(..lf)));
-                }
-                Some(lf) => {
-                    self.discarded += 1;
-                    src.advance(lf + 1);
-                }
-                None if src.len() > self.max_length => {
-                    self.discarded += 1;
-                    src.clear();
-                    self.state = State::Discard;
-                    return Ok(None);
-                }
-                None => return Ok(None),
-            }
-        }
+        Ok(self.frames.next(src, false))
     }
 
     /// A sender that closes after a last line with no newline still sent that
-    /// line, so it is the final frame. A partial octet-counted frame is not.
+    /// line, trimmed, so it is the final frame. A partial octet-counted frame is not.
     fn decode_eof(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if let Some(frame) = self.decode(src)? {
+        if let Some(frame) = self.frames.next(src, false) {
             return Ok(Some(frame));
         }
-        let rest = src.split();
-        let rest = rest.trim_ascii();
-        if rest.is_empty()
-            || self.state != State::Start
-            || matches!(self.opening(rest), Opening::Counted { .. })
-        {
-            return Ok(None);
+        while let Some(last) = self.frames.next(src, true) {
+            let trimmed = last.trim_ascii();
+            if !trimmed.is_empty() {
+                return Ok(Some(last.slice_ref(trimmed)));
+            }
         }
-        Ok(Some(Bytes::copy_from_slice(rest)))
+        Ok(None)
     }
 }
 
@@ -225,6 +112,27 @@ impl Decoder for SyslogFrameDecoder {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::server::frame_clock::Framing;
+    use crate::server::frame_scan::equivalence::{Read, chunks, read};
+    use crate::server::syslog::oracle;
+
+    fn read_new(max: usize, max_frame: usize, reads: &[&[u8]]) -> Read {
+        read(
+            SyslogFrameDecoder::with_max_frame(max, max_frame),
+            reads,
+            SyslogFrameDecoder::take_discarded,
+            SyslogFrameDecoder::mid_frame,
+        )
+    }
+
+    fn read_old(max: usize, max_frame: usize, reads: &[&[u8]]) -> Read {
+        read(
+            oracle::SyslogFrameDecoder::with_max_frame(max, max_frame),
+            reads,
+            oracle::SyslogFrameDecoder::take_discarded,
+            oracle::SyslogFrameDecoder::mid_frame,
+        )
+    }
 
     /// Every frame `data` holds, fed `chunk` bytes at a time and read to the
     /// end of the stream when `eof`, with the count of messages discarded.
@@ -275,6 +183,7 @@ mod tests {
     }
 
     /// The default limits, except where a case sets its own.
+    #[allow(clippy::too_many_lines, reason = "one table of cases")]
     fn cases() -> Vec<Case> {
         let big_octet = format!("70000 <14>{}", "a".repeat(70_000 - 4));
         let big_line = format!("<14>{}\n", "b".repeat(70_000));
@@ -362,6 +271,21 @@ mod tests {
                 &[b"<14>ok"],
                 2,
             ),
+            // An oversize message is counted once it passes the limit, before its end arrives.
+            case(
+                "oversize_line_still_arriving",
+                format!("<14>{}", "d".repeat(70_000)),
+                false,
+                &[],
+                1,
+            ),
+            case(
+                "oversize_octet_still_arriving",
+                format!("<14>one\n70000 <14>{}", "e".repeat(66_000)),
+                false,
+                &[b"<14>one"],
+                1,
+            ),
             // A count past the frame limit is read as a line.
             case(
                 "untrusted_count_is_a_line",
@@ -414,6 +338,14 @@ mod tests {
                 &[b"<14>one", b"2026"],
                 0,
             ),
+            // A count after white space opens a line, at the end of the stream too.
+            case(
+                "space_then_count_at_eof",
+                *b"<14>one\n 11 <14>x",
+                true,
+                &[b"<14>one", b"11 <14>x"],
+                0,
+            ),
             case(
                 "oversize_line_cut_by_eof",
                 format!("<14>{}", "c".repeat(70_000)),
@@ -425,7 +357,7 @@ mod tests {
     }
 
     /// Each case decodes the same whether its bytes arrive at once, in small
-    /// pieces or one at a time.
+    /// pieces or one at a time, and as the pre-swap decoder read it.
     #[test]
     fn frames_survive_oversize_neighbours_digit_led_lines_and_split_reads() {
         let mut failures = Vec::new();
@@ -443,6 +375,15 @@ mod tests {
                             .iter()
                             .map(|f| String::from_utf8_lossy(&f[..f.len().min(40)]))
                             .collect::<Vec<_>>(),
+                    ));
+                }
+                let reads: Vec<&[u8]> = c.data.chunks(chunk.max(1)).collect();
+                if read_new(DEFAULT_MAX_LENGTH, DEFAULT_MAX_FRAME, &reads)
+                    != read_old(DEFAULT_MAX_LENGTH, DEFAULT_MAX_FRAME, &reads)
+                {
+                    failures.push(format!(
+                        "{} (chunk {chunk}): differs from the pre-swap decoder",
+                        c.name
                     ));
                 }
             }
@@ -467,5 +408,32 @@ mod tests {
         let mut decoder = SyslogFrameDecoder::default();
         let mut buf = BytesMut::new();
         assert!(decoder.decode(&mut buf).unwrap().is_none());
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(20_000))]
+
+        /// Any stream, cut into reads anywhere, gives the pre-swap decoder's
+        /// messages, discard counts, held state and end of stream after every read.
+        #[test]
+        fn every_stream_reads_as_the_pre_swap_decoder_read_it(
+            tokens in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    &b"\n"[..], b" ", b"\t", b"\r", b"<", b"0", b"1", b"2", b"3", b"9", b"a",
+                    b"\xe9", b"\xef\xbb\xbf",
+                ]),
+                0..48,
+            ),
+            cuts in proptest::collection::vec(0usize..64, 0..8),
+            max in 1usize..12,
+            max_frame in 1usize..16,
+        ) {
+            let data: Vec<u8> = tokens.concat();
+            let reads = chunks(&data, cuts);
+            proptest::prop_assert_eq!(
+                read_new(max, max_frame, &reads),
+                read_old(max, max_frame, &reads)
+            );
+        }
     }
 }

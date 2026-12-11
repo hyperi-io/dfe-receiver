@@ -20,7 +20,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
-use scalo::grippo::framing::{ScanStep, Scanner, StreamConfig, StreamSplit};
+use scalo::grippo::framing::{StreamConfig, StreamSplit};
 use scalo::tls::{ServerTls, ServerTlsOptions};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -33,6 +33,7 @@ use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::{Acks, PipelineState};
 use crate::server::frame_clock::Clocked;
+use crate::server::frame_scan::FrameScan;
 use crate::server::hold::hold_until_settled;
 use crate::server::http::{Accept, ConnectionLimits};
 use crate::server::ip_filter::IpFilter;
@@ -55,8 +56,7 @@ const TRANSPORT: &str = "gelf";
 /// limit, and an empty message between two delimiters is no message. Bytes
 /// with no delimiter after them when the stream ends are an error.
 pub struct GelfFrameDecoder {
-    scanner: Scanner,
-    discarded: u64,
+    frames: FrameScan,
 }
 
 impl GelfFrameDecoder {
@@ -65,20 +65,19 @@ impl GelfFrameDecoder {
         config.split = StreamSplit::Nul;
         config.max_bytes = max_length;
         Self {
-            scanner: Scanner::new(&config),
-            discarded: 0,
+            frames: FrameScan::new(&config),
         }
     }
 
     /// Messages discarded for their size since the last call.
     pub fn take_discarded(&mut self) -> u64 {
-        std::mem::take(&mut self.discarded)
+        self.frames.take_discarded()
     }
 }
 
 impl crate::server::frame_clock::Framing for GelfFrameDecoder {
     fn mid_frame(&self) -> bool {
-        self.scanner.discarding()
+        self.frames.discarding()
     }
 }
 
@@ -92,21 +91,7 @@ impl Decoder for GelfFrameDecoder {
         &mut self,
         src: &mut BytesMut,
     ) -> std::result::Result<Option<Self::Item>, Self::Error> {
-        loop {
-            let discarding = self.scanner.discarding();
-            let step = self.scanner.next(src, false);
-            if step == ScanStep::Need {
-                return Ok(None);
-            }
-            let taken = src.split_to(step.consume(src)).freeze();
-            // grippo reports an oversize message where it ends, so count it where it passes the limit.
-            match step {
-                ScanStep::Record { record, .. } => return Ok(Some(taken.slice(record))),
-                ScanStep::Oversize { .. } if !discarding => self.discarded += 1,
-                _ if !discarding && self.scanner.discarding() => self.discarded += 1,
-                _ => {}
-            }
-        }
+        Ok(self.frames.next(src, false))
     }
 }
 
@@ -358,6 +343,7 @@ impl ProtocolHandler for GelfHandler {
 mod tests {
     use super::*;
     use crate::server::frame_clock::Framing;
+    use crate::server::frame_scan::equivalence::{Read, chunks, read};
 
     #[test]
     fn test_default_config() {
@@ -400,52 +386,6 @@ mod tests {
         let mut decoder = GelfFrameDecoder::new(1024);
         let mut buf = BytesMut::from(&b"partial data"[..]);
         assert!(decoder.decode(&mut buf).unwrap().is_none());
-    }
-
-    /// Messages read from `chunks` fed in order, then the end of the stream,
-    /// by a decoder of the GELF codec's shape, and whether the frame clock
-    /// would see part of a message held after each read.
-    #[derive(Debug, PartialEq)]
-    struct Read {
-        frames: Vec<Vec<u8>>,
-        discarded: Vec<u64>,
-        holding: Vec<bool>,
-        unended: bool,
-    }
-
-    fn read<D: Decoder<Item = Bytes, Error = io::Error>>(
-        mut decoder: D,
-        chunks: &[&[u8]],
-        discarded: impl Fn(&mut D) -> u64,
-        mid_frame: impl Fn(&D) -> bool,
-    ) -> Read {
-        let mut buf = BytesMut::new();
-        let mut got = Read {
-            frames: Vec::new(),
-            discarded: Vec::new(),
-            holding: Vec::new(),
-            unended: false,
-        };
-        for chunk in chunks {
-            buf.extend_from_slice(chunk);
-            while let Some(frame) = decoder.decode(&mut buf).unwrap() {
-                got.frames.push(frame.to_vec());
-            }
-            got.discarded.push(discarded(&mut decoder));
-            got.holding.push(!buf.is_empty() || mid_frame(&decoder));
-        }
-        loop {
-            match decoder.decode_eof(&mut buf) {
-                Ok(Some(frame)) => got.frames.push(frame.to_vec()),
-                Ok(None) => break,
-                Err(_) => {
-                    got.unended = true;
-                    break;
-                }
-            }
-        }
-        got.discarded.push(discarded(&mut decoder));
-        got
     }
 
     fn read_new(max: usize, chunks: &[&[u8]]) -> Read {
@@ -609,17 +549,8 @@ mod tests {
             max in 1usize..12,
         ) {
             let data: Vec<u8> = tokens.concat();
-            let mut at: Vec<usize> = cuts.into_iter().map(|c| c.min(data.len())).collect();
-            at.push(data.len());
-            at.sort_unstable();
-            at.dedup();
-            let mut chunks = Vec::new();
-            let mut from = 0;
-            for end in at {
-                chunks.push(&data[from..end]);
-                from = end;
-            }
-            proptest::prop_assert_eq!(read_new(max, &chunks), read_old(max, &chunks));
+            let reads = chunks(&data, cuts);
+            proptest::prop_assert_eq!(read_new(max, &reads), read_old(max, &reads));
         }
     }
 }

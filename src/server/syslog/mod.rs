@@ -16,6 +16,8 @@
 
 pub mod convert;
 pub mod framing;
+#[cfg(test)]
+mod oracle;
 mod tcp;
 mod udp;
 
