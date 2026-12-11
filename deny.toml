@@ -39,13 +39,6 @@ allow = [
 ]
 confidence-threshold = 0.8
 
-# BUSL-1.1 carries per-project Change Date and Additional Use Grant lines, so the
-# text scores too low for cargo-deny to identify it from the file alone.
-[[licenses.clarify]]
-name = "dfe-receiver"
-expression = "BUSL-1.1"
-license-files = [{ path = "LICENSE", hash = 0x1d547099 }]
-
 [[licenses.clarify]]
 name = "ring"
 expression = "MIT AND ISC AND OpenSSL"

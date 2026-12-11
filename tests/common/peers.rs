@@ -640,7 +640,7 @@ impl Receiver {
         let mut attempt = 1;
         loop {
             let (config, listeners, addrs) = build();
-            match Self::spawn(config, sink, &listeners).await {
+            match Box::pin(Self::spawn(config, sink, &listeners)).await {
                 Ok(receiver) => return Ok((receiver, addrs)),
                 Err(e) if attempt < START_ATTEMPTS && e.contains("Address already in use") => {
                     attempt += 1;

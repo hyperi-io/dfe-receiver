@@ -4299,7 +4299,7 @@ mod tests {
     async fn a_batch_counts_every_record_it_carries() {
         let totals = CounterTotals::default();
         let _recorder = metrics::set_default_local_recorder(&totals);
-        let (state, _) = counting_state(test_config(), None).await;
+        let (state, _) = Box::pin(counting_state(test_config(), None)).await;
         let payloads: Vec<Bytes> = (1..=5)
             .map(|i| Bytes::from(format!(r#"{{"id":{i}}}"#)))
             .collect();
@@ -4321,7 +4321,7 @@ mod tests {
         let _recorder = metrics::set_default_local_recorder(&totals);
         let mut config = test_config();
         config.validation.dlq_on_invalid = false;
-        let (state, _) = counting_state(config, None).await;
+        let (state, _) = Box::pin(counting_state(config, None)).await;
         let payloads = vec![
             Bytes::from(r#"{"ok":1}"#),
             Bytes::from("not json"),
@@ -4343,7 +4343,7 @@ mod tests {
     async fn a_single_record_counts_once() {
         let totals = CounterTotals::default();
         let _recorder = metrics::set_default_local_recorder(&totals);
-        let (state, _) = counting_state(test_config(), None).await;
+        let (state, _) = Box::pin(counting_state(test_config(), None)).await;
 
         state
             .process(Bytes::from(r#"{"id":1}"#), &http())
@@ -4373,7 +4373,7 @@ mod tests {
             },
             scalo::memory::UsageSource::Reservations,
         );
-        let (state, _) = counting_state(test_config(), Some(Arc::new(guard))).await;
+        let (state, _) = Box::pin(counting_state(test_config(), Some(Arc::new(guard)))).await;
         state.memory_guard().add_bytes(900);
 
         let outcome = state
@@ -4399,7 +4399,7 @@ mod tests {
         grpc_destinations(&mut config, &["alpha"]);
         // An at-enqueue listener is what builds the buffer.
         config.server.acknowledgements = AcknowledgementsConfig::new(false);
-        let (state, metrics) = counting_state(config, None).await;
+        let (state, metrics) = Box::pin(counting_state(config, None)).await;
 
         let outcome = state
             .process_batch(

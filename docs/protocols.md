@@ -6,9 +6,25 @@ What the receiver parses out of each protocol, and the records it builds from th
 
 The receiver parses the transport layer of each protocol and emits JSON: for syslog the header (PRI, timestamp, host, app name), for Beats and HEC the envelope, for OTLP the framing. A syslog body goes in `message` with the parsed header fields beside it. OTLP records hold signal fields, a log's body as `body` (`Body` in `hyperdx` mode), and the JSON transports keep the sender's fields.
 
-Parsing a message body (grok, dissect, a pipeline) is the transforms' job. They read `message` plus the header fields.
+Parsing a message body (grok, dissect, a pipeline) is the transforms' job, apart from the opt-in format detection in [Autoparse](#autoparse). They read `message` plus the header fields.
 
 Raw capture (`raw_capture.enabled`, default `false`) keeps the source's raw form in `_raw`, for syslog, HEC `/raw` and flow. It roughly doubles each record it applies to, so it is an operator fallback for a single source and never the normal input to a transform. A record parsed wrongly here is fixed in the receiver, not by turning capture on downstream. See [Raw payload retention](#raw-payload-retention) and the fleet rule in [design-principles.md](https://github.com/hyperi-io/dfe-infra/blob/main/docs/design-principles.md).
+
+## Autoparse
+
+Off by default. With a transport's `autoparse.enabled` on, the receiver runs grippo's format detection over each text record it takes and sends a record a format takes as that format's fields. Routes then match the extracted fields.
+
+| Block | Reads | Default `candidates` | A record a format takes |
+|-------|-------|----------------------|-------------------------|
+| `syslog.autoparse` | the syslog message, over UDP, TCP and TLS | `[cef, leef, xml]` | the header fields as without autoparse, the message's fields under its format (`cef.*`), and no `message`. A message that is a JSON document goes under `json` as sent |
+| `splunk_hec.autoparse` | each `/services/collector/raw` line | `[syslog, cef, leef, xml]` | the request's `host`, `source`, `sourcetype` and `index`, the line's fields under its format, and no `message` |
+| `server.autoparse` | each line of an `/ingest` body that does not open JSON | `[syslog, cef, leef, xml]` | one record a line, the line's fields at the top level |
+
+A syslog line on HEC `/raw` or `/ingest` is taken as `syslog`, and its body is detected in turn, so a CEF body lands under `cef`. A record no format takes is sent as it is with autoparse off: an `/ingest` line is then refused as not JSON. So is a Windows event whose `EventData` repeats `Data`, which grippo's JSON writer can't spell yet. Each record counts on `receiver_autoparse_hits_total{transport,format}` or `receiver_autoparse_misses_total{transport}`.
+
+`candidates` names grippo formats in the order they are tried. An empty list or a format this build doesn't detect fails the config load. The block is read when the listener starts, so a change takes a restart.
+
+`autowash` reads as `autoparse` in a config file, for Leeloo (The Fifth Element). A block setting both fails to load, and an environment override spells it `AUTOPARSE`.
 
 ## Syslog parsing
 

@@ -30,10 +30,11 @@ use scalo::tls::ServerTlsOptions;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use crate::config::{RawCapture, SyslogConfig};
+use crate::config::{RawCapture, SyslogConfig, autoparse};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::pipeline::PipelineState;
+use crate::server::autoparse::Autoparser;
 use crate::server::ip_filter::IpFilter;
 use crate::server::traits::{BoundAddr, Listeners, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
@@ -166,7 +167,9 @@ impl ProtocolHandler for SyslogHandler {
         };
 
         let cfg = &self.config;
-        let mut converter = Converter::new(cfg.timezone.offset(), self.raw_capture);
+        let autoparse = Autoparser::build(&cfg.autoparse, &autoparse::SYSLOG)?;
+        let mut converter =
+            Converter::new(cfg.timezone.offset(), self.raw_capture).with_autoparse(autoparse);
         if cfg.message_xml {
             converter = converter.with_message_xml(cfg.max_message_size, self.metrics.clone());
         }

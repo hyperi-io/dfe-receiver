@@ -48,7 +48,7 @@ use scalo::grippo::xml::XmlConfig;
 use scalo::logger::{log_debounced, security};
 use scalo::tls::{ServerTls, ServerTlsOptions};
 
-use crate::config::{AuthConfig, SharedConfig};
+use crate::config::{AuthConfig, SharedConfig, autoparse};
 use crate::error::{Error, Result, unavailable_response};
 use crate::metrics::{ConnectionGuard, Metrics};
 use crate::pipeline::{Acks, PipelineState};
@@ -56,6 +56,7 @@ use crate::server::auth::{
     AuthMode, AuthState, BearerTokenProvider, TokenAuth, principal_or_listener,
     token_auth_middleware,
 };
+use crate::server::autoparse::{Autoparser, Place, opens_json};
 use crate::server::client_ip::{ClientIpKey, TrustedProxies, attribute_client};
 use crate::server::content_encoding;
 use crate::server::frame_clock::Clocked;
@@ -289,6 +290,8 @@ pub struct HttpState {
     pub max_body_size: usize,
     /// How a body sent with an XML `Content-Type` is read.
     pub xml: Arc<XmlConfig>,
+    /// Parses each line of a body that does not open JSON, when on.
+    pub autoparse: Option<Arc<Autoparser>>,
 }
 
 /// Run the HTTP server with optional TLS.
@@ -340,6 +343,7 @@ async fn serve(
         ),
         max_body_size: config.server.max_body_size,
         xml: Arc::new(config.server.xml.reader(config.server.max_body_size)),
+        autoparse: Autoparser::build(&config.server.autoparse, &autoparse::INGEST)?,
     };
 
     let tls = load_server_tls(
@@ -1110,7 +1114,10 @@ async fn ingest_handler(
             &state.metrics,
         ))
     } else {
-        split_batch_body(&body)
+        match &state.autoparse {
+            Some(autoparser) if !opens_json(&body) => autoparse_lines(autoparser, &body),
+            _ => split_batch_body(&body),
+        }
     };
     let events = match &batch {
         Some(Ok(payloads)) => payloads.len(),
@@ -1181,6 +1188,30 @@ async fn ingest_records(
 /// keys and string values without checking they are UTF-8.
 pub fn split_batch_body(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
     split_json_array(body).or_else(|| split_ndjson(body))
+}
+
+/// One payload per non-blank line of a text body: the line's fields as JSON
+/// when a format takes it, else the line as it came, which the pipeline
+/// refuses as not JSON. `None` for a blank body.
+fn autoparse_lines(autoparser: &Autoparser, body: &Bytes) -> Option<Result<Vec<Bytes>>> {
+    let mut payloads = Vec::new();
+    let lines = body
+        .split(|&b| b == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty());
+    for line in lines {
+        if payloads.len() == MAX_BATCH_EVENTS {
+            return Some(Err(Error::Validation(format!(
+                "batch exceeds {MAX_BATCH_EVENTS} events"
+            ))));
+        }
+        let mut out = String::new();
+        payloads.push(match autoparser.parse(line, Place::Whole, &mut out) {
+            Some(_) => Bytes::from(out),
+            None => body.slice_ref(line),
+        });
+    }
+    (!payloads.is_empty()).then_some(Ok(payloads))
 }
 
 /// Split a newline-delimited JSON body into one payload per line.
@@ -1322,6 +1353,7 @@ mod tests {
             ip_filter: IpFilter::from_config(&config.server.ip_filter),
             max_body_size: config.server.max_body_size,
             xml: Arc::new(config.server.xml.reader(config.server.max_body_size)),
+            autoparse: None,
         };
         let app = Router::new()
             .route("/ingest", post(ingest_handler))
