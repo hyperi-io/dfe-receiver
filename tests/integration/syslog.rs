@@ -795,3 +795,60 @@ async fn an_idle_syslog_tcp_connection_is_closed() {
     );
     syslog.shutdown.cancel();
 }
+
+/// Autoparse on the syslog message over UDP and TCP: a CEF message lands as
+/// `cef.*` with no `message`, a plain one as it does with autoparse off. With
+/// it off, the CEF message lands as text in `message`.
+#[tokio::test]
+async fn autoparse_puts_a_cef_message_under_cef_over_udp_and_tcp() {
+    use tokio::io::AsyncWriteExt;
+
+    const CEF: &str = "CEF:0|Acme|Firewall|1.0|100|blocked|5|src=10.0.0.1 act=deny";
+    for enabled in [true, false] {
+        let (loader_endpoint, loader) = crate::common::grpc_destination().await;
+        let mut config = test_config();
+        config.loader.transport = "grpc".to_string();
+        config.loader.grpc_endpoint = Some(loader_endpoint);
+        config.routing.dlq.enabled = false;
+        config.syslog.autoparse.enabled = enabled;
+        let syslog = start_syslog_handler(config).await;
+
+        // (hostname, transport, message)
+        let cases = [
+            ("udpcef", "udp", CEF),
+            ("tcpcef", "tcp", CEF),
+            ("udpplain", "udp", "a plain message"),
+            ("tcpplain", "tcp", "a plain message"),
+        ];
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut tcp = tokio::net::TcpStream::connect(syslog.tcp).await.unwrap();
+        for (host, transport, message) in cases {
+            let line = format!("<134>1 2026-12-12T10:00:00Z {host} app - - - {message}");
+            if transport == "udp" {
+                udp.send_to(line.as_bytes(), syslog.udp).await.unwrap();
+            } else {
+                tcp.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            }
+        }
+        tcp.flush().await.unwrap();
+        let records = receive_records(&loader, cases.len(), Duration::from_secs(10)).await;
+        drop(tcp);
+        syslog.shutdown.cancel();
+
+        assert_eq!(records.len(), cases.len(), "enabled {enabled}: {records:?}");
+        for (host, _, message) in cases {
+            let record = records
+                .iter()
+                .find(|r| r["hostname"] == host)
+                .unwrap_or_else(|| panic!("enabled {enabled}: no {host} in {records:?}"));
+            if enabled && message == CEF {
+                assert_eq!(record["cef"]["device_vendor"], "Acme", "{record}");
+                assert_eq!(record["cef"]["act"], "deny", "{record}");
+                assert!(record.get("message").is_none(), "{record}");
+            } else {
+                assert_eq!(record["message"], message, "enabled {enabled}: {record}");
+                assert!(record.get("cef").is_none(), "{record}");
+            }
+        }
+    }
+}

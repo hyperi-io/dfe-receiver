@@ -10,6 +10,7 @@
 name = "dfe-receiver"
 version = "1.15.10"
 edition = "2024"
+rust-version = "1.100"
 description = "The front door of a DFE deployment: takes events in the protocols agents already speak and hands them on as JSON."
 license-file = "LICENSE"
 repository = "https://github.com/hyperi-io/dfe-receiver"
@@ -21,8 +22,9 @@ path = "src/lib.rs"
 doctest = false
 
 [dependencies]
-# The floor moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.74, <3", features = [
+# A scalo-rs commit until a scalo release carries grippo's public Fields::write_json.
+# Back on a version range, its floor moves with `release.helm.library` in .hyperi-ci.yaml.
+scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "de115823a8128bd5e1021b47582b218c283172e1", version = "0.0.0", features = [
     "config",
     "config-reload",
     "config-schema",
@@ -56,8 +58,14 @@ scalo = { version = ">=2.14.74, <3", features = [
     "governor",
     # grippo's stream framer splits GELF TCP on its NUL delimiters.
     "grippo-framing",
-    # grippo's syslog tables name a GELF level's severity.
+    # grippo's syslog tables name a GELF level's severity, and autoparse detects syslog.
     "grippo-format-syslog",
+    # Autoparse: the parse driver, the formats it detects, and the record's JSON writer.
+    "parse",
+    "grippo-format-cef",
+    "grippo-format-leef",
+    "grippo-format-xml",
+    "grippo-record",
 ] }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
@@ -167,7 +175,7 @@ sha2 = ">=0.11.3, <0.12"
 allocation-counter = "0.8.1"
 
 # Test support: contract e2e helpers, the Vector-compat gRPC client and the shared Kafka broker.
-scalo = { version = ">=2.14.74, <3", features = [
+scalo = { git = "https://github.com/hyperi-io/scalo-rs", rev = "de115823a8128bd5e1021b47582b218c283172e1", version = "0.0.0", features = [
     "deployment-test-support",
     "transport-grpc-vector-compat",
     "transport-kafka-test-support",

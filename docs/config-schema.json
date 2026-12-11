@@ -62,6 +62,10 @@
         },
         "acknowledgements": {
           "enabled": true
+        },
+        "autoparse": {
+          "enabled": false,
+          "candidates": null
         }
       }
     },
@@ -215,6 +219,10 @@
         },
         "acknowledgements": {
           "enabled": true
+        },
+        "autoparse": {
+          "enabled": false,
+          "candidates": null
         }
       }
     },
@@ -262,6 +270,10 @@
           "enabled": null,
           "max_bytes": null,
           "on_oversize": null
+        },
+        "autoparse": {
+          "enabled": false,
+          "candidates": null
         }
       }
     },
@@ -686,6 +698,14 @@
           "default": {
             "enabled": true
           }
+        },
+        "autoparse": {
+          "description": "Autoparse on `/ingest`: a body that does not open JSON splits into\nlines, and a line a format takes is sent as its fields (off by\ndefault). `autowash` is the same key. See [`autoparse`].",
+          "$ref": "#/$defs/AutoparseConfig",
+          "default": {
+            "enabled": false,
+            "candidates": null
+          }
         }
       }
     },
@@ -913,6 +933,24 @@
           "type": "string",
           "default": ""
         },
+        "extends": {
+          "description": "Published configurations to add: `mozilla-modern`,\n`mozilla-intermediate` or `iana-recommended`.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": [
+                  "string",
+                  "integer"
+                ]
+              }
+            }
+          ],
+          "default": []
+        },
         "versions": {
           "description": "Versions to add, such as `tls12`.",
           "anyOf": [
@@ -1095,6 +1133,29 @@
           "default": true
         }
       }
+    },
+    "AutoparseConfig": {
+      "description": "One transport's `autoparse` block.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Detect each record's format and send the fields it holds. Off by default.",
+          "type": "boolean",
+          "default": false
+        },
+        "candidates": {
+          "description": "The grippo formats tried, in order. Unset takes the transport's\ndefault: `[cef, leef, xml]` for a syslog message, `[syslog, cef, leef,\nxml]` for a HEC raw line or an `/ingest` line. A JSON record is never\nparsed, so no JSON format is listed.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "default": null
+        }
+      },
+      "additionalProperties": false
     },
     "GrpcConfig": {
       "description": "gRPC server configuration.",
@@ -1372,6 +1433,14 @@
           "default": {
             "enabled": true
           }
+        },
+        "autoparse": {
+          "description": "Autoparse on `/services/collector/raw`: a line a format takes is sent\nas its fields under the format's name in place of `message` (off by\ndefault). `/event` is never parsed. `autowash` is the same key. See\n[`autoparse`].",
+          "$ref": "#/$defs/AutoparseConfig",
+          "default": {
+            "enabled": false,
+            "candidates": null
+          }
         }
       }
     },
@@ -1541,6 +1610,14 @@
             "enabled": null,
             "max_bytes": null,
             "on_oversize": null
+          }
+        },
+        "autoparse": {
+          "description": "Autoparse on the message: one a format takes is sent as its fields\nunder the format's name in place of `message`, and one that is a JSON\ndocument goes under `json` as it is (off by default). `autowash` is the\nsame key. See [`autoparse`].",
+          "$ref": "#/$defs/AutoparseConfig",
+          "default": {
+            "enabled": false,
+            "candidates": null
           }
         }
       }

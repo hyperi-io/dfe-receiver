@@ -132,7 +132,8 @@ fn splunk_hec_raw_endpoint_capture_reaches_the_converter() {
 
     let line = b"Oct 11 22:14:15 mymachine su: authentication failure";
     let event: Value =
-        serde_json::from_slice(&raw_to_json(line, &RawMetadata::default(), raw).unwrap()).unwrap();
+        serde_json::from_slice(&raw_to_json(line, &RawMetadata::default(), raw, None).unwrap())
+            .unwrap();
 
     assert_eq!(
         event["_raw"].as_str().unwrap(),

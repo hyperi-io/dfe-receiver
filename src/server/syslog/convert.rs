@@ -16,6 +16,7 @@
 //! the buffer it ships in.
 
 use std::fmt;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use jiff::civil::DateTime;
@@ -23,11 +24,13 @@ use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, ZonedDateTime};
 use rustc_hash::FxHashSet;
 use scalo::grippo::format::syslog::severity_name;
+use scalo::grippo::record::Json;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use syslog_loose::{ProcId, Protocol, StructuredElement, SyslogFacility, SyslogSeverity, Variant};
 
 use crate::config::RawCapture;
 use crate::error::{Error, Result};
+use crate::server::autoparse::{self, Autoparser, Place};
 use crate::server::raw_capture;
 use crate::server::time_text::{self, Rfc3339};
 
@@ -41,17 +44,28 @@ const BOM: char = '\u{feff}';
 const RECORD_OVERHEAD: usize = 192;
 
 /// How syslog lines become pipeline records.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Converter {
     zone: Offset,
     raw_capture: RawCapture,
+    autoparse: Option<Arc<Autoparser>>,
 }
 
 impl Converter {
     /// A converter reading zone-less stamps in `zone`, capturing `_raw` per `raw_capture`.
     #[must_use]
     pub fn new(zone: Offset, raw_capture: RawCapture) -> Self {
-        Self { zone, raw_capture }
+        Self {
+            zone,
+            raw_capture,
+            autoparse: None,
+        }
+    }
+
+    /// This converter, running `autoparse` over each message when it is set.
+    #[must_use]
+    pub fn with_autoparse(self, autoparse: Option<Arc<Autoparser>>) -> Self {
+        Self { autoparse, ..self }
     }
 
     /// Convert one syslog line to pipeline-ready JSON bytes.
@@ -66,18 +80,46 @@ impl Converter {
     pub fn convert(&self, raw: &str) -> Result<Bytes> {
         let record = parse(raw, self.zone, Timestamp::now);
         let captured = raw_capture::borrow_str(raw, self.raw_capture);
+        let mut output = Output {
+            record: &record,
+            raw: captured,
+            message: true,
+        };
+        if let Some(autoparser) = &self.autoparse
+            && let Some(opened) = open_parsed(autoparser, record.message)
+        {
+            output.message = false;
+            let mut out = opened.into_bytes();
+            autoparse::close_object(&mut out, &output).map_err(|e| serialisation(&e))?;
+            return Ok(Bytes::from(out));
+        }
         let capacity = raw.len() + captured.map_or(0, |(text, _)| text.len()) + RECORD_OVERHEAD;
         let mut out = Vec::with_capacity(capacity);
-        serde_json::to_writer(
-            &mut out,
-            &Output {
-                record: &record,
-                raw: captured,
-            },
-        )
-        .map_err(|e| Error::Validation(format!("syslog JSON serialisation failed: {e}")))?;
+        serde_json::to_writer(&mut out, &output).map_err(|e| serialisation(&e))?;
         Ok(Bytes::from(out))
     }
+}
+
+fn serialisation(e: &serde_json::Error) -> Error {
+    Error::Validation(format!("syslog JSON serialisation failed: {e}"))
+}
+
+/// The record's open object holding `message` parsed, `{"cef":{...}`, or
+/// `None` when no format takes it. A message that is a JSON document goes
+/// under `json` as it is.
+fn open_parsed(autoparser: &Autoparser, message: &str) -> Option<String> {
+    if autoparse::opens_json(message.as_bytes()) && Json::is_valid(message.as_bytes()) {
+        let mut out = String::with_capacity(message.len() + RECORD_OVERHEAD);
+        out.push_str("{\"");
+        out.push_str(autoparse::JSON);
+        out.push_str("\":");
+        out.push_str(message);
+        autoparser.count_hit(autoparse::JSON);
+        return Some(out);
+    }
+    let mut out = String::new();
+    autoparser.parse(message.as_bytes(), Place::UnderFormat, &mut out)?;
+    Some(out)
 }
 
 /// Convert a syslog line, reading zone-less stamps as UTC.
@@ -484,13 +526,17 @@ fn parse_tag(token: &str) -> Option<Tag<'_>> {
 struct Output<'r, 'a> {
     record: &'r Record<'a>,
     raw: Option<(&'a str, bool)>,
+    /// Write `message`: false when autoparse wrote it under its format.
+    message: bool,
 }
 
 impl Serialize for Output<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         let r = self.record;
         let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("message", r.message)?;
+        if self.message {
+            map.serialize_entry("message", r.message)?;
+        }
         if let Some(facility) = r.facility {
             map.serialize_entry("facility", facility.as_str())?;
         }
@@ -613,6 +659,7 @@ mod tests {
         let out = serde_json::to_vec(&Output {
             record: &record,
             raw: raw_capture::borrow_str(raw, capture),
+            message: true,
         })
         .unwrap();
         serde_json::from_slice(&out).unwrap()
@@ -620,6 +667,41 @@ mod tests {
 
     fn json(raw: &str) -> serde_json::Value {
         to_json(raw, Offset::UTC, RawCapture::OFF)
+    }
+
+    /// With autoparse on, a CEF message goes under `cef` and a JSON one under
+    /// `json`, each in place of `message`, and a miss is the record autoparse
+    /// off writes, byte for byte.
+    #[test]
+    fn autoparse_takes_a_message_or_leaves_the_record_as_it_was() {
+        let autoparse = crate::config::AutoparseConfig {
+            enabled: true,
+            candidates: None,
+        };
+        let autoparser = Autoparser::build(&autoparse, &crate::config::autoparse::SYSLOG).unwrap();
+        let off = Converter::new(Offset::UTC, RawCapture::on());
+        let on = off.clone().with_autoparse(autoparser);
+        let line = |message: &str| format!("<134>1 2026-12-12T10:00:00Z fw01 app - - - {message}");
+
+        let plain = line("a plain message");
+        assert_eq!(on.convert(&plain).unwrap(), off.convert(&plain).unwrap());
+
+        let cef_message = "CEF:0|Acme|Firewall|1.0|100|blocked|5|src=10.0.0.1";
+        let cef = line(cef_message);
+        let record: serde_json::Value = serde_json::from_slice(&on.convert(&cef).unwrap()).unwrap();
+        assert_eq!(record["cef"]["device_vendor"], "Acme", "{record}");
+        assert_eq!(record["cef"]["src"], "10.0.0.1", "{record}");
+        assert_eq!(record["hostname"], "fw01", "{record}");
+        assert_eq!(record["_raw"], cef.as_str(), "{record}");
+        assert!(record.get("message").is_none(), "{record}");
+        let record: serde_json::Value =
+            serde_json::from_slice(&off.convert(&cef).unwrap()).unwrap();
+        assert_eq!(record["message"], cef_message, "{record}");
+
+        let record: serde_json::Value =
+            serde_json::from_slice(&on.convert(&line(r#"{"a":1}"#)).unwrap()).unwrap();
+        assert_eq!(record["json"]["a"], 1, "{record}");
+        assert!(record.get("message").is_none(), "{record}");
     }
 
     fn field<'v>(json: &'v serde_json::Value, key: &str) -> Option<&'v str> {

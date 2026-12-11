@@ -17,6 +17,7 @@ use serde::Deserialize;
 
 use crate::config::RawCapture;
 use crate::error::{Error, Result};
+use crate::server::autoparse::{self, Autoparser, Place};
 use crate::server::budget::{MAX_COPIED_BYTES, MAX_RECORDS};
 use crate::server::raw_capture;
 
@@ -210,16 +211,50 @@ pub fn raw_lines<'a>(body: &'a [u8], metadata: &RawMetadata) -> Result<Vec<&'a [
 ///
 /// With capture enabled, `_raw` holds the line's bytes. `message` already
 /// carries the same text, but only `_raw` states when the bytes were not
-/// valid UTF-8 or exceeded the cap.
-pub fn raw_to_json(line: &[u8], metadata: &RawMetadata, raw_capture: RawCapture) -> Result<Bytes> {
-    let message = String::from_utf8_lossy(line);
-
+/// valid UTF-8 or exceeded the cap. When `autoparse` takes the line, its
+/// fields go under their format's name in place of `message`.
+pub fn raw_to_json(
+    line: &[u8],
+    metadata: &RawMetadata,
+    raw_capture: RawCapture,
+    autoparse: Option<&Autoparser>,
+) -> Result<Bytes> {
     let mut obj = serde_json::Map::new();
+    if let Some(autoparser) = autoparse {
+        let mut out = String::new();
+        if autoparser
+            .parse(line, Place::UnderFormat, &mut out)
+            .is_some()
+        {
+            insert_metadata(&mut obj, line, metadata, raw_capture);
+            let mut json = out.into_bytes();
+            autoparse::close_object(&mut json, &obj).map_err(|e| serialise_failed(&e))?;
+            return Ok(Bytes::from(json));
+        }
+    }
+
+    let message = String::from_utf8_lossy(line);
     obj.insert(
         "message".into(),
         serde_json::Value::String(message.into_owned()),
     );
+    insert_metadata(&mut obj, line, metadata, raw_capture);
 
+    let json = serde_json::to_vec(&obj).map_err(|e| serialise_failed(&e))?;
+    Ok(Bytes::from(json))
+}
+
+fn serialise_failed(e: &serde_json::Error) -> Error {
+    Error::Server(format!("JSON serialize: {e}"))
+}
+
+/// The request's metadata and the line's `_raw` capture, after `message`.
+fn insert_metadata(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    line: &[u8],
+    metadata: &RawMetadata,
+    raw_capture: RawCapture,
+) {
     if let Some(ref host) = metadata.host {
         obj.insert("host".into(), serde_json::Value::String(host.clone()));
     }
@@ -236,11 +271,7 @@ pub fn raw_to_json(line: &[u8], metadata: &RawMetadata, raw_capture: RawCapture)
         obj.insert("index".into(), serde_json::Value::String(index.clone()));
     }
 
-    raw_capture::attach_to_map(&mut obj, line, raw_capture);
-
-    let json =
-        serde_json::to_vec(&obj).map_err(|e| Error::Server(format!("JSON serialize: {e}")))?;
-    Ok(Bytes::from(json))
+    raw_capture::attach_to_map(obj, line, raw_capture);
 }
 
 #[cfg(test)]
@@ -446,7 +477,7 @@ mod tests {
             sourcetype: Some("syslog".into()),
             index: None,
         };
-        let json = raw_to_json(b"hello world", &metadata, RawCapture::OFF).unwrap();
+        let json = raw_to_json(b"hello world", &metadata, RawCapture::OFF, None).unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
         assert_eq!(parsed["message"], "hello world");
         assert_eq!(parsed["host"], "web01");
@@ -458,7 +489,7 @@ mod tests {
     #[test]
     fn test_raw_to_json_no_metadata() {
         let metadata = RawMetadata::default();
-        let json = raw_to_json(b"plain text event", &metadata, RawCapture::OFF).unwrap();
+        let json = raw_to_json(b"plain text event", &metadata, RawCapture::OFF, None).unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
         assert_eq!(parsed["message"], "plain text event");
         assert_eq!(parsed.as_object().unwrap().len(), 1);
@@ -498,7 +529,7 @@ mod tests {
     #[test]
     fn raw_endpoint_capture_keeps_the_line_bytes() {
         let metadata = RawMetadata::default();
-        let json = raw_to_json(b"hello world", &metadata, RawCapture::on()).unwrap();
+        let json = raw_to_json(b"hello world", &metadata, RawCapture::on(), None).unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
         assert_eq!(parsed["message"], "hello world");
         assert_eq!(parsed["_raw"], "hello world");
@@ -508,7 +539,7 @@ mod tests {
     fn raw_endpoint_capture_flags_invalid_utf8() {
         // `message` silently replaces the bad byte; only _raw_lossy says so.
         let metadata = RawMetadata::default();
-        let json = raw_to_json(b"caf\xe9", &metadata, RawCapture::on()).unwrap();
+        let json = raw_to_json(b"caf\xe9", &metadata, RawCapture::on(), None).unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
         assert_eq!(parsed["_raw_lossy"], true);
         assert!(parsed["_raw"].as_str().unwrap().contains('\u{fffd}'));

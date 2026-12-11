@@ -36,11 +36,12 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::config::{RawCapture, SplunkHecConfig};
+use crate::config::{RawCapture, SplunkHecConfig, autoparse};
 use crate::error::{Error, RETRY_AFTER_SECS, Result};
 use crate::metrics::Metrics;
 use crate::pipeline::{Acks, BatchOutcome, PipelineState};
 use crate::server::auth::{TokenAuth, principal_or_listener};
+use crate::server::autoparse::Autoparser;
 use crate::server::content_encoding::{self, EncodingError};
 use crate::server::http::{Accept, create_auth_state};
 use crate::server::tls::{Handshake, load_server_tls};
@@ -278,6 +279,8 @@ struct HecState {
     acks: Acks,
     /// Bound on a request body once its `Content-Encoding` is undone.
     max_body_size: usize,
+    /// Parses each raw line, when on.
+    autoparse: Option<Arc<Autoparser>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -319,6 +322,7 @@ async fn run_hec_server(
         metrics: metrics.clone(),
         raw_capture,
         max_body_size,
+        autoparse: Autoparser::build(&config.autoparse, &autoparse::HEC_RAW)?,
     };
 
     // Build router with HEC endpoints
@@ -534,7 +538,13 @@ async fn raw_handler(
     // Convert all lines to JSON payloads first, then batch-process.
     let mut payloads = Vec::with_capacity(lines.len());
     for line in lines {
-        let json = raw_to_json(line, &metadata, state.raw_capture).map_err(|e| {
+        let json = raw_to_json(
+            line,
+            &metadata,
+            state.raw_capture,
+            state.autoparse.as_deref(),
+        )
+        .map_err(|e| {
             state.metrics.inc_requests_error("splunk_hec");
             HecError::conversion_failed(&e)
         })?;
