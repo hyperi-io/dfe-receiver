@@ -610,3 +610,60 @@ async fn test_http_ingest_adds_no_source_when_enrichment_is_disabled() {
         br#"{"app":"kvproof","message":"hello","_org_id":"default"}"#
     );
 }
+
+/// A rule on a field autoparse extracts picks the source for a line a format
+/// takes. A line none takes has no such field and gets the catch-all.
+#[tokio::test]
+async fn a_rule_on_an_autoparsed_field_routes_a_hit_and_not_a_miss() {
+    use dfe_receiver::server::splunk_hec::SplunkHecHandler;
+
+    let (loader_endpoint, loader) = crate::common::grpc_destination().await;
+    let mut config = kvproof_config(loader_endpoint);
+    config.rules.rules = vec![row(
+        "acme_fw",
+        "cef.device_vendor",
+        "Acme",
+        "_source",
+        "acme_fw",
+    )];
+    config.splunk_hec.enabled = true;
+    config.splunk_hec.bind_address = "127.0.0.1:0".to_string();
+    config.splunk_hec.auth.mode = "none".to_string();
+    config.splunk_hec.autoparse.enabled = true;
+    let pipeline = Arc::new(
+        PipelineState::new(SharedConfig::new(config.clone()), CancellationToken::new())
+            .await
+            .expect("pipeline"),
+    );
+    let handler = SplunkHecHandler::new(
+        config.splunk_hec.clone(),
+        config.raw_capture_for(&config.splunk_hec.raw_capture),
+        pipeline,
+        Arc::new(Metrics::default()),
+    );
+    let bound = handler.bound_addr();
+    let shutdown = CancellationToken::new();
+    let server_shutdown = shutdown.clone();
+    let mut task = tokio::spawn(async move { handler.start(server_shutdown).await });
+    let addr = crate::common::bound_addr("HEC", &bound, &mut task).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/services/collector/raw"))
+        .body("CEF:0|Acme|Firewall|1.0|100|blocked|5|src=10.0.0.1\na plain line\n")
+        .send()
+        .await
+        .expect("POST /raw");
+    assert!(response.status().is_success(), "{}", response.status());
+    let received = drain_loader(&loader, 2).await;
+    shutdown.cancel();
+
+    let records: Vec<serde_json::Value> = received
+        .iter()
+        .map(|r| serde_json::from_slice(r).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2, "{records:?}");
+    let hit = records.iter().find(|r| r.get("cef").is_some()).unwrap();
+    assert_eq!(hit["_source"], "acme_fw", "{hit}");
+    let miss = records.iter().find(|r| r.get("cef").is_none()).unwrap();
+    assert_eq!(miss["_source"], "main", "{miss}");
+}

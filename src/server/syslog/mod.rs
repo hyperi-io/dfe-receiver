@@ -30,10 +30,11 @@ use scalo::tls::ServerTlsOptions;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use crate::config::{RawCapture, SyslogConfig};
+use crate::config::{RawCapture, SyslogConfig, autoparse};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::pipeline::PipelineState;
+use crate::server::autoparse::Autoparser;
 use crate::server::ip_filter::IpFilter;
 use crate::server::traits::{BoundAddr, Listeners, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
@@ -166,11 +167,13 @@ impl ProtocolHandler for SyslogHandler {
         };
 
         let cfg = &self.config;
-        let converter = Converter::new(cfg.timezone.offset(), self.raw_capture);
+        let autoparse = Autoparser::build(&cfg.autoparse, &autoparse::SYSLOG)?;
+        let converter =
+            Converter::new(cfg.timezone.offset(), self.raw_capture).with_autoparse(autoparse);
         let seconds = |s: u64| (s > 0).then(|| Duration::from_secs(s));
         let millis = |ms: u64| (ms > 0).then(|| Duration::from_millis(ms));
         let connection = Connection {
-            converter,
+            converter: converter.clone(),
             max_message_size: cfg.max_message_size,
             max_frame_size: cfg.max_frame_size,
             keepalive: seconds(cfg.tcp_keepalive_secs),
@@ -186,7 +189,7 @@ impl ProtocolHandler for SyslogHandler {
             pipeline: self.pipeline.clone(),
             metrics: self.metrics.clone(),
             tls,
-            connection,
+            connection: connection.clone(),
             label,
             ip_filter: ip_filter.clone(),
             bound,

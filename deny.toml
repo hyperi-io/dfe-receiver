@@ -58,3 +58,5 @@ multiple-versions = "warn"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# The scalo-rs commit Cargo.toml pins, and the grippo-rs commit it pins in turn.
+allow-git = ["https://github.com/hyperi-io/scalo-rs", "https://github.com/hyperi-io/grippo-rs"]

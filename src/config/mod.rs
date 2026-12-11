@@ -18,10 +18,12 @@
 //! 6. defaults.yaml
 //! 7. Hard-coded defaults
 
+pub mod autoparse;
 pub mod raw_capture;
 mod shared;
 pub mod utc_offset;
 
+pub use autoparse::AutoparseConfig;
 pub use raw_capture::{OversizePolicy, RawCapture, RawCaptureConfig};
 pub use shared::SharedConfig;
 pub use utc_offset::UtcOffset;
@@ -244,9 +246,9 @@ impl Config {
     fn from_cascade(cfg: &config::Config) -> Result<Self> {
         // A config that does not fit fails startup: running on defaults would
         // ingest somewhere the operator never configured.
-        let mut config: Config = cfg
-            .unmarshal()
-            .map_err(|e| Error::Config(format!("invalid config: {e}")))?;
+        let mut config: Config = cfg.unmarshal().map_err(|e| {
+            Error::Config(autoparse::explain_duplicate(format!("invalid config: {e}")))
+        })?;
         let keys: TransportKeys = cfg
             .unmarshal()
             .map_err(|e| Error::Config(format!("invalid config: {e}")))?;
@@ -267,8 +269,12 @@ impl Config {
     /// overrides both reach its fields.
     pub fn load_from_file(path: &str) -> Result<Self> {
         // Built per call, so a reload rereads the file and the config and its transport keys share one read.
-        let loaded = config::load_typed_cascade::<Self>(Some(path), ENV_PREFIX, None)
-            .map_err(|e| Error::Config(format!("invalid config file '{path}': {e}")))?;
+        let loaded =
+            config::load_typed_cascade::<Self>(Some(path), ENV_PREFIX, None).map_err(|e| {
+                Error::Config(autoparse::explain_duplicate(format!(
+                    "invalid config file '{path}': {e}"
+                )))
+            })?;
         let mut config = Self::from_cascade(&loaded.cascade)?;
         config.config_path = Some(path.to_string());
         Ok(config)
@@ -490,6 +496,7 @@ impl Config {
             ));
         }
         self.webhook.validate()?;
+        self.validate_autoparse()?;
         // The flow handler refuses this block at build, so it has to fail startup here.
         self.flow
             .validate()
@@ -535,6 +542,19 @@ impl Config {
             }
         }
 
+        Ok(())
+    }
+
+    /// Compile every enabled `autoparse` block, so one that can't detect
+    /// fails the load or the reload rather than the listener's start.
+    fn validate_autoparse(&self) -> Result<()> {
+        for (block, site) in [
+            (&self.syslog.autoparse, autoparse::SYSLOG),
+            (&self.server.autoparse, autoparse::INGEST),
+            (&self.splunk_hec.autoparse, autoparse::HEC_RAW),
+        ] {
+            block.plan(&site)?;
+        }
         Ok(())
     }
 
@@ -1191,6 +1211,12 @@ pub struct ServerConfig {
     /// Answer `/ingest` only once every destination confirmed the records
     /// (default on). Off answers once they are queued.
     pub acknowledgements: AcknowledgementsConfig,
+
+    /// Autoparse on `/ingest`: a body that does not open JSON splits into
+    /// lines, and a line a format takes is sent as its fields (off by
+    /// default). `autowash` is the same key. See [`autoparse`].
+    #[serde(alias = "autowash")]
+    pub autoparse: AutoparseConfig,
 }
 
 impl Default for ServerConfig {
@@ -1207,6 +1233,7 @@ impl Default for ServerConfig {
             tls: TlsConfig::default(),
             auth: AuthConfig::default(),
             acknowledgements: AcknowledgementsConfig::default(),
+            autoparse: AutoparseConfig::default(),
         }
     }
 }
@@ -1759,6 +1786,13 @@ pub struct SplunkHecConfig {
     /// Answer a request only once every destination confirmed its events
     /// (default on). Off answers once they are queued.
     pub acknowledgements: AcknowledgementsConfig,
+
+    /// Autoparse on `/services/collector/raw`: a line a format takes is sent
+    /// as its fields under the format's name in place of `message` (off by
+    /// default). `/event` is never parsed. `autowash` is the same key. See
+    /// [`autoparse`].
+    #[serde(alias = "autowash")]
+    pub autoparse: AutoparseConfig,
 }
 
 impl Default for SplunkHecConfig {
@@ -1775,6 +1809,7 @@ impl Default for SplunkHecConfig {
                 ..AuthConfig::default()
             },
             acknowledgements: AcknowledgementsConfig::default(),
+            autoparse: AutoparseConfig::default(),
         }
     }
 }
@@ -1845,6 +1880,13 @@ pub struct SyslogConfig {
     /// The strongest case for capture: `_raw` holds the wire line including
     /// the PRI and header, none of which survives into the parsed envelope.
     pub raw_capture: RawCaptureConfig,
+
+    /// Autoparse on the message: one a format takes is sent as its fields
+    /// under the format's name in place of `message`, and one that is a JSON
+    /// document goes under `json` as it is (off by default). `autowash` is the
+    /// same key. See [`autoparse`].
+    #[serde(alias = "autowash")]
+    pub autoparse: AutoparseConfig,
 }
 
 impl Default for SyslogConfig {
@@ -1868,6 +1910,7 @@ impl Default for SyslogConfig {
                 ..AuthConfig::default()
             },
             accept_unauthenticated: false,
+            autoparse: AutoparseConfig::default(),
         }
     }
 }
@@ -5326,6 +5369,41 @@ kafka:
                     .unwrap();
             assert!(config.kafka.allow_insecure_transport, "{name}");
         }
+    }
+
+    /// `autowash` reads as `autoparse` in a file. Both in one block, or an
+    /// environment override spelt AUTOWASH, fails with an error naming both.
+    #[test]
+    fn autowash_is_autoparse_spelt_for_the_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        let load = |yaml: &str| {
+            std::fs::write(&file, yaml).unwrap();
+            Config::load_from_file(file.to_str().unwrap())
+        };
+        let config = load("syslog:\n  autowash:\n    enabled: true\n").unwrap();
+        assert!(config.syslog.autoparse.enabled);
+
+        let both = "syslog:\n  autoparse:\n    enabled: true\n  autowash:\n    enabled: true\n";
+        let env = |name| {
+            temp_env::with_var(name, Some("true"), || {
+                load("syslog:\n  autoparse:\n    enabled: false\n")
+            })
+        };
+        for (case, got) in [
+            ("both in the file", load(both)),
+            (
+                "AUTOWASH in the env",
+                env("DFE_RECEIVER_SYSLOG__AUTOWASH__ENABLED"),
+            ),
+        ] {
+            let err = got.unwrap_err().to_string();
+            assert!(err.contains("`autowash`"), "{case}: {err}");
+            assert!(err.contains("AUTOPARSE"), "{case}: {err}");
+        }
+
+        let config = env("DFE_RECEIVER_SYSLOG__AUTOPARSE__ENABLED").unwrap();
+        assert!(config.syslog.autoparse.enabled, "AUTOPARSE in the env");
     }
 
     /// The documented underscore spellings reach librdkafka as its hyphenated names.

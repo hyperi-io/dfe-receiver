@@ -1125,6 +1125,18 @@ const RECEIVER_SERIES: &[SeriesSpec] = &[
         "Total failed requests by transport",
     ),
     (
+        "receiver_autoparse_hits_total",
+        MetricType::Counter,
+        &["transport", "format"],
+        "Records autoparse sent as the fields of the format that took them",
+    ),
+    (
+        "receiver_autoparse_misses_total",
+        MetricType::Counter,
+        &["transport"],
+        "Records autoparse offered that no format took, sent as they came",
+    ),
+    (
         "receiver_parse_failures_total",
         MetricType::Counter,
         &["transport"],

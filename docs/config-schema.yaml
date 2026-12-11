@@ -57,6 +57,9 @@ properties:
         header_values: []
       acknowledgements:
         enabled: true
+      autoparse:
+        enabled: false
+        candidates: null
   grpc:
     description: gRPC server configuration.
     $ref: "#/$defs/GrpcConfig"
@@ -185,6 +188,9 @@ properties:
         on_oversize: null
       acknowledgements:
         enabled: true
+      autoparse:
+        enabled: false
+        candidates: null
   syslog:
     description: Syslog receiver configuration.
     $ref: "#/$defs/SyslogConfig"
@@ -226,6 +232,9 @@ properties:
         enabled: null
         max_bytes: null
         on_oversize: null
+      autoparse:
+        enabled: false
+        candidates: null
   prometheus_rw:
     description: Prometheus Remote Write receiver configuration.
     $ref: "#/$defs/PrometheusRwConfig"
@@ -602,6 +611,15 @@ $defs:
         $ref: "#/$defs/AcknowledgementsConfig"
         default:
           enabled: true
+      autoparse:
+        description: |-
+          Autoparse on `/ingest`: a body that does not open JSON splits into
+          lines, and a line a format takes is sent as its fields (off by
+          default). `autowash` is the same key. See [`autoparse`].
+        $ref: "#/$defs/AutoparseConfig"
+        default:
+          enabled: false
+          candidates: null
   RateLimitConfig:
     description: |-
       Per-IP rate limiting configuration using GCRA (token bucket variant).
@@ -866,6 +884,18 @@ $defs:
         description: Why this peer can't do the profile, logged once at startup.
         type: string
         default: ""
+      extends:
+        description: |-
+          Published configurations to add: `mozilla-modern`,
+          `mozilla-intermediate` or `iana-recommended`.
+        anyOf:
+        - type: string
+        - type: array
+          items:
+            type:
+            - string
+            - integer
+        default: []
       versions:
         description: Versions to add, such as `tls12`.
         anyOf:
@@ -1023,6 +1053,27 @@ $defs:
         description: Hold the source acknowledgement until every piece is delivered.
         type: boolean
         default: true
+  AutoparseConfig:
+    description: One transport's `autoparse` block.
+    type: object
+    properties:
+      enabled:
+        description: Detect each record's format and send the fields it holds. Off by default.
+        type: boolean
+        default: false
+      candidates:
+        description: |-
+          The grippo formats tried, in order. Unset takes the transport's
+          default: `[cef, leef, xml]` for a syslog message, `[syslog, cef, leef,
+          xml]` for a HEC raw line or an `/ingest` line. A JSON record is never
+          parsed, so no JSON format is listed.
+        type:
+        - array
+        - "null"
+        items:
+          type: string
+        default: null
+    additionalProperties: false
   GrpcConfig:
     description: gRPC server configuration.
     type: object
@@ -1282,6 +1333,16 @@ $defs:
         $ref: "#/$defs/AcknowledgementsConfig"
         default:
           enabled: true
+      autoparse:
+        description: |-
+          Autoparse on `/services/collector/raw`: a line a format takes is sent
+          as its fields under the format's name in place of `message` (off by
+          default). `/event` is never parsed. `autowash` is the same key. See
+          [`autoparse`].
+        $ref: "#/$defs/AutoparseConfig"
+        default:
+          enabled: false
+          candidates: null
   RawCaptureConfig:
     description: |-
       Raw-capture settings as written in config, at either cascade level.
@@ -1443,6 +1504,16 @@ $defs:
           enabled: null
           max_bytes: null
           on_oversize: null
+      autoparse:
+        description: |-
+          Autoparse on the message: one a format takes is sent as its fields
+          under the format's name in place of `message`, and one that is a JSON
+          document goes under `json` as it is (off by default). `autowash` is the
+          same key. See [`autoparse`].
+        $ref: "#/$defs/AutoparseConfig"
+        default:
+          enabled: false
+          candidates: null
   UtcOffset:
     type: string
     pattern: ^([Uu][Tt][Cc]|[Zz]|[+-][0-9]{2}:?[0-9]{2})$
