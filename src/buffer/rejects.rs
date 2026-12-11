@@ -93,7 +93,8 @@ pub(crate) enum DeadLetter {
 /// Write `entry` and wait until the DLQ reports whether it holds it.
 ///
 /// The answer is about this entry alone: another writer's refusal never
-/// reaches it. An entry every backend refuses by size is never written, since
+/// reaches it. The size check reads the entry as the DLQ writes it, payload
+/// capped, and an entry every backend still refuses is never written, since
 /// each retry would be refused the same.
 ///
 /// # Errors
@@ -103,6 +104,7 @@ pub(crate) async fn dead_letter_confirmed(
     dlq: &Dlq,
     entry: DlqEntry,
 ) -> std::result::Result<DeadLetter, DlqError> {
+    let entry = dlq.cap(entry);
     if let Some(refusal) = dlq.refusal(&entry) {
         metrics::counter!("pipeline_dead_letters_dropped_total", "reason" => refusal.as_str())
             .increment(1);
@@ -296,14 +298,18 @@ pub(crate) mod test_dlq {
     }
 
     /// A Kafka-only DLQ at a broker nothing reaches, so its one backend has a
-    /// size ceiling and nothing beside it takes what that refuses.
-    pub(crate) fn kafka_only_dlq() -> Arc<Dlq> {
-        let config = crate::config::DlqConfig {
+    /// size ceiling and nothing beside it takes what that refuses. `capped`
+    /// keeps the default payload cap, and without it a payload is written whole.
+    pub(crate) fn kafka_only_dlq(capped: bool) -> Arc<Dlq> {
+        let mut config = crate::config::DlqConfig {
             mode: "kafka_only".to_string(),
             file_enabled: false,
             ..crate::config::DlqConfig::default()
         }
         .to_scalo_config();
+        if !capped {
+            config.max_payload_bytes = None;
+        }
         let kafka = crate::config::KafkaConfig {
             brokers: vec!["192.0.2.1:9092".to_string()],
             ..crate::config::KafkaConfig::default()
@@ -478,7 +484,7 @@ mod tests {
     fn a_dead_letter_no_backend_can_hold_is_dropped_and_answered() {
         let recorder = CountedKeys::default();
         let (result, outcome) = counted(&recorder, async {
-            let rejects = Rejects::new(Some(test_dlq::kafka_only_dlq()), None);
+            let rejects = Rejects::new(Some(test_dlq::kafka_only_dlq(false)), None);
             let tickets = Tickets::new("test", 1 << 20);
             let ticket = held_ticket(&tickets);
             let result = tokio::time::timeout(
@@ -513,7 +519,7 @@ mod tests {
     fn a_queued_dead_letter_no_backend_can_hold_is_dropped() {
         let recorder = CountedKeys::default();
         let disposal = counted(&recorder, async {
-            Rejects::new(Some(test_dlq::kafka_only_dlq()), None)
+            Rejects::new(Some(test_dlq::kafka_only_dlq(false)), None)
                 .dispose("events", &test_dlq::oversize_record(), "too large")
                 .await
         });
@@ -522,6 +528,35 @@ mod tests {
         assert_eq!(
             recorder.get("pipeline_dead_letters_dropped_total{reason=too_large}"),
             1
+        );
+    }
+
+    /// A record over the Kafka ceiling whole but under it once the DLQ caps
+    /// its payload goes to the write, never dropped as unwritable.
+    #[test]
+    fn a_dead_letter_that_fits_once_capped_is_written_not_dropped() {
+        let recorder = CountedKeys::default();
+        let result = counted(&recorder, async {
+            let dlq = test_dlq::kafka_only_dlq(true);
+            let entry = DlqEntry::new(
+                "receiver",
+                "too large",
+                test_dlq::oversize_record().to_vec(),
+            );
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                dead_letter_confirmed(&dlq, entry),
+            )
+            .await
+        });
+
+        assert!(
+            !matches!(result, Ok(Ok(DeadLetter::Unwritable))),
+            "got {result:?}"
+        );
+        assert_eq!(
+            recorder.get("pipeline_dead_letters_dropped_total{reason=too_large}"),
+            0
         );
     }
 
