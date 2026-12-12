@@ -6,9 +6,15 @@
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! B lines off one TCP read, taken a stage further by each arm: framing, the
-//! text decode and the conversion to JSON, the per-record stages and routing,
-//! then the pipeline to the discard destination, as the TCP listener runs them.
+//! B lines off one TCP read, taken a stage further by each arm as the TCP
+//! listener runs them. Each arm adds, and drains to:
+//!
+//! - `control_copy_batch_b100`: a copy of each line, which no receiver change touches. A copied line.
+//! - `frame_lf_batch_b100`: RFC 6587 framing of an LF-delimited stream. A frame.
+//! - `frame_octet_batch_b100`: RFC 6587 framing of an octet-counted stream. A frame.
+//! - `convert_batch_b100`: the text decode and the RFC 3164 or RFC 5424 parse to JSON, over LF framing. A converted record.
+//! - `route_batch_b100`: the depth check, validation, the strips, the rules, the org clamp and the header fields. A routed record.
+//! - `pipeline_batch_b100`: the pipeline's batch handling and dispatch, in place of the stages run by hand. The discard destination.
 
 use bytes::{Bytes, BytesMut};
 use dfe_receiver::bench_internals;
@@ -16,113 +22,46 @@ use dfe_receiver::pipeline::Acks;
 use dfe_receiver::server::syslog::convert::{Converter, SOURCE};
 use dfe_receiver::server::syslog::framing::SyslogFrameDecoder;
 use dfe_receiver::tenancy::{Ingest, Principal};
+use grippo_bench_harness::{Arm, BatchIteration, select_all};
 use tokio_util::codec::Decoder;
 
-use crate::harness::{self, Arm, Built, Done, Expected, Iteration, Unit, Workload};
 use crate::sinks::{self, Pipeline, Stages};
 
+/// N: the batches each arm counts.
+const N: usize = 20_000;
+
 /// B: the lines one read brings in.
-const B: u64 = 100;
+const B: usize = 100;
 
 /// The listener the lines arrive on.
 const TRANSPORT: &str = "syslog";
 
-/// The syslog TCP workload.
-pub static WORKLOAD: Workload = Workload {
-    name: "w2_syslog",
-    n: 20_000,
-    arms: &[
-        Arm {
-            name: "control_copy_batch_b100",
-            unit: Unit::Batch,
-            batch: B,
-            control: true,
-            adds: "a copy of each line, which no receiver change touches",
-            path: "control",
-            boundary: "copied line",
-            threads: &[],
-            interference_sensitive: false,
-            sink_only: None,
-            setup: control,
-        },
-        Arm {
-            name: "frame_lf_batch_b100",
-            unit: Unit::Batch,
-            batch: B,
-            control: false,
-            adds: "RFC 6587 framing of an LF-delimited stream",
-            path: "lf",
-            boundary: "frame",
-            threads: &[],
-            interference_sensitive: false,
-            sink_only: None,
-            setup: frame_lf,
-        },
-        Arm {
-            name: "frame_octet_batch_b100",
-            unit: Unit::Batch,
-            batch: B,
-            control: false,
-            adds: "RFC 6587 framing of an octet-counted stream",
-            path: "octet",
-            boundary: "frame",
-            threads: &[],
-            interference_sensitive: false,
-            sink_only: None,
-            setup: frame_octet,
-        },
-        Arm {
-            name: "convert_batch_b100",
-            unit: Unit::Batch,
-            batch: B,
-            control: false,
-            adds: "the text decode and the RFC 3164 or RFC 5424 parse to JSON, over LF framing",
-            path: "lf, 3164 and 5424",
-            boundary: "converted record",
-            threads: &[],
-            interference_sensitive: false,
-            sink_only: None,
-            setup: convert,
-        },
-        Arm {
-            name: "route_batch_b100",
-            unit: Unit::Batch,
-            batch: B,
-            control: false,
-            adds: "the depth check, validation, the strips, the rules, the org clamp and the header fields",
-            path: "lf, 3164 and 5424, built",
-            boundary: "routed record",
-            threads: &[],
-            interference_sensitive: false,
-            sink_only: None,
-            setup: route,
-        },
-        Arm {
-            name: "pipeline_batch_b100",
-            unit: Unit::Batch,
-            batch: B,
-            control: false,
-            adds: "the pipeline's batch handling and dispatch, in place of the stages run by hand",
-            path: "lf, 3164 and 5424, built, discard",
-            boundary: "discard destination",
-            threads: &[],
-            // Syslog answers at enqueue, so no batch waits on the runtime's timer.
-            interference_sensitive: false,
-            sink_only: None,
-            setup: pipeline,
-        },
-    ],
-};
+/// The lines as sent.
+const LINES: &str = "w2/lines.txt";
 
-/// What each step compares against.
+/// One step through an arm's work, returning the bytes and the records it made.
+type Step = fn(&mut Syslog) -> (u64, u64);
+
+/// What each step's records are checked against.
 #[derive(Clone, Copy)]
 enum Expect {
     /// The lines as sent.
     Sent,
     /// A hand-checked file, one record a line.
     File(&'static str),
-    /// Nothing kept: the count alone is checked.
+    /// Dropped at the discard destination, so the count alone is checked.
     Count,
+}
+
+impl Expect {
+    /// The records one step must make, or none where the count alone is checked.
+    fn records(self) -> Option<Vec<Vec<u8>>> {
+        match self {
+            Self::Sent => Some(sinks::records(LINES, B)),
+            Self::File(path) => Some(sinks::records(path, B)),
+            Self::Count => None,
+        }
+    }
 }
 
 /// How the lines are framed on the stream.
@@ -134,9 +73,74 @@ enum Framing {
     Octet,
 }
 
+/// Each arm's name, path, step, framing and check, the control first.
+const ARMS: [(&str, &str, Step, Framing, Expect); 6] = [
+    (
+        "control_copy_batch_b100",
+        "control",
+        copy_step,
+        Framing::Lf,
+        Expect::Sent,
+    ),
+    (
+        "frame_lf_batch_b100",
+        "lf",
+        frame_step,
+        Framing::Lf,
+        Expect::Sent,
+    ),
+    (
+        "frame_octet_batch_b100",
+        "octet",
+        frame_step,
+        Framing::Octet,
+        Expect::Sent,
+    ),
+    (
+        "convert_batch_b100",
+        "lf, 3164 and 5424",
+        convert_step,
+        Framing::Lf,
+        Expect::File("w2/converted.ndjson"),
+    ),
+    (
+        "route_batch_b100",
+        "lf, 3164 and 5424, built",
+        route_step,
+        Framing::Lf,
+        Expect::File("w2/routed.ndjson"),
+    ),
+    // Syslog answers at enqueue, so no batch waits on the runtime's timer.
+    (
+        "pipeline_batch_b100",
+        "lf, 3164 and 5424, built, discard",
+        pipeline_step,
+        Framing::Lf,
+        Expect::Count,
+    ),
+];
+
+/// The workload's arms. `checked` reads each arm's expected sum from the
+/// fixtures, which only the counted process has.
+pub fn arms(checked: bool) -> Vec<Arm> {
+    let mut arms = Vec::with_capacity(ARMS.len());
+    for &(name, path, step, framing, expect) in &ARMS {
+        let setup = move || build(name, step, framing, expect);
+        let mut arm = Arm::batch(name, N, B, setup).path(path);
+        if arms.is_empty() {
+            arm = arm.control();
+        }
+        if checked && let Some(records) = expect.records() {
+            arm = arm.expect(sinks::total(&records, N));
+        }
+        arms.push(arm);
+    }
+    arms
+}
+
 /// One arm's state, built outside the count.
 struct Syslog {
-    step: fn(&mut Syslog) -> Done,
+    step: Step,
     stream: Vec<u8>,
     lines: Vec<Bytes>,
     decoder: SyslogFrameDecoder,
@@ -147,59 +151,11 @@ struct Syslog {
     out: Vec<Bytes>,
 }
 
-impl Iteration for Syslog {
-    fn step(&mut self) -> Done {
-        (self.step)(self)
-    }
-
-    fn last(&self) -> Vec<Vec<u8>> {
-        self.out.iter().map(|record| record.to_vec()).collect()
-    }
-}
-
-fn control(_: &Arm) -> Built {
-    build(copy_step, Framing::Lf, Expect::Sent, false)
-}
-
-fn frame_lf(_: &Arm) -> Built {
-    build(frame_step, Framing::Lf, Expect::Sent, false)
-}
-
-fn frame_octet(_: &Arm) -> Built {
-    build(frame_step, Framing::Octet, Expect::Sent, false)
-}
-
-fn convert(_: &Arm) -> Built {
-    build(
-        convert_step,
-        Framing::Lf,
-        Expect::File("w2/converted.ndjson"),
-        false,
-    )
-}
-
-fn route(_: &Arm) -> Built {
-    build(
-        route_step,
-        Framing::Lf,
-        Expect::File("w2/routed.ndjson"),
-        false,
-    )
-}
-
-fn pipeline(_: &Arm) -> Built {
-    build(pipeline_step, Framing::Lf, Expect::Count, true)
-}
-
-/// Read the fixtures, and build the receiver's parts and the arm's state.
-fn build(
-    step: fn(&mut Syslog) -> Done,
-    framing: Framing,
-    expect: Expect,
-    with_pipeline: bool,
-) -> Built {
-    let lines = harness::cycle(&harness::lines(&harness::read("w2/lines.txt")), B);
-    let fingerprint = harness::fingerprint(&lines);
+/// Read the fixtures, build the receiver's parts and the arm's state, then
+/// warm one step and check what it made.
+fn build(name: &str, step: Step, framing: Framing, expect: Expect) -> BatchIteration {
+    let lines = sinks::records(LINES, B);
+    select_all(&lines);
     let mut stream = Vec::new();
     for line in &lines {
         match framing {
@@ -213,21 +169,14 @@ fn build(
             }
         }
     }
-    let expected = match expect {
-        Expect::Sent => Expected::records(&lines),
-        Expect::File(path) => {
-            Expected::records(&harness::cycle(&harness::lines(&harness::read(path)), B))
-        }
-        Expect::Count => Expected::Count,
-    };
 
     let config = sinks::config();
     let stages = Stages::new(&config);
-    let pipeline = with_pipeline.then(|| {
+    let pipeline = matches!(expect, Expect::Count).then(|| {
         let pipeline = Pipeline::start(&config, &stages.instruments.metrics);
         (pipeline, Acks::at_enqueue())
     });
-    let syslog = Syslog {
+    let mut syslog = Syslog {
         step,
         stream,
         lines: lines.into_iter().map(Bytes::from).collect(),
@@ -242,19 +191,20 @@ fn build(
         stages,
         ingest: Ingest::built(Principal::Listener(TRANSPORT), SOURCE),
         pipeline,
-        out: Vec::with_capacity(B as usize),
+        out: Vec::with_capacity(B),
     };
-    Built {
-        iteration: Box::new(syslog),
-        fingerprint,
-        expected,
+    // perf direct mode counts one cold call, so lazy statics and first-call work warm here.
+    (syslog.step)(&mut syslog);
+    if let Some(expected) = expect.records() {
+        sinks::check(name, &syslog.out, &expected);
     }
+    Box::new(move |_| (syslog.step)(&mut syslog))
 }
 
 /// Every frame in the stream, as the listener's decoder yields them.
 fn frames(syslog: &mut Syslog) -> Vec<Bytes> {
     let mut buffer = BytesMut::from(&syslog.stream[..]);
-    let mut frames = Vec::with_capacity(B as usize);
+    let mut frames = Vec::with_capacity(B);
     while let Ok(Some(frame)) = syslog.decoder.decode(&mut buffer) {
         frames.push(frame);
     }
@@ -265,7 +215,7 @@ fn frames(syslog: &mut Syslog) -> Vec<Bytes> {
 /// stream, as the listener's push does.
 fn converted(syslog: &mut Syslog) -> Vec<Bytes> {
     let mut buffer = BytesMut::from(&syslog.stream[..]);
-    let mut records = Vec::with_capacity(B as usize);
+    let mut records = Vec::with_capacity(B);
     while let Ok(Some(frame)) = syslog.decoder.decode(&mut buffer) {
         let raw = bench_internals::decode_lossy(&frame, &syslog.stages.instruments.metrics);
         if let Ok(record) = syslog.converter.convert(&raw) {
@@ -275,41 +225,38 @@ fn converted(syslog: &mut Syslog) -> Vec<Bytes> {
     records
 }
 
-fn copy_step(syslog: &mut Syslog) -> Done {
+fn copy_step(syslog: &mut Syslog) -> (u64, u64) {
     syslog.out.clear();
     for line in &syslog.lines {
         syslog.out.push(Bytes::copy_from_slice(line));
     }
-    harness::made(&syslog.out)
+    sinks::made(&syslog.out)
 }
 
-fn frame_step(syslog: &mut Syslog) -> Done {
+fn frame_step(syslog: &mut Syslog) -> (u64, u64) {
     syslog.out = frames(syslog);
-    harness::made(&syslog.out)
+    sinks::made(&syslog.out)
 }
 
-fn convert_step(syslog: &mut Syslog) -> Done {
+fn convert_step(syslog: &mut Syslog) -> (u64, u64) {
     syslog.out = converted(syslog);
-    harness::made(&syslog.out)
+    sinks::made(&syslog.out)
 }
 
-fn route_step(syslog: &mut Syslog) -> Done {
+fn route_step(syslog: &mut Syslog) -> (u64, u64) {
     let records = converted(syslog);
     syslog.out.clear();
     syslog
         .stages
         .route_into(records, &syslog.ingest, &mut syslog.out);
-    harness::made(&syslog.out)
+    sinks::made(&syslog.out)
 }
 
-fn pipeline_step(syslog: &mut Syslog) -> Done {
+fn pipeline_step(syslog: &mut Syslog) -> (u64, u64) {
     let records = converted(syslog);
     let Some((pipeline, acks)) = &syslog.pipeline else {
-        return Done::default();
+        return (0, 0);
     };
     let outcome = pipeline.offer(&records, acks, &syslog.ingest);
-    Done {
-        records: outcome.accepted as u64,
-        bytes: 0,
-    }
+    (0, outcome.accepted as u64)
 }

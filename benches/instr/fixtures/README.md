@@ -12,4 +12,4 @@ The records the `instr` bench feeds the receiver, and the records each arm must 
 
 The RFC 3164 lines carry a year (`Nov 30 2018`, `Feb  8 2026`) where the W1 originals have none, because the converter fills a missing year from the clock and the expected output would change with the date.
 
-The expected files are written by hand from the converter's and the router's rules, never from bench output, so a run that changes the result fails teardown rather than resetting what it is checked against.
+The expected files are written by hand from the converter's and the router's rules, never from bench output, so a run that changes the result fails rather than resetting what it is checked against.
