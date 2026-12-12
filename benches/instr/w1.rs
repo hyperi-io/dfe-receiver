@@ -16,7 +16,7 @@ use dfe_receiver::bench_internals;
 use dfe_receiver::pipeline::Acks;
 use dfe_receiver::tenancy::{Ingest, Principal};
 
-use crate::harness::{self, Arm, Built, Done, Iteration, Unit, Workload};
+use crate::harness::{self, Arm, Built, Done, Expected, Iteration, Unit, Workload};
 use crate::sinks::{self, Pipeline, Stages};
 
 /// B: the records one POST body carries.
@@ -39,6 +39,8 @@ pub static WORKLOAD: Workload = Workload {
             path: "control",
             boundary: "copied record",
             threads: &[],
+            interference_sensitive: false,
+            sink_only: None,
             setup: control,
         },
         Arm {
@@ -50,6 +52,8 @@ pub static WORKLOAD: Workload = Workload {
             path: "ndjson",
             boundary: "split payload",
             threads: &[],
+            interference_sensitive: false,
+            sink_only: None,
             setup: split,
         },
         Arm {
@@ -61,6 +65,8 @@ pub static WORKLOAD: Workload = Workload {
             path: "ndjson",
             boundary: "admitted payload",
             threads: &[],
+            interference_sensitive: false,
+            sink_only: None,
             setup: depth_check,
         },
         Arm {
@@ -72,6 +78,8 @@ pub static WORKLOAD: Workload = Workload {
             path: "ndjson",
             boundary: "valid payload",
             threads: &[],
+            interference_sensitive: false,
+            sink_only: None,
             setup: validate,
         },
         Arm {
@@ -83,6 +91,8 @@ pub static WORKLOAD: Workload = Workload {
             path: "ndjson, sent",
             boundary: "routed record",
             threads: &[],
+            interference_sensitive: false,
+            sink_only: None,
             setup: route,
         },
         Arm {
@@ -94,6 +104,9 @@ pub static WORKLOAD: Workload = Workload {
             path: "ndjson, sent, discard",
             boundary: "discard destination",
             threads: &[],
+            // The HTTP listener holds its answer, so each batch runs under a timeout on the runtime's timer.
+            interference_sensitive: true,
+            sink_only: None,
             setup: pipeline,
         },
     ],
@@ -126,32 +139,32 @@ impl Iteration for Http {
         (self.step)(self)
     }
 
-    fn last(&self) -> Vec<&[u8]> {
-        self.out.iter().map(Bytes::as_ref).collect()
+    fn last(&self) -> Vec<Vec<u8>> {
+        self.out.iter().map(|record| record.to_vec()).collect()
     }
 }
 
-fn control() -> Built {
+fn control(_: &Arm) -> Built {
     build(copy_step, Expect::Sent, false)
 }
 
-fn split() -> Built {
+fn split(_: &Arm) -> Built {
     build(split_step, Expect::Sent, false)
 }
 
-fn depth_check() -> Built {
+fn depth_check(_: &Arm) -> Built {
     build(depth_step, Expect::Sent, false)
 }
 
-fn validate() -> Built {
+fn validate(_: &Arm) -> Built {
     build(validate_step, Expect::Sent, false)
 }
 
-fn route() -> Built {
+fn route(_: &Arm) -> Built {
     build(route_step, Expect::File("w1/routed.ndjson"), false)
 }
 
-fn pipeline() -> Built {
+fn pipeline(_: &Arm) -> Built {
     build(pipeline_step, Expect::Count, true)
 }
 
@@ -165,9 +178,11 @@ fn build(step: fn(&mut Http) -> Done, expect: Expect, with_pipeline: bool) -> Bu
         body.push(b'\n');
     }
     let expected = match expect {
-        Expect::Sent => records.clone(),
-        Expect::File(path) => harness::cycle(&harness::lines(&harness::read(path)), B),
-        Expect::Count => Vec::new(),
+        Expect::Sent => Expected::records(&records),
+        Expect::File(path) => {
+            Expected::records(&harness::cycle(&harness::lines(&harness::read(path)), B))
+        }
+        Expect::Count => Expected::Count,
     };
 
     let config = sinks::config();
