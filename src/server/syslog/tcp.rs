@@ -179,6 +179,11 @@ impl Reader {
         tokio::pin!(idle);
 
         loop {
+            if !crate::server::hold::until_ready(&self.pipeline, &self.metrics, &self.shutdown)
+                .await
+            {
+                return;
+            }
             let first = tokio::select! {
                 biased;
                 () = self.shutdown.cancelled() => {

@@ -190,6 +190,8 @@ struct ExporterState {
     codec: FlowInfoCodec,
     /// Every cached template, oldest first, so the cap evicts the oldest.
     arrivals: VecDeque<(TemplateFamily, u16)>,
+    /// The decoder's packet count when this exporter last sent one.
+    last_seen: u64,
 }
 
 /// Which of the codec's template maps a template id lives in.
@@ -204,6 +206,7 @@ impl ExporterState {
         Self {
             codec: FlowInfoCodec::new(),
             arrivals: VecDeque::new(),
+            last_seen: 0,
         }
     }
 
@@ -257,6 +260,8 @@ pub struct NetflowDecoder {
     /// Templates one exporter may hold, v9 and IPFIX together.
     max_per_exporter: usize,
     max_exporters: usize,
+    /// Packets seen, the clock `last_seen` is read against.
+    packets: u64,
     metrics: FlowMetrics,
     raw: bool,
 }
@@ -267,6 +272,7 @@ impl NetflowDecoder {
             state: HashMap::new(),
             max_per_exporter,
             max_exporters,
+            packets: 0,
             metrics,
             raw: true,
         }
@@ -284,14 +290,13 @@ impl NetflowDecoder {
     }
 
     fn ensure_exporter_slot(&mut self, source: (IpAddr, u32)) -> &mut ExporterState {
-        // At the cap a new exporter evicts whichever the map yields first, live
-        // or not, and the evicted exporter's data fails until it resends its templates.
-        if !self.state.contains_key(&source)
-            && self.state.len() >= self.max_exporters
-            && let Some(evict) = self.state.keys().next().copied()
-        {
-            self.state.remove(&evict);
-            self.metrics.template_evicted_total.inc();
+        self.packets += 1;
+        // At the cap a new exporter evicts the least recently heard from, so a
+        // run of spoofed sources costs live exporters their templates last. The
+        // oldest 1% go together, so a flood pays one scan per hundred sources.
+        if !self.state.contains_key(&source) && self.state.len() >= self.max_exporters {
+            let evicted = self.evict_least_recent((self.max_exporters / 100).max(1));
+            self.metrics.template_evicted_total.add(evicted as u64);
         }
         // Update the size gauge after any insert/evict. Capture the length
         // through a single mutable borrow window so the gauge call doesn't
@@ -301,9 +306,30 @@ impl NetflowDecoder {
         self.metrics
             .template_cache_size
             .set(&[("transport", "netflow")], len as f64);
-        self.state
+        let exporter = self
+            .state
             .get_mut(&source)
-            .unwrap_or_else(|| unreachable!("slot was just inserted via entry().or_insert_with()"))
+            .unwrap_or_else(|| unreachable!("slot was just inserted via entry().or_insert_with()"));
+        exporter.last_seen = self.packets;
+        exporter
+    }
+
+    /// Drop the `count` exporters heard from longest ago. Returns how many went.
+    fn evict_least_recent(&mut self, count: usize) -> usize {
+        let mut ages: Vec<(u64, (IpAddr, u32))> = self
+            .state
+            .iter()
+            .map(|(key, exporter)| (exporter.last_seen, *key))
+            .collect();
+        let count = count.min(ages.len());
+        if count == 0 {
+            return 0;
+        }
+        ages.select_nth_unstable(count - 1);
+        for (_, key) in &ages[..count] {
+            self.state.remove(key);
+        }
+        count
     }
 }
 

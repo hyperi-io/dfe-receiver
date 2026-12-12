@@ -127,6 +127,27 @@ pub(crate) async fn hold_until_settled(
     }
 }
 
+/// Wait out pipeline pressure before a stream listener reads more, so the
+/// sender is held by TCP flow control rather than by a buffer filling here.
+/// Returns false when shutdown came first, and the caller must stop reading.
+pub(crate) async fn until_ready(
+    pipeline: &PipelineState,
+    metrics: &Metrics,
+    shutdown: &CancellationToken,
+) -> bool {
+    let mut wait = FIRST_RETRY;
+    while !pipeline.is_ready() {
+        metrics.record_backpressure();
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return false,
+            () = tokio::time::sleep(wait) => {}
+        }
+        wait = (wait * 2).min(LAST_RETRY);
+    }
+    true
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -301,6 +322,32 @@ mod tests {
     }
 
     /// A record refused for good is not retried: it is counted as dropped.
+    /// A stream reads on at once with no pressure, waits while there is some,
+    /// and stops reading at shutdown.
+    #[tokio::test]
+    async fn a_stream_waits_out_pressure_before_it_reads() {
+        let pipeline = pipeline().await;
+        let metrics = Arc::new(Metrics::default());
+        let shutdown = CancellationToken::new();
+        assert!(until_ready(&pipeline, &metrics, &shutdown).await);
+
+        pipeline.memory_guard().add_bytes(900_000);
+        let waiting = tokio::spawn({
+            let (pipeline, metrics, shutdown) =
+                (pipeline.clone(), metrics.clone(), shutdown.clone());
+            async move { until_ready(&pipeline, &metrics, &shutdown).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished(), "read on under pressure");
+        pipeline.memory_guard().release(900_000);
+        let read_on = tokio::time::timeout(Duration::from_secs(3), waiting).await;
+        assert!(read_on.unwrap().unwrap(), "pressure lifted");
+
+        pipeline.memory_guard().add_bytes(900_000);
+        shutdown.cancel();
+        assert!(!until_ready(&pipeline, &metrics, &shutdown).await);
+    }
+
     #[tokio::test]
     async fn a_rejected_record_is_not_held() {
         let pipeline = pipeline().await;

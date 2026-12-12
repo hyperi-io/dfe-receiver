@@ -117,6 +117,9 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let mut framed = FramedRead::new(stream, decoder);
 
     loop {
+        if !crate::server::hold::until_ready(&pipeline, &metrics, &shutdown).await {
+            break;
+        }
         tokio::select! {
             _ = shutdown.cancelled() => {
                 debug!(peer = %peer_addr, "GELF TCP connection closing (shutdown)");

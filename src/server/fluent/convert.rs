@@ -686,6 +686,13 @@ mod tests {
             MAX_RECORDS
         );
         let packed = [0x92, 0x00, 0x80].repeat(MAX_RECORDS + 1);
+        // [time, {"k": [[[... 1024 deep]]]}]
+        let deep = [
+            [0x92, 0x00, 0x81, 0xa1, b'k'].as_slice(),
+            &[0x91; 1024],
+            &[0xc0],
+        ]
+        .concat();
         let long_tag = Value::Array(vec![
             Value::String("t".repeat(MAX_COPIED_BYTES / 2).into()),
             Value::Binary([0x92, 0x00, 0x80].repeat(3)),
@@ -697,6 +704,10 @@ mod tests {
                 Value::Array(vec![Value::String("t".into()), Value::Binary(packed)]),
             ),
             ("tag copies", long_tag),
+            (
+                "a record nested 1024 deep",
+                Value::Array(vec![Value::String("t".into()), Value::Binary(deep)]),
+            ),
         ];
         for (name, msg) in too_big {
             assert!(

@@ -152,3 +152,30 @@ fn a_template_id_is_scoped_to_its_observation_domain() {
     assert_eq!(fields.src_ip, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
     assert_eq!(fields.dst_ip, None, "decoded under domain 8's template");
 }
+
+/// At the exporter cap a new exporter evicts the one heard from longest ago,
+/// so an exporter still sending keeps its templates.
+#[test]
+fn a_new_exporter_at_the_cap_evicts_the_least_recent() {
+    let mut decoder = NetflowDecoder::new(
+        16,
+        4,
+        crate::server::flow::metrics::mock::flow_metrics_for_test(),
+    );
+    let exporter = |n: u8| IpAddr::V4(Ipv4Addr::new(198, 51, 100, n));
+    for n in 1..=4 {
+        decoder
+            .decode(&templates(300..302), exporter(n), ProtocolKind::Ipfix)
+            .expect("templates");
+    }
+    // The first exporter is heard from again, so the second is now the oldest.
+    decoder
+        .decode(&data(300), exporter(1), ProtocolKind::Ipfix)
+        .expect("data");
+    decoder
+        .decode(&templates(300..302), exporter(5), ProtocolKind::Ipfix)
+        .expect("a fifth exporter");
+
+    let held: Vec<usize> = (1..=5).map(|n| decoder.templates(exporter(n))).collect();
+    assert_eq!(held, [2, 0, 2, 2, 2]);
+}

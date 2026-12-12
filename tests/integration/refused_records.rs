@@ -756,10 +756,19 @@ async fn fluent_withholds_the_ack_for_a_chunk_it_could_not_take() {
 // Unacknowledged TCP protocols: hold and retry
 // ---------------------------------------------------------------------------
 
-/// Write `bytes` to the TCP listener, hold pressure until the listener has read
-/// them, check nothing was taken, lift the pressure, and report whether the
-/// record carrying `marker` then reached the destination and was counted as
-/// taken.
+/// Where a listener keeps a record the pipeline cannot take yet.
+#[derive(Clone, Copy)]
+enum HeldIn {
+    /// Read, then held by the listener until the pipeline takes it.
+    Listener,
+    /// Left unread in the socket while the listener waits out the pressure.
+    Socket,
+}
+
+/// Write `bytes` to the TCP listener, hold pressure while the record waits
+/// where `held_in` says, check nothing was taken, lift the pressure, and report
+/// whether the record carrying `marker` then reached the destination and was
+/// counted as taken.
 async fn held_then_delivered(
     pipeline: &PipelineState,
     metrics: &Metrics,
@@ -767,15 +776,28 @@ async fn held_then_delivered(
     listener: SocketAddr,
     bytes: &[u8],
     marker: &str,
+    held_in: HeldIn,
 ) -> bool {
     let mut stream = TcpStream::connect(listener).await.unwrap();
     stream.write_all(bytes).await.unwrap();
 
-    wait_until("the listener read the record", || {
-        metrics.get_requests_total() == 1
-    })
-    .await;
-    tokio::time::sleep(HELD_FOR).await;
+    match held_in {
+        HeldIn::Listener => {
+            wait_until("the listener read the record", || {
+                metrics.get_requests_total() == 1
+            })
+            .await;
+            tokio::time::sleep(HELD_FOR).await;
+        }
+        HeldIn::Socket => {
+            tokio::time::sleep(HELD_FOR).await;
+            assert_eq!(
+                metrics.get_requests_total(),
+                0,
+                "the listener read a record under pressure"
+            );
+        }
+    }
     assert_eq!(
         metrics.get_requests_success(),
         0,
@@ -823,6 +845,7 @@ async fn syslog_tcp_holds_a_line_until_the_pipeline_takes_it() {
         addrs[1],
         line.as_bytes(),
         marker,
+        HeldIn::Socket,
     )
     .await;
     shutdown.cancel();
@@ -851,8 +874,16 @@ async fn gelf_tcp_holds_a_message_until_the_pipeline_takes_it() {
     let message = format!(r#"{{"version":"1.1","host":"h","short_message":"{marker}"}}"#);
     let mut frame = message.into_bytes();
     frame.push(0);
-    let arrived =
-        held_then_delivered(&pipeline, &metrics, &destination, addrs[0], &frame, marker).await;
+    let arrived = held_then_delivered(
+        &pipeline,
+        &metrics,
+        &destination,
+        addrs[0],
+        &frame,
+        marker,
+        HeldIn::Socket,
+    )
+    .await;
     shutdown.cancel();
 
     assert!(
@@ -881,6 +912,7 @@ async fn fluent_without_chunk_holds_a_message_until_the_pipeline_takes_it() {
         addrs[0],
         &fluent_message(marker, None),
         marker,
+        HeldIn::Listener,
     )
     .await;
     shutdown.cancel();
