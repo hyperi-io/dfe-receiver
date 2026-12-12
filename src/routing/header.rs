@@ -126,6 +126,9 @@ impl Header<'_> {
     /// `payload` with these fields written. A record that needs nothing comes
     /// back as it was, uncopied.
     ///
+    /// `payload` must be UTF-8, as [`crate::validation::Validator::validate`]
+    /// leaves it, because sonic-rs reads its keys without checking.
+    ///
     /// # Errors
     ///
     /// [`Error::Validation`] when a field must be replaced and the record does

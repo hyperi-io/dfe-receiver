@@ -141,6 +141,9 @@ fn opens_string(after_key: &[u8]) -> bool {
 /// A record without one, the common case, is returned untouched after one
 /// pass over its bytes.
 ///
+/// `payload` must be UTF-8, as [`crate::validation::Validator::validate`]
+/// leaves it, because sonic-rs reads its keys without checking.
+///
 /// # Errors
 ///
 /// [`Error::Validation`] when the record carries one and does not parse

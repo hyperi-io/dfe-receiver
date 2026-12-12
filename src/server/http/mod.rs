@@ -1161,6 +1161,9 @@ async fn ingest_records(
 /// Covers the two shapes a single POST can carry more than one event in: a
 /// top-level JSON array, and newline-delimited JSON. Returns None for a body
 /// that is one event, which takes the unsplit path.
+///
+/// Bytes reach sonic-rs only as a `&str`, because from a byte slice it reads
+/// keys and string values without checking they are UTF-8.
 fn split_batch_body(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
     split_json_array(body).or_else(|| split_ndjson(body))
 }
@@ -1174,8 +1177,8 @@ fn split_batch_body(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
 /// Splitting needs a rule that a pretty-printed single object cannot trip,
 /// since its lines are not JSON on their own: a body only splits when it has
 /// more than one non-blank line AND the first parses as a complete value. A
-/// later malformed line is left to per-event validation, which routes it to
-/// the DLQ without taking the rest of the batch with it.
+/// later malformed line is left to per-event validation, which refuses that
+/// line alone and keeps the rest of the batch.
 ///
 /// Each payload shares the body's buffer, so the body stays allocated until
 /// the last event of the batch is dropped.
@@ -1190,7 +1193,8 @@ fn split_ndjson(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
     if !json_depth_within(first, MAX_PARSE_DEPTH) {
         return None;
     }
-    sonic_rs::from_slice::<sonic_rs::LazyValue>(first).ok()?;
+    let text: &str = std::str::from_utf8(first).ok()?;
+    sonic_rs::from_str::<sonic_rs::LazyValue>(text).ok()?;
     let mut payloads = vec![body.slice_ref(first), body.slice_ref(second)];
     for line in lines {
         // Checked per line, so a body of "1\n" repeated stops at the cap.
@@ -1228,11 +1232,12 @@ pub(crate) fn split_json_array(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
     }
     // The element iterator stops at the closing bracket, so anything trailing
     // it would be dropped silently; this rejects the whole body instead.
-    sonic_rs::from_slice::<sonic_rs::LazyValue>(body).ok()?;
-    // A &[u8] input keeps every LazyValue borrowed from the body, which
+    let text: &str = std::str::from_utf8(body).ok()?;
+    sonic_rs::from_str::<sonic_rs::LazyValue>(text).ok()?;
+    // A &str input keeps every LazyValue borrowed from the body, which
     // slice_ref needs. A &Bytes input would copy it into a FastStr first.
     let mut payloads = Vec::new();
-    for element in sonic_rs::to_array_iter(&body[..]) {
+    for element in sonic_rs::to_array_iter(text) {
         if payloads.len() == MAX_BATCH_EVENTS {
             return Some(Err(Error::Validation(format!(
                 "batch exceeds {MAX_BATCH_EVENTS} events"
@@ -1401,6 +1406,25 @@ mod tests {
         let payloads = batch_ok(&body);
         assert_eq!(payloads.len(), 3);
         assert_eq!(payloads[1], Bytes::from("not json"));
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_never_reach_sonic_rs() {
+        // What sonic-rs parses to decide on a split must be UTF-8.
+        let unsplit: [&[u8]; 2] = [
+            b"{\"a\xFF\xFF\":1}\n{\"b\":2}",
+            b"[{\"a\xFF\":1},{\"b\":2}]",
+        ];
+        for body in unsplit {
+            assert!(
+                split_batch_body(&Bytes::from_static(body)).is_none(),
+                "{body:?} was split"
+            );
+        }
+        // A later line is only sliced, so it splits and per-event validation
+        // refuses it alone.
+        let body = Bytes::from_static(b"{\"a\":1}\n{\"b\xFF\":2}");
+        assert_eq!(batch_ok(&body).len(), 2);
     }
 
     #[test]
