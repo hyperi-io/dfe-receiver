@@ -1143,7 +1143,7 @@
           "description": "The deepest element nesting a document may have.",
           "type": "integer",
           "format": "uint",
-          "minimum": 0,
+          "minimum": 1,
           "default": 64
         }
       },
