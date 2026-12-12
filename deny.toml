@@ -53,8 +53,11 @@ license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 
 [bans]
 wildcards = "deny"
+# The bench harness is a git dev-dependency with no version, which reads as a wildcard.
+allow-wildcard-paths = true
 multiple-versions = "warn"
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = ["https://github.com/hyperi-io/grippo-rs.git"]

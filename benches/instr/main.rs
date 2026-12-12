@@ -8,7 +8,8 @@
 
 //! W1 is an HTTP NDJSON body and W2 a syslog TCP stream, each taken through
 //! the receiver one stage further an arm. Gungraun counts each arm's N
-//! iterations in perf direct mode, with setup and teardown outside the count:
+//! iterations in perf direct mode, and grippo-bench-harness keeps setup and
+//! teardown outside the count:
 //!
 //! ```text
 //! cargo bench --bench instr --features jemalloc,bench-internals -- --default-tool=perf --nocapture
@@ -24,79 +25,84 @@
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[cfg(target_os = "linux")]
-mod harness;
-#[cfg(target_os = "linux")]
 mod sinks;
 #[cfg(target_os = "linux")]
 mod w1;
 #[cfg(target_os = "linux")]
 mod w2;
 
-/// The allocator this bench links, as the release build links it.
-#[cfg(target_os = "linux")]
-const ALLOCATOR: harness::Allocator = if cfg!(feature = "jemalloc") {
-    harness::Allocator::Jemalloc
-} else {
-    harness::Allocator::Glibc
-};
-
-/// The `library_benchmark_group!` name below, the second part of every row id.
-#[cfg(target_os = "linux")]
-const GROUP: &str = "instr";
-
 #[cfg(target_os = "linux")]
 mod linux {
     use std::hint::black_box;
+    use std::path::Path;
 
-    use gungraun::{library_benchmark, library_benchmark_group};
+    use grippo_bench_harness::{Allocator, Case, Done, case, gungraun, run, teardown};
+    use gungraun::{LibraryBenchmarkConfig, library_benchmark, library_benchmark_group};
 
-    use crate::ALLOCATOR;
-    use crate::harness::{self, Case, Ran};
     use crate::{w1, w2};
 
+    /// The allocator this bench links, as the release build links it.
+    const ALLOCATOR: Allocator = if cfg!(feature = "jemalloc") {
+        Allocator::Named("jemalloc")
+    } else {
+        Allocator::Glibc
+    };
+
+    /// The bench target and its group as Gungraun prints them, the front of every bench key.
+    const MODULE: &str = "instr::instr";
+
+    /// The fixtures a `cargo bench` in this checkout reads.
+    const CHECKOUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/benches/instr/fixtures");
+
+    /// The harness's config, with each workload's label, bench function and arms.
+    pub fn config() -> LibraryBenchmarkConfig {
+        let workloads = [
+            ("W1", "w1_http", w1::arms(false)),
+            ("W2", "w2_syslog", w2::arms(false)),
+        ];
+        grippo_bench_harness::config(ALLOCATOR, MODULE, &workloads, Path::new(CHECKOUT))
+    }
+
     fn setup_w1(name: &str) -> Case {
-        harness::case(ALLOCATOR, crate::GROUP, &w1::WORKLOAD, name)
+        case("W1", &w1::arms(true), name)
     }
 
     fn setup_w2(name: &str) -> Case {
-        harness::case(ALLOCATOR, crate::GROUP, &w2::WORKLOAD, name)
+        case("W2", &w2::arms(true), name)
     }
 
-    #[library_benchmark(setup = setup_w1, teardown = harness::finish)]
+    #[library_benchmark(setup = setup_w1, teardown = teardown)]
     #[bench::control_copy_batch_b100("control_copy_batch_b100")]
     #[bench::split_batch_b100("split_batch_b100")]
     #[bench::depth_batch_b100("depth_batch_b100")]
     #[bench::validate_batch_b100("validate_batch_b100")]
     #[bench::route_batch_b100("route_batch_b100")]
     #[bench::pipeline_batch_b100("pipeline_batch_b100")]
-    fn w1_http(case: Case) -> Ran {
-        black_box(harness::run(case))
+    fn w1_http(arm: Case) -> Done {
+        black_box(run(arm))
     }
 
-    #[library_benchmark(setup = setup_w2, teardown = harness::finish)]
+    #[library_benchmark(setup = setup_w2, teardown = teardown)]
     #[bench::control_copy_batch_b100("control_copy_batch_b100")]
     #[bench::frame_lf_batch_b100("frame_lf_batch_b100")]
     #[bench::frame_octet_batch_b100("frame_octet_batch_b100")]
     #[bench::convert_batch_b100("convert_batch_b100")]
     #[bench::route_batch_b100("route_batch_b100")]
     #[bench::pipeline_batch_b100("pipeline_batch_b100")]
-    fn w2_syslog(case: Case) -> Ran {
-        black_box(harness::run(case))
+    fn w2_syslog(arm: Case) -> Done {
+        black_box(run(arm))
     }
 
     library_benchmark_group!(name = instr, benchmarks = [w1_http, w2_syslog]);
 }
 
 #[cfg(target_os = "linux")]
-use gungraun::main;
+use grippo_bench_harness::gungraun::main;
 #[cfg(target_os = "linux")]
 use linux::instr;
 
 #[cfg(target_os = "linux")]
-main!(
-    config = harness::config(ALLOCATOR, GROUP, &[&w1::WORKLOAD, &w2::WORKLOAD]),
-    library_benchmark_groups = instr
-);
+main!(config = linux::config(), library_benchmark_groups = instr);
 
 #[cfg(not(target_os = "linux"))]
 fn main() {}

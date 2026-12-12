@@ -1,6 +1,6 @@
 // Project:   dfe-receiver
 // File:      benches/instr/sinks.rs
-// Purpose:   The config, metrics and discarding pipeline every workload's arms share
+// Purpose:   The config, metrics, discarding pipeline and fixture readers every workload's arms share
 // Language:  Rust
 //
 // License:   BUSL-1.1
@@ -10,6 +10,10 @@
 //! fixtures, one org bound to the HTTP listener, and the loader on the discard
 //! transport. That is an in-process sink with no buffer, not scalo's bounded
 //! memory transport, so occupancy is the same at every iteration's start.
+//!
+//! Each step returns the bytes and the records it made, so teardown's sum is N
+//! times the bytes of the fixture's expected records. Setup checks the records
+//! themselves on the warm-up step, outside the count.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +26,7 @@ use dfe_receiver::routing::{self, Router};
 use dfe_receiver::tenancy::Ingest;
 use dfe_receiver::validation::depth::{self, MAX_PARSE_DEPTH};
 use dfe_receiver::validation::{ValidationResult, Validator};
+use grippo_bench_harness::fixture;
 use scalo::metrics::{MetricsConfig, MetricsManager};
 use scalo::rules::{MatchConfig, RuleConfig, SetAction};
 use tokio::runtime::Runtime;
@@ -203,4 +208,50 @@ impl Pipeline {
         self.runtime
             .block_on(self.state.process_batch_acked(payloads, acks, None, ingest))
     }
+}
+
+/// `count` lines of the fixture at `relative`, cycled in order, each without its LF.
+pub fn records(relative: &str, count: usize) -> Vec<Vec<u8>> {
+    let bytes = fixture(relative);
+    let lines: Vec<&[u8]> = bytes
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .collect();
+    lines
+        .iter()
+        .cycle()
+        .take(count)
+        .map(|line| line.to_vec())
+        .collect()
+}
+
+/// What a step made, as its iteration returns it: the bytes, then the records.
+pub fn made(out: &[Bytes]) -> (u64, u64) {
+    let bytes = out.iter().map(|record| record.len() as u64).sum();
+    (bytes, out.len() as u64)
+}
+
+/// The sum teardown expects of `n` steps that each make `records`.
+pub fn total(records: &[Vec<u8>], n: usize) -> u64 {
+    let bytes: u64 = records.iter().map(|record| record.len() as u64).sum();
+    bytes * n as u64
+}
+
+/// Check the warm-up step of `arm` made `expected`, record for record.
+///
+/// # Panics
+///
+/// When it made other records, so the run never counts a wrong result.
+pub fn check(arm: &str, out: &[Bytes], expected: &[Vec<u8>]) {
+    let same = out.len() == expected.len()
+        && out
+            .iter()
+            .zip(expected)
+            .all(|(made, want)| made[..] == want[..]);
+    assert!(
+        same,
+        "{arm}: the warm-up made {} records that differ from the {} expected",
+        out.len(),
+        expected.len()
+    );
 }
