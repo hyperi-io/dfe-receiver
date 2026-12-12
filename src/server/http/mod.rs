@@ -44,6 +44,7 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 use tracing::{debug, error, info};
 
+use scalo::grippo::xml::XmlConfig;
 use scalo::logger::{log_debounced, security};
 use scalo::tls::{ServerTls, ServerTlsOptions};
 
@@ -61,6 +62,7 @@ use crate::server::frame_clock::Clocked;
 use crate::server::ip_filter::IpFilter;
 use crate::server::tls::{Handshake, handshake, load_server_tls};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
+use crate::server::xml;
 use crate::tenancy::{Ingest, Principal};
 use crate::validation::depth::{MAX_BATCH_DEPTH, MAX_PARSE_DEPTH, json_depth_within};
 
@@ -285,6 +287,8 @@ pub struct HttpState {
     pub acks: Acks,
     /// Bound on a request body once its `Content-Encoding` is undone.
     pub max_body_size: usize,
+    /// How a body sent with an XML `Content-Type` is read.
+    pub xml: Arc<XmlConfig>,
 }
 
 /// Run the HTTP server with optional TLS.
@@ -335,6 +339,7 @@ async fn serve(
             Some(request_timeout),
         ),
         max_body_size: config.server.max_body_size,
+        xml: Arc::new(config.server.xml.reader(config.server.max_body_size)),
     };
 
     let tls = load_server_tls(
@@ -1034,8 +1039,8 @@ pub(crate) async fn run_tls_server(
 
 /// Main ingest endpoint handler (HOT PATH).
 ///
-/// Receives JSON payloads, validates them, routes to destination,
-/// and responds with appropriate status codes.
+/// Receives JSON payloads, or XML bodies by `Content-Type`, validates them,
+/// routes to destination, and responds with appropriate status codes.
 ///
 /// Returns 503 with Retry-After header when the pipeline is not ready
 /// (memory pressure, sink failure, shutdown). This gives clients a clear
@@ -1096,7 +1101,17 @@ async fn ingest_handler(
 
     // Process through pipeline (timed)
     let start = std::time::Instant::now();
-    let batch = split_batch_body(&body);
+    let batch = if xml::is_xml_request(&headers) {
+        Some(xml::records(
+            &body,
+            &state.xml,
+            MAX_BATCH_EVENTS,
+            TRANSPORT,
+            &state.metrics,
+        ))
+    } else {
+        split_batch_body(&body)
+    };
     let events = match &batch {
         Some(Ok(payloads)) => payloads.len(),
         _ => 1,
@@ -1306,6 +1321,7 @@ mod tests {
             auth: AuthState::new(config.server.auth.clone()),
             ip_filter: IpFilter::from_config(&config.server.ip_filter),
             max_body_size: config.server.max_body_size,
+            xml: Arc::new(config.server.xml.reader(config.server.max_body_size)),
         };
         let app = Router::new()
             .route("/ingest", post(ingest_handler))

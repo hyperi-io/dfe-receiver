@@ -21,10 +21,12 @@
 pub mod raw_capture;
 mod shared;
 pub mod utc_offset;
+pub mod xml;
 
 pub use raw_capture::{OversizePolicy, RawCapture, RawCaptureConfig};
 pub use shared::SharedConfig;
 pub use utc_offset::UtcOffset;
+pub use xml::XmlSettings;
 
 use std::collections::HashMap;
 
@@ -478,6 +480,10 @@ impl Config {
         self.validate_ip_filters()?;
         crate::server::client_ip::TrustedProxies::parse(&self.server.trusted_proxies)
             .map_err(|e| Error::Config(format!("server.trusted_proxies: {e}")))?;
+        self.server
+            .xml
+            .validate()
+            .map_err(|e| Error::Config(format!("server.xml: {e}")))?;
         // A zero hold answers every held OTLP HTTP export as not confirmed.
         #[cfg(feature = "otlp")]
         if self.otlp.enabled
@@ -1191,6 +1197,12 @@ pub struct ServerConfig {
     /// Answer `/ingest` only once every destination confirmed the records
     /// (default on). Off answers once they are queued.
     pub acknowledgements: AcknowledgementsConfig,
+
+    /// How an XML body on `/ingest` becomes records. A request is read as XML
+    /// by its `Content-Type` alone (`application/xml`, `text/xml` or any
+    /// `+xml` type). Every key is optional and has the same name and default
+    /// as dfe-fetcher's `xml` block.
+    pub xml: XmlSettings,
 }
 
 impl Default for ServerConfig {
@@ -1207,6 +1219,7 @@ impl Default for ServerConfig {
             tls: TlsConfig::default(),
             auth: AuthConfig::default(),
             acknowledgements: AcknowledgementsConfig::default(),
+            xml: XmlSettings::default(),
         }
     }
 }
@@ -1840,6 +1853,13 @@ pub struct SyslogConfig {
     /// handshake to authenticate at.
     pub accept_unauthenticated: bool,
 
+    /// Add `message_xml` beside `message` when the message is XML (it opens
+    /// with `<`): the whole document as one JSON object, read with the `xml`
+    /// block's defaults and a SOAP envelope as plain XML. A message that
+    /// opens with `<` and does not parse is counted as a parse failure and
+    /// keeps its `message` alone. Off by default.
+    pub message_xml: bool,
+
     /// Raw-payload capture override (inherits the common `raw_capture` block).
     ///
     /// The strongest case for capture: `_raw` holds the wire line including
@@ -1868,6 +1888,7 @@ impl Default for SyslogConfig {
                 ..AuthConfig::default()
             },
             accept_unauthenticated: false,
+            message_xml: false,
         }
     }
 }

@@ -58,6 +58,8 @@ scalo = { version = ">=2.14.74, <3", features = [
     "grippo-framing",
     # grippo's syslog tables name a GELF level's severity.
     "grippo-format-syslog",
+    # grippo's XML reader turns an XML /ingest body and a syslog XML message into JSON.
+    "grippo-xml",
 ] }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.

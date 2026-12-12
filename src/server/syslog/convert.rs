@@ -16,6 +16,7 @@
 //! the buffer it ships in.
 
 use std::fmt;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use jiff::civil::DateTime;
@@ -23,11 +24,14 @@ use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, ZonedDateTime};
 use rustc_hash::FxHashSet;
 use scalo::grippo::format::syslog::severity_name;
+use scalo::grippo::xml::{XmlConfig, to_json as xml_document};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use syslog_loose::{ProcId, Protocol, StructuredElement, SyslogFacility, SyslogSeverity, Variant};
 
-use crate::config::RawCapture;
+use super::TRANSPORT;
+use crate::config::{RawCapture, XmlSettings};
 use crate::error::{Error, Result};
+use crate::metrics::Metrics;
 use crate::server::raw_capture;
 use crate::server::time_text::{self, Rfc3339};
 
@@ -41,17 +45,69 @@ const BOM: char = '\u{feff}';
 const RECORD_OVERHEAD: usize = 192;
 
 /// How syslog lines become pipeline records.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Converter {
     zone: Offset,
     raw_capture: RawCapture,
+    message_xml: Option<MessageXml>,
+}
+
+/// Reads an XML message as one JSON object for `message_xml`, and counts a
+/// message that opens with `<` and does not parse.
+#[derive(Clone)]
+struct MessageXml {
+    reader: Arc<XmlConfig>,
+    metrics: Arc<Metrics>,
+}
+
+impl fmt::Debug for MessageXml {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageXml").finish_non_exhaustive()
+    }
+}
+
+impl MessageXml {
+    /// The whole document as one object, never split into records. A SOAP
+    /// envelope is read as plain XML, so a Fault is data like any other.
+    fn document(&self, message: &str) -> Option<serde_json::Value> {
+        if !message.starts_with('<') {
+            return None;
+        }
+        let parsed = xml_document(message.as_bytes(), &self.reader)
+            .ok()
+            .and_then(|json| serde_json::from_slice(&json).ok());
+        if parsed.is_none() {
+            self.metrics.inc_parse_failure(TRANSPORT);
+        }
+        parsed
+    }
 }
 
 impl Converter {
     /// A converter reading zone-less stamps in `zone`, capturing `_raw` per `raw_capture`.
     #[must_use]
     pub fn new(zone: Offset, raw_capture: RawCapture) -> Self {
-        Self { zone, raw_capture }
+        Self {
+            zone,
+            raw_capture,
+            message_xml: None,
+        }
+    }
+
+    /// Add `message_xml` beside `message` for a message that is XML, holding
+    /// at most `max_message_bytes` of it, and count one that does not parse on
+    /// `metrics`.
+    #[must_use]
+    pub fn with_message_xml(mut self, max_message_bytes: usize, metrics: Arc<Metrics>) -> Self {
+        let settings = XmlSettings {
+            soap: false,
+            ..XmlSettings::default()
+        };
+        self.message_xml = Some(MessageXml {
+            reader: Arc::new(settings.reader(max_message_bytes)),
+            metrics,
+        });
+        self
     }
 
     /// Convert one syslog line to pipeline-ready JSON bytes.
@@ -66,6 +122,10 @@ impl Converter {
     pub fn convert(&self, raw: &str) -> Result<Bytes> {
         let record = parse(raw, self.zone, Timestamp::now);
         let captured = raw_capture::borrow_str(raw, self.raw_capture);
+        let message_xml = self
+            .message_xml
+            .as_ref()
+            .and_then(|xml| xml.document(record.message));
         let capacity = raw.len() + captured.map_or(0, |(text, _)| text.len()) + RECORD_OVERHEAD;
         let mut out = Vec::with_capacity(capacity);
         serde_json::to_writer(
@@ -73,6 +133,7 @@ impl Converter {
             &Output {
                 record: &record,
                 raw: captured,
+                message_xml: message_xml.as_ref(),
             },
         )
         .map_err(|e| Error::Validation(format!("syslog JSON serialisation failed: {e}")))?;
@@ -484,6 +545,7 @@ fn parse_tag(token: &str) -> Option<Tag<'_>> {
 struct Output<'r, 'a> {
     record: &'r Record<'a>,
     raw: Option<(&'a str, bool)>,
+    message_xml: Option<&'r serde_json::Value>,
 }
 
 impl Serialize for Output<'_, '_> {
@@ -491,6 +553,9 @@ impl Serialize for Output<'_, '_> {
         let r = self.record;
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("message", r.message)?;
+        if let Some(document) = self.message_xml {
+            map.serialize_entry("message_xml", document)?;
+        }
         if let Some(facility) = r.facility {
             map.serialize_entry("facility", facility.as_str())?;
         }
@@ -613,6 +678,7 @@ mod tests {
         let out = serde_json::to_vec(&Output {
             record: &record,
             raw: raw_capture::borrow_str(raw, capture),
+            message_xml: None,
         })
         .unwrap();
         serde_json::from_slice(&out).unwrap()
@@ -1313,5 +1379,57 @@ mod tests {
         let bytes = syslog_to_json(raw, RawCapture::OFF).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["appname"], "su");
+    }
+
+    /// `message_xml` sits beside `message` only when the option is on and the
+    /// message opens with `<` and parses. A message that opens with `<` and
+    /// does not parse, a DOCTYPE included, keeps `message` alone and is counted.
+    #[test]
+    fn message_xml_is_the_document_beside_message_when_on_and_a_bad_one_is_counted() {
+        const HEAD: &str = "<14>1 2026-03-03T10:30:00Z host app 1 ID - ";
+        let doctype = r#"<!DOCTYPE d [<!ENTITY x "y">]><d>&x;</d>"#;
+        // (case, message, option on, field written, parse failures counted)
+        let cases = [
+            ("xml", "<event><a>1</a></event>", true, true, 0),
+            (
+                "xml with the option off",
+                "<event><a>1</a></event>",
+                false,
+                false,
+                0,
+            ),
+            ("text", "plain text", true, false, 0),
+            (
+                "a message that is not closed",
+                "<event><a>1</event>",
+                true,
+                false,
+                1,
+            ),
+            ("a DOCTYPE", doctype, true, false, 1),
+        ];
+        let mut bad = Vec::new();
+        for (case, message, on, written, counted) in cases {
+            let totals = crate::metrics::testing::CounterTotals::default();
+            let json = metrics::with_local_recorder(&totals, || {
+                let mut converter = Converter::new(Offset::UTC, RawCapture::OFF);
+                if on {
+                    converter = converter.with_message_xml(4096, Arc::new(Metrics::default()));
+                }
+                let bytes = converter.convert(&format!("{HEAD}{message}")).unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            });
+            let failures = totals.total("receiver_parse_failures_total");
+            let document = json.get("message_xml");
+            let right_document = document.is_none_or(|d| d["a"] == serde_json::json!(["1"]));
+            if json["message"] != message
+                || document.is_some() != written
+                || !right_document
+                || failures != counted
+            {
+                bad.push(format!("{case}: {json}, {failures} counted"));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }

@@ -40,6 +40,7 @@ mod time_text;
 pub mod tls;
 pub mod traits;
 pub mod webhook;
+pub mod xml;
 
 use std::sync::Arc;
 

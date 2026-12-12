@@ -62,6 +62,13 @@
         },
         "acknowledgements": {
           "enabled": true
+        },
+        "xml": {
+          "record": "auto",
+          "arrays": "always",
+          "namespaces": "strip",
+          "soap": true,
+          "max_depth": 64
         }
       }
     },
@@ -258,6 +265,7 @@
           "header_values": []
         },
         "accept_unauthenticated": false,
+        "message_xml": false,
         "raw_capture": {
           "enabled": null,
           "max_bytes": null,
@@ -686,6 +694,17 @@
           "default": {
             "enabled": true
           }
+        },
+        "xml": {
+          "description": "How an XML body on `/ingest` becomes records. A request is read as XML\nby its `Content-Type` alone (`application/xml`, `text/xml` or any\n`+xml` type). Every key is optional and has the same name and default\nas dfe-fetcher's `xml` block.",
+          "$ref": "#/$defs/XmlSettings",
+          "default": {
+            "record": "auto",
+            "arrays": "always",
+            "namespaces": "strip",
+            "soap": true,
+            "max_depth": 64
+          }
         }
       }
     },
@@ -1095,6 +1114,80 @@
           "default": true
         }
       }
+    },
+    "XmlSettings": {
+      "description": "How an XML document becomes JSON records. Every key is optional.",
+      "type": "object",
+      "properties": {
+        "record": {
+          "description": "Which elements are records. `auto` takes the children of the first\nelement down the document that repeats a child name, else the whole\ndocument.",
+          "$ref": "#/$defs/XmlRecord",
+          "default": "auto"
+        },
+        "arrays": {
+          "description": "When a child element is an array.",
+          "$ref": "#/$defs/XmlArrays",
+          "default": "always"
+        },
+        "namespaces": {
+          "description": "How namespaced names are written.",
+          "$ref": "#/$defs/XmlNamespaces",
+          "default": "strip"
+        },
+        "soap": {
+          "description": "Whether SOAP 1.1 and 1.2 envelopes are unwrapped, so the records come\nfrom inside `Body` and a Fault is one record holding the fault.",
+          "type": "boolean",
+          "default": true
+        },
+        "max_depth": {
+          "description": "The deepest element nesting a document may have.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 64
+        }
+      },
+      "additionalProperties": false
+    },
+    "XmlRecord": {
+      "description": "`auto`, or a slash path of local element names such as /feed/entry",
+      "type": "string",
+      "pattern": "^(auto|(/[^/]+)+)$"
+    },
+    "XmlArrays": {
+      "description": "When a child element is written as an array.",
+      "oneOf": [
+        {
+          "description": "Always, so a key's JSON type never changes between one child and two.",
+          "type": "string",
+          "const": "always"
+        },
+        {
+          "description": "Only when the name repeats. Readable, but a key's type can change.",
+          "type": "string",
+          "const": "auto"
+        }
+      ]
+    },
+    "XmlNamespaces": {
+      "description": "How a namespaced name is written.",
+      "oneOf": [
+        {
+          "description": "The local name, with `xmlns` declarations dropped.",
+          "type": "string",
+          "const": "strip"
+        },
+        {
+          "description": "The name as sent, prefix and all.",
+          "type": "string",
+          "const": "keep"
+        },
+        {
+          "description": "`{uri}local`.",
+          "type": "string",
+          "const": "expand"
+        }
+      ]
     },
     "GrpcConfig": {
       "description": "gRPC server configuration.",
@@ -1531,6 +1624,11 @@
         },
         "accept_unauthenticated": {
           "description": "Start the UDP and plain TCP listeners, which accept every sender that\ncan reach them. Required whenever syslog is enabled: neither has a\nhandshake to authenticate at.",
+          "type": "boolean",
+          "default": false
+        },
+        "message_xml": {
+          "description": "Add `message_xml` beside `message` when the message is XML (it opens\nwith `<`): the whole document as one JSON object, read with the `xml`\nblock's defaults and a SOAP envelope as plain XML. A message that\nopens with `<` and does not parse is counted as a parse failure and\nkeeps its `message` alone. Off by default.",
           "type": "boolean",
           "default": false
         },

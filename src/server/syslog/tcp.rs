@@ -48,7 +48,7 @@ use crate::server::traits::BoundAddr;
 const NEVER: Duration = Duration::from_hours(24);
 
 /// How every connection of one listener reads and settles its frames.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Connection {
     pub(super) converter: Converter,
     pub(super) max_message_size: usize,
@@ -123,7 +123,7 @@ impl TcpListenerTask {
                 metrics: self.metrics.clone(),
                 shutdown: shutdown.clone(),
                 peer_addr,
-                connection: self.connection,
+                connection: self.connection.clone(),
             };
             let accept = accept.clone();
             let tls = self.tls.clone();
@@ -167,7 +167,7 @@ struct Reader {
 impl Reader {
     /// Read and settle frames until the peer closes, it goes idle, or shutdown.
     async fn read<S: AsyncRead + AsyncWrite + Unpin>(self, stream: Clocked<S>) {
-        let c = self.connection;
+        let c = self.connection.clone();
         let decoder = stream.decoder(SyslogFrameDecoder::with_max_frame(
             c.max_message_size,
             c.max_frame_size,

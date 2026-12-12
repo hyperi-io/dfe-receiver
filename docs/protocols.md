@@ -20,6 +20,26 @@ On TCP and TLS a frame is octet-counted (RFC 6587) when it opens with a count, o
 
 Syslog UDP reads every datagram ready on a wake, up to `syslog.udp_batch_size` (default 64), in batched receive calls, and hands them to the pipeline as one batch. Its socket asks for a `syslog.udp_recv_buffer_size` receive buffer (default 8 MiB), and logs a warning when `net.core.rmem_max` grants less. Datagrams the kernel drops for a full buffer are read from `/proc/net/udp` every 10 seconds and counted as dropped, reason `kernel`. Syslog TCP settles every frame one read brought in with a single hold on the pipeline.
 
+## XML bodies
+
+`/ingest` reads a body as XML when its `Content-Type` is `application/xml`, `text/xml` or any `+xml` type, and by nothing else. XML sent as `application/json` is refused as invalid JSON.
+
+grippo's XML reader makes the records. With `server.xml.record: auto` they are the children of the first element that repeats a child name, else the whole document is one record. A path such as `/feed/entry` names the record element instead. A record holds attributes as `@name`, text as `#text`, children as arrays and `_xml` (element, path, index).
+
+| `server.xml` key | Default | Meaning |
+|---|---|---|
+| `record` | `auto` | `auto`, or a slash path of local names |
+| `arrays` | `always` | `auto` makes only a repeated child an array |
+| `namespaces` | `strip` | `strip`, `keep` or `expand` |
+| `soap` | `true` | Unwrap a SOAP 1.1 or 1.2 envelope to its Body |
+| `max_depth` | `64` | Element nesting past this is refused |
+
+A SOAP Fault is one record holding `version`, `code` and `reason`. A `<!DOCTYPE>` is refused, so no entity is expanded. A body that is not well-formed, nests past `max_depth`, holds a record over `server.max_body_size` or ends part way in is a 400, counted on `receiver_parse_failures_total{transport="http"}`. So is a body of more than 100,000 records.
+
+The pipeline refuses JSON nested past 64 levels, and `arrays: always` makes each element an object inside an array, so a document nested about 30 elements deep or more is refused there whatever `max_depth` says.
+
+`syslog.message_xml: true` (default `false`) adds a message that begins with `<` as one JSON document in `message_xml`, beside `message`. It is never split and a SOAP envelope is left whole. A message the reader refuses is counted on `receiver_parse_failures_total{transport="syslog"}` and lands without the field.
+
 ## Vector and OTLP metric records
 
 The gRPC listener speaks Vector's sink protocol. A Vector metric becomes a record with `_vector_type: "metric"`, its name, namespace, kind, tags (`tags_v2` where sent, a multi-valued tag as an array) and `interval_ms`, and its value under its kind: `counter`, `gauge`, `set`, `distribution`, `aggregated_histogram`, `aggregated_summary` or `sketch`. One with no value is refused with `INVALID_ARGUMENT`.
