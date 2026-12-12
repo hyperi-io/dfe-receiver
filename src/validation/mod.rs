@@ -144,9 +144,15 @@ impl Validator {
             return Err("empty payload".to_string());
         }
 
+        // From a byte slice, sonic-rs reads keys and string values without checking they are UTF-8.
+        let text: &str = match std::str::from_utf8(payload) {
+            Ok(text) => text,
+            Err(e) => return Err(format!("invalid JSON: {e}")),
+        };
+
         // Try to parse as LazyValue - this validates JSON structure
         // without building a full DOM tree
-        match sonic_rs::from_slice::<LazyValue>(payload) {
+        match sonic_rs::from_str::<LazyValue>(text) {
             Ok(_) => Ok(()),
             Err(e) => Err(format!("invalid JSON: {e}")),
         }
@@ -369,13 +375,21 @@ mod tests {
     #[test]
     fn test_invalid_utf8() {
         let validator = Validator::new(default_config());
-        // Invalid UTF-8 sequence
-        let payload = Bytes::from_static(&[0x7B, 0x22, 0x6B, 0x22, 0x3A, 0xFF, 0xFE, 0x7D]);
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
+        let cases: [&[u8]; 4] = [
+            b"{\"k\":\xFF\xFE}",
+            b"{\"k\":\"\xFF\xFE\"}",
+            b"{\"a\xFF\xFF\":1}",
+            b"{\"a\xE2\x82\":1}",
+        ];
+        for payload in cases {
+            assert!(
+                matches!(
+                    validator.validate(&Bytes::from_static(payload)),
+                    ValidationResult::NotJson(_)
+                ),
+                "{payload:?} was accepted"
+            );
+        }
     }
 
     #[test]
