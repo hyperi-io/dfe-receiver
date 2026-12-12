@@ -17,9 +17,12 @@
 use rmp::Marker;
 
 use crate::server::budget::MAX_MESSAGES;
+use crate::validation::depth::MAX_PARSE_DEPTH;
 
-/// Deepest nesting scanned, the depth rmpv refuses to decode past.
-const MAX_DEPTH: usize = 1024;
+/// Deepest nesting scanned: a record at the JSON parse depth inside the three
+/// arrays of a Forward message. Anything deeper is refused before it decodes,
+/// since validation would refuse the record anyway.
+pub(crate) const MAX_DEPTH: usize = MAX_PARSE_DEPTH + 3;
 
 /// Where the scan of the buffer stands.
 #[derive(Debug, PartialEq, Eq)]
@@ -29,7 +32,7 @@ pub enum Scan {
     /// The value continues past the bytes received so far.
     Incomplete,
     /// The value holds more than [`MAX_MESSAGES`] values or nests deeper than
-    /// rmpv decodes.
+    /// `MAX_DEPTH`.
     OverBudget,
     /// The bytes are not MessagePack.
     Malformed,
@@ -222,6 +225,8 @@ mod tests {
         for (name, bytes, want) in cases {
             assert_eq!(whole(bytes), want, "{name}");
         }
+        let at_the_depth = [[0x91; MAX_DEPTH].as_slice(), &[0xc0]].concat();
+        assert_eq!(whole(&at_the_depth), Scan::Complete(MAX_DEPTH + 1));
 
         let mut many = vec![0xdd];
         many.extend_from_slice(

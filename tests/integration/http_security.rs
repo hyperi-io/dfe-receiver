@@ -1431,6 +1431,30 @@ async fn test_503_when_pipeline_not_ready() {
         "retry-after should be 5 seconds"
     );
 
+    // The 503 comes before the body is read: a request that sends its headers
+    // and none of its body (under the 10,000-byte limit) is answered at once,
+    // and the probes still pass.
+    let mut stream = tokio::net::TcpStream::connect(url.trim_start_matches("http://"))
+        .await
+        .unwrap();
+    tokio::io::AsyncWriteExt::write_all(
+        &mut stream,
+        b"POST /ingest HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\ncontent-length: 9000\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut head = [0u8; 12];
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::io::AsyncReadExt::read_exact(&mut stream, &mut head),
+    )
+    .await
+    .expect("the 503 waited for the body")
+    .unwrap();
+    assert_eq!(&head, b"HTTP/1.1 503");
+    let livez = client.get(format!("{url}/livez")).send().await.unwrap();
+    assert_eq!(livez.status().as_u16(), 200, "liveness under pressure");
+
     // Release pressure and verify recovery
     pipeline.memory_guard().release(90);
     assert!(

@@ -601,10 +601,15 @@ async fn run_http_server(
         shutdown.clone(),
     );
 
+    let pipeline = state.pipeline.clone();
     let app = Router::new()
         .route("/v1/logs", post(logs_handler))
         .route("/v1/traces", post(traces_handler))
         .route("/v1/metrics", post(metrics_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            (pipeline, metrics.clone(), TRANSPORT),
+            crate::server::http::shed_under_pressure,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             TokenAuth::new(auth_state, metrics.clone(), TRANSPORT),
             crate::server::auth::token_auth_middleware,

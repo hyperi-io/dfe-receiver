@@ -180,13 +180,17 @@ async fn run_prometheus_rw_server(
             config.acknowledgements,
             Some(request_timeout),
         ),
-        pipeline,
+        pipeline: pipeline.clone(),
         metrics: metrics.clone(),
         mode,
     };
 
     let app = Router::new()
         .route("/api/v1/write", post(write_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            (pipeline, metrics.clone(), TRANSPORT),
+            crate::server::http::shed_under_pressure,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             TokenAuth::new(auth_state, metrics.clone(), TRANSPORT),
             crate::server::auth::token_auth_middleware,
@@ -240,6 +244,37 @@ async fn run_prometheus_rw_server(
 // Route handler
 // ---------------------------------------------------------------------------
 
+/// Largest write request accepted once decompressed.
+const MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
+
+/// Most bytes a snappy block can decode to per byte: a 3-byte copy writes at most 64.
+const SNAPPY_MAX_RATIO: usize = 22;
+
+/// Why a snappy body's claimed length was refused.
+#[derive(Debug, PartialEq, Eq)]
+enum Claim {
+    /// The header is not a length, or claims more than the body could decode to.
+    Malformed(String),
+    /// A length past [`MAX_DECOMPRESSED_SIZE`].
+    TooBig(usize),
+}
+
+/// The decompressed length `body` claims. `decompress_vec` allocates the claim
+/// before reading a byte, so a claim the body's own size can't reach is refused.
+fn claimed_len(body: &[u8]) -> std::result::Result<usize, Claim> {
+    let len = snap::raw::decompress_len(body).map_err(|e| Claim::Malformed(e.to_string()))?;
+    if len > MAX_DECOMPRESSED_SIZE {
+        return Err(Claim::TooBig(len));
+    }
+    if len > body.len().saturating_mul(SNAPPY_MAX_RATIO) {
+        return Err(Claim::Malformed(format!(
+            "a {}-byte body can't decode to {len} bytes",
+            body.len()
+        )));
+    }
+    Ok(len)
+}
+
 /// `POST /api/v1/write` -- Prometheus Remote Write v1.
 ///
 /// Expects Snappy-compressed protobuf `WriteRequest` in the body.
@@ -277,20 +312,21 @@ async fn write_handler(
         ));
     }
 
-    // Snappy block decompress (with decompression bomb guard)
-    const MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024; // 64 MiB
-
-    let expected_len = snap::raw::decompress_len(&body).map_err(|e| {
-        state.metrics.inc_parse_failure("prometheus_rw");
-        state.metrics.inc_requests_error("prometheus_rw");
-        RwError::bad_request(&format!("snappy decompression failed: {e}"))
-    })?;
-
-    if expected_len > MAX_DECOMPRESSED_SIZE {
-        state.metrics.inc_requests_error("prometheus_rw");
-        return Err(RwError::bad_request(&format!(
-            "decompressed size {expected_len} exceeds limit {MAX_DECOMPRESSED_SIZE}"
-        )));
+    match claimed_len(&body) {
+        Ok(_) => {}
+        Err(Claim::Malformed(e)) => {
+            state.metrics.inc_parse_failure("prometheus_rw");
+            state.metrics.inc_requests_error("prometheus_rw");
+            return Err(RwError::bad_request(&format!(
+                "snappy decompression failed: {e}"
+            )));
+        }
+        Err(Claim::TooBig(len)) => {
+            state.metrics.inc_requests_error("prometheus_rw");
+            return Err(RwError::bad_request(&format!(
+                "decompressed size {len} exceeds limit {MAX_DECOMPRESSED_SIZE}"
+            )));
+        }
     }
 
     let decompressed = snap::raw::Decoder::new()
@@ -490,10 +526,6 @@ mod tests {
     // -----------------------------------------------------------------
     // Security: decompression bomb protection
     // -----------------------------------------------------------------
-    //
-    // These tests verify the `snap::raw::decompress_len` pre-check
-    // correctly rejects payloads that would expand beyond the 64 MiB
-    // decompressed size limit before any allocation occurs.
 
     /// Build a valid snappy block with a specific reported uncompressed size.
     /// The snappy block format is: varint(uncompressed_length) + compressed_data.
@@ -514,62 +546,49 @@ mod tests {
         blob
     }
 
+    /// A claim is refused past the size limit, or past what the body's own bytes
+    /// could decode to, before anything is allocated. Real encoder output passes,
+    /// zeros included, which compress as far as snappy goes.
     #[test]
-    fn test_snappy_decompress_len_detects_bomb() {
-        // A crafted snappy blob claiming 1 GiB uncompressed size
-        let bomb = snappy_blob_claiming_size(1024 * 1024 * 1024);
-        let reported = snap::raw::decompress_len(&bomb).unwrap();
-        assert_eq!(reported, 1024 * 1024 * 1024);
+    fn a_claimed_length_is_held_to_the_limit_and_the_body() {
+        let compress = |raw: &[u8]| snap::raw::Encoder::new().compress_vec(raw).unwrap();
+        let metrics = br#"{"metric":"http_requests_total","value":42}"#.repeat(100);
+        let zeros = vec![0u8; 1 << 20];
+        let at_limit = vec![0u8; MAX_DECOMPRESSED_SIZE / SNAPPY_MAX_RATIO + 16];
+        let mut padded_at_limit = snappy_blob_claiming_size(MAX_DECOMPRESSED_SIZE as u64);
+        padded_at_limit.extend_from_slice(&at_limit);
 
-        // Our handler rejects anything over 64 MiB before decompressing
-        const MAX: usize = 64 * 1024 * 1024;
-        assert!(reported > MAX, "test setup: bomb should exceed limit");
-    }
-
-    #[test]
-    fn test_snappy_legit_payload_passes_guard() {
-        // A realistic Prometheus RW payload compresses to well under 64 MiB
-        let payload = br#"{"metric":"http_requests_total","value":42}"#.repeat(100);
-        let compressed = snap::raw::Encoder::new().compress_vec(&payload).unwrap();
-        let reported = snap::raw::decompress_len(&compressed).unwrap();
-
-        const MAX: usize = 64 * 1024 * 1024;
-        assert!(reported < MAX, "legit payload must pass guard: {reported}");
-
-        // Round-trip decompresses correctly
-        let decompressed = snap::raw::Decoder::new()
-            .decompress_vec(&compressed)
-            .unwrap();
-        assert_eq!(decompressed.len(), payload.len());
-    }
-
-    #[test]
-    fn test_snappy_decompress_len_handles_edge_cases() {
-        // Completely invalid data with an impossibly-large varint should fail.
-        // A sequence of 0xff bytes keeps extending the varint forever.
-        let garbage = vec![0xff; 10];
-        let _ = snap::raw::decompress_len(&garbage); // may or may not error, must not panic
-
-        // Empty input returns Ok(0) -- treated as empty decompressed output,
-        // which is safely below any size limit.
-        if let Ok(n) = snap::raw::decompress_len(&[]) {
-            assert_eq!(n, 0, "empty input should decompress to 0 bytes");
+        let cases: [(&str, Vec<u8>, std::result::Result<usize, ()>); 7] = [
+            ("encoded metrics", compress(&metrics), Ok(metrics.len())),
+            ("encoded zeros", compress(&zeros), Ok(zeros.len())),
+            ("empty", vec![], Ok(0)),
+            (
+                "a body that can reach the limit",
+                padded_at_limit,
+                Ok(MAX_DECOMPRESSED_SIZE),
+            ),
+            (
+                "a 6-byte body claiming 64 MiB",
+                snappy_blob_claiming_size(64 << 20),
+                Err(()),
+            ),
+            (
+                "a claim past the limit",
+                snappy_blob_claiming_size(1 << 30),
+                Err(()),
+            ),
+            ("a length that never ends", vec![0xff; 10], Err(())),
+        ];
+        for (name, body, want) in cases {
+            assert_eq!(claimed_len(&body).map_err(|_| ()), want, "{name}");
         }
-        // Errors are also acceptable depending on library version.
-    }
-
-    #[test]
-    fn test_snappy_bomb_at_boundary() {
-        const MAX: usize = 64 * 1024 * 1024;
-
-        // Exactly at the limit should be allowed
-        let at_limit = snappy_blob_claiming_size(MAX as u64);
-        let reported = snap::raw::decompress_len(&at_limit).unwrap();
-        assert_eq!(reported, MAX);
-
-        // Just over the limit should be flagged by our check
-        let over = snappy_blob_claiming_size((MAX + 1) as u64);
-        let reported_over = snap::raw::decompress_len(&over).unwrap();
-        assert!(reported_over > MAX);
+        assert_eq!(
+            claimed_len(&snappy_blob_claiming_size(1 << 30)),
+            Err(Claim::TooBig(1 << 30))
+        );
+        assert!(matches!(
+            claimed_len(&snappy_blob_claiming_size(64 << 20)),
+            Err(Claim::Malformed(_))
+        ));
     }
 }

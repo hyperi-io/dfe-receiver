@@ -315,7 +315,7 @@ async fn run_hec_server(
 
     let state = HecState {
         acks: pipeline.acks("splunk_hec", config.acknowledgements, Some(request_timeout)),
-        pipeline,
+        pipeline: pipeline.clone(),
         metrics: metrics.clone(),
         raw_capture,
         max_body_size,
@@ -332,6 +332,10 @@ async fn run_hec_server(
         .route("/services/collector/raw/1.0", post(raw_handler))
         .route("/services/collector/health", get(health_handler))
         .route("/services/collector/health/1.0", get(health_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            (pipeline, metrics.clone(), TRANSPORT),
+            crate::server::http::shed_under_pressure,
+        ))
         // Auth middleware -- validates Splunk/Bearer tokens via existing auth system
         .layer(axum::middleware::from_fn_with_state(
             TokenAuth::new(auth_state, metrics.clone(), TRANSPORT),

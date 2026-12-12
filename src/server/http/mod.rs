@@ -381,6 +381,10 @@ async fn serve(
         .route("/livez", get(liveness_handler))
         .route("/readyz", get(readiness_handler))
         .layer(middleware::from_fn_with_state(
+            (pipeline.clone(), metrics.clone(), TRANSPORT),
+            shed_under_pressure,
+        ))
+        .layer(middleware::from_fn_with_state(
             TokenAuth::new(auth_state, metrics.clone(), TRANSPORT),
             token_auth_middleware,
         ))
@@ -463,6 +467,27 @@ pub(crate) fn apply_request_limits(
             (metrics, transport),
             count_limit_refusals,
         ))
+}
+
+/// What [`shed_under_pressure`] reads: the pipeline, and where to count a refusal.
+pub(crate) type ShedState = (Arc<PipelineState>, Arc<Metrics>, &'static str);
+
+/// Answer a POST with 503 while the pipeline is under pressure, before its body
+/// is read, so a pod near its memory limit takes no more bodies in. Probes are
+/// GETs and pass. A listener adds it inside its auth layer, so only an
+/// authenticated caller learns the pipeline's state.
+pub(crate) async fn shed_under_pressure(
+    State((pipeline, metrics, transport)): State<ShedState>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    if request.method() == axum::http::Method::POST && !pipeline.is_ready() {
+        metrics.inc_requests_total(transport);
+        metrics.inc_requests_error(transport);
+        metrics.record_backpressure();
+        return unavailable_response("server is overloaded");
+    }
+    next.run(request).await
 }
 
 /// Count a 413 or a 408 from the layers [`apply_request_limits`] adds: they
