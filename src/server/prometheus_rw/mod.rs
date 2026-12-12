@@ -252,7 +252,7 @@ const SNAPPY_MAX_RATIO: usize = 22;
 
 /// Why a snappy body's claimed length was refused.
 #[derive(Debug, PartialEq, Eq)]
-enum Claim {
+pub enum Claim {
     /// The header is not a length, or claims more than the body could decode to.
     Malformed(String),
     /// A length past [`MAX_DECOMPRESSED_SIZE`].
@@ -261,7 +261,7 @@ enum Claim {
 
 /// The decompressed length `body` claims. `decompress_vec` allocates the claim
 /// before reading a byte, so a claim the body's own size can't reach is refused.
-fn claimed_len(body: &[u8]) -> std::result::Result<usize, Claim> {
+pub fn claimed_len(body: &[u8]) -> std::result::Result<usize, Claim> {
     let len = snap::raw::decompress_len(body).map_err(|e| Claim::Malformed(e.to_string()))?;
     if len > MAX_DECOMPRESSED_SIZE {
         return Err(Claim::TooBig(len));

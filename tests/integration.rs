@@ -38,6 +38,8 @@ mod fluent;
 mod fluent_bit;
 #[path = "integration/fluentd.rs"]
 mod fluentd;
+#[path = "integration/fuzz_seeds.rs"]
+mod fuzz_seeds;
 #[path = "integration/gelf.rs"]
 mod gelf;
 #[path = "integration/grpc_outage.rs"]

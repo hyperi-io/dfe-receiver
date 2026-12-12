@@ -1164,7 +1164,7 @@ async fn ingest_records(
 ///
 /// Bytes reach sonic-rs only as a `&str`, because from a byte slice it reads
 /// keys and string values without checking they are UTF-8.
-fn split_batch_body(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
+pub fn split_batch_body(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
     split_json_array(body).or_else(|| split_ndjson(body))
 }
 
@@ -1222,7 +1222,7 @@ fn split_ndjson(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
 ///
 /// `Some(Err(..))` is an array that exceeded [`MAX_BATCH_EVENTS`] and must be
 /// rejected rather than forwarded whole.
-pub(crate) fn split_json_array(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
+pub fn split_json_array(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
     if *body.iter().find(|b| !b.is_ascii_whitespace())? != b'[' {
         return None;
     }
