@@ -2,6 +2,85 @@
 
 How the published binary is optimised, the dials that change throughput at run time, and how to profile the receiver. The allocator is jemalloc and nothing else.
 
+It also holds the `instr` bench's instruction counts for the ingest paths. Every count table shares this provenance:
+
+- CPU: x86_64. The bench host is a 12th-generation Intel Core mobile CPU with performance and efficiency cores, the run pinned to one thread of one performance core. DFE's default nodes are arm64 and there is no arm64 bench host, so there are no arm64 counts.
+- Host for the current rows: a build VM on an AMD EPYC 7302 (Zen 2, one thread a vCPU), unpinned. They are provisional, instruction counts only, and stay out of the TSV until the bench host counts them. Each is one read of one build, with no noise floor or build floor measured.
+- Build: the `bench` profile, which is the release profile's opt-level 3 and one codegen unit with thin LTO and unwinding panics. The shipped release build adds fat LTO, PGO and BOLT and aborts on panic, so a count here is not the shipped binary's.
+- Allocator: jemalloc, through the `jemalloc` feature, as shipped.
+- Runner: Gungraun and `gungraun-runner` at the version `Cargo.lock` resolves, recorded with each row.
+- Backend and event: Gungraun's perf backend in direct mode, counting `instructions:u`. That is every userspace instruction any thread of the process runs between the start and the end of an arm's iterations.
+
+## Running the instruction counts
+
+On the quiet bench mule, in this order:
+
+1. Take the lease, `hyperi-ai coord lease take bench-<mule> --mode exclusive`, and read `hyperi-ai coord lease show`.
+2. Check the 1-minute load average is under 0.1.
+3. Build unpinned: `cargo bench --bench instr --features jemalloc,bench-internals --no-run`.
+4. Pick one CPU of a performance core (`/sys/devices/cpu_core/cpus`, cores from `lscpu -e`) and leave its sibling idle.
+5. Warm it for 45 s with `taskset -c <cpu> timeout 45 sh -c 'while :; do :; done'`.
+6. Run pinned to it, with `perf` on `PATH` and the `gungraun-runner` `Cargo.lock` resolves (`hyperi-ci bench install-runner`).
+7. Read `hyperi-ai remote who --host <mule>` each minute of the run and `coord lease show` after it, then release the lease.
+
+An agent sends steps 2 to 6 as one `hyperi-ai remote run --quiet -- <cmd>` job. The `hyperi-ci bench table` verbs need a `bench:` block in `.hyperi-ci.yaml`, which this repo doesn't have yet. Without them:
+
+```bash
+taskset -c 0 cargo bench -p dfe-receiver --bench instr --features jemalloc,bench-internals -- --default-tool=perf --nocapture
+```
+
+perf's `cpu_core` and `cpu_atom` lines are summed. The harness is `grippo-bench-harness`, a dev-dependency on grippo-rs at the rev `Cargo.toml` pins. Fixtures come from `BENCH_FIXTURES`, else `corpus` beside the executable, else `benches/instr/fixtures` when cargo started the bench.
+
+Each arm's setup warms one step and checks its records against the fixtures. Teardown checks the count is N x B, the bytes the steps made and the thread set, then appends one `BENCH_ROW` JSON line, record `observed`, to the file `BENCH_ROWS_FILE` names. The row's `cpus` has the pinned CPU, its SMT sibling and their `/proc/stat` ticks across the counted run.
+
+With `BENCH_ROWS_FILE` set, a run not pinned to one CPU stops in setup. With it unset, the checks still run, no row is written and stderr says so. The run writes an `inventory` row an arm to `instr-inventory.jsonl` in Gungraun's home, `target/gungraun` under cargo. Rows the bench host counts under a confirmed lease go in [performance.tsv](performance.tsv), one row an arm a revision.
+
+`bench-internals` exposes two crate-private functions to the bench, the HTTP body split and the syslog text decode. The shipped build never enables it.
+
+## Techniques
+
+Techniques that won on a W bench, carried to the rest of the code. None yet: a row needs a conclusive win against a baseline.
+
+| Technique | What it does | Where it won | Gain | Code it needs |
+|---|---|---|---|---|
+
+Tried and lost, none yet:
+
+| Technique | Where | What it cost |
+|---|---|---|
+
+## Workloads
+
+W1 is one HTTP POST body of B = 100 NDJSON records, cycled from 4 Elastic Agent and Filebeat records (`benches/instr/fixtures/w1/events.ndjson`), taken one stage further by each arm. The router runs a rule for each record's dataset, and the HTTP listener is bound to one org.
+
+| Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint |
+|---|---|---|---|---|---|---|---|---|---|
+| `control_copy_batch_b100` | A copy of each record, the drift check no receiver change touches | control | 20,000 | 100 | batch | 26,224 (provisional) | - | 71787d5 | 11377643564894113087 |
+| `split_batch_b100` | The NDJSON split, one payload a record | ndjson | 20,000 | 100 | batch | 463,520 (provisional) | - | 71787d5 | 11377643564894113087 |
+| `depth_batch_b100` | The nesting-depth check | ndjson | 20,000 | 100 | batch | 558,669 (provisional) | - | 71787d5 | 11377643564894113087 |
+| `validate_batch_b100` | Validation as a JSON object | ndjson | 20,000 | 100 | batch | 1,084,785 (provisional) | - | 71787d5 | 11377643564894113087 |
+| `route_batch_b100` | The `_org_id` and original-event strips, the rules, the org clamp and the header fields | ndjson, sent | 20,000 | 100 | batch | 4,196,386 (provisional) | - | 71787d5 | 11377643564894113087 |
+| `pipeline_batch_b100` | The pipeline's own batch handling and dispatch to the discard destination | ndjson, sent, discard | 20,000 | 100 | batch | 4,303,882 (provisional, interference-sensitive) | - | 71787d5 | 11377643564894113087 |
+
+The pipeline arm runs the pipeline on a current-thread Tokio runtime, one `block_on` a batch, with `loader.transport: memory`. The receiver maps that to an in-process sink that drops each routed record at dispatch, with no buffer and no scalo transport behind it. That sink has no tap and the pipeline stamps each record with the clock, so the pipeline arms check their count with no digest. The HTTP listener holds its answer, so each batch runs under a timeout on the runtime's timer: the arm is interference-sensitive and every verdict on it stays provisional. Outside every arm: the socket, the HTTP handler's admission check, its request metrics, the gzip decode and the gRPC or Kafka wire framing.
+
+W1 path files: `src/server/http/mod.rs` (the body split), `src/validation/`, `src/routing/`, `src/tenancy.rs`, `src/pipeline/` and `src/metrics/mod.rs`.
+
+W2 is a syslog TCP stream: B = 100 lines off one TCP read, cycled from 8 lines (`benches/instr/fixtures/w2/lines.txt`): each W1 record's device log line as RFC 3164, then the same line under an RFC 5424 header. The frame arms are A/B, LF against octet-counted framing. The convert arm and every arm after it frame on LF.
+
+| Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint |
+|---|---|---|---|---|---|---|---|---|---|
+| `control_copy_batch_b100` | A copy of each line, the drift check no receiver change touches | control | 20,000 | 100 | batch | 17,077 (provisional) | - | 71787d5 | 10103384585704683555 |
+| `frame_lf_batch_b100` | RFC 6587 framing of an LF-delimited stream | lf | 20,000 | 100 | batch | 42,793 (provisional) | - | 71787d5 | 10103384585704683555 |
+| `frame_octet_batch_b100` | RFC 6587 framing of an octet-counted stream | octet | 20,000 | 100 | batch | 40,779 (provisional) | - | 71787d5 | 10103384585704683555 |
+| `convert_batch_b100` | The text decode and the RFC 3164 or RFC 5424 parse to JSON | lf, 3164 and 5424 | 20,000 | 100 | batch | 1,118,798 (provisional) | - | 71787d5 | 10103384585704683555 |
+| `route_batch_b100` | The depth check, validation, the strips, the rules, the org clamp and the header fields | lf, 3164 and 5424, built | 20,000 | 100 | batch | 3,283,970 (provisional) | - | 71787d5 | 10103384585704683555 |
+| `pipeline_batch_b100` | The pipeline's own batch handling and dispatch to the discard destination | lf, 3164 and 5424, built, discard | 20,000 | 100 | batch | 3,384,139 (provisional) | - | 71787d5 | 10103384585704683555 |
+
+The pipeline arm runs as W1's does and checks its count alone, but syslog answers at enqueue, so no batch waits on the timer and the arm isn't interference-sensitive. Outside every arm: the socket read, the listener's per-frame metrics and the hold loop around the pipeline.
+
+W2 path files: `src/server/syslog/framing.rs`, `src/server/frame_scan.rs`, `src/server/syslog/mod.rs` (the text decode), `src/server/syslog/convert.rs`, `src/server/time_text.rs`, `src/server/raw_capture.rs`, and W1's `src/validation/`, `src/routing/`, `src/tenancy.rs`, `src/pipeline/` and `src/metrics/mod.rs`.
+
 ## The build
 
 hyperi-ci builds the binary at an optimisation tier set by the release channel, with no opt-in. The rules are in hyperi-ci's [docs/runtime/pgo-bolt.md](https://github.com/hyperi-io/hyperi-ci/blob/main/docs/runtime/pgo-bolt.md).
