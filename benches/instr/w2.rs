@@ -18,7 +18,7 @@ use dfe_receiver::server::syslog::framing::SyslogFrameDecoder;
 use dfe_receiver::tenancy::{Ingest, Principal};
 use tokio_util::codec::Decoder;
 
-use crate::harness::{self, Arm, Built, Done, Iteration, Unit, Workload};
+use crate::harness::{self, Arm, Built, Done, Expected, Iteration, Unit, Workload};
 use crate::sinks::{self, Pipeline, Stages};
 
 /// B: the lines one read brings in.
@@ -41,6 +41,8 @@ pub static WORKLOAD: Workload = Workload {
             path: "control",
             boundary: "copied line",
             threads: &[],
+            interference_sensitive: false,
+            sink_only: None,
             setup: control,
         },
         Arm {
@@ -52,6 +54,8 @@ pub static WORKLOAD: Workload = Workload {
             path: "lf",
             boundary: "frame",
             threads: &[],
+            interference_sensitive: false,
+            sink_only: None,
             setup: frame_lf,
         },
         Arm {
@@ -63,6 +67,8 @@ pub static WORKLOAD: Workload = Workload {
             path: "octet",
             boundary: "frame",
             threads: &[],
+            interference_sensitive: false,
+            sink_only: None,
             setup: frame_octet,
         },
         Arm {
@@ -74,6 +80,8 @@ pub static WORKLOAD: Workload = Workload {
             path: "lf, 3164 and 5424",
             boundary: "converted record",
             threads: &[],
+            interference_sensitive: false,
+            sink_only: None,
             setup: convert,
         },
         Arm {
@@ -85,6 +93,8 @@ pub static WORKLOAD: Workload = Workload {
             path: "lf, 3164 and 5424, built",
             boundary: "routed record",
             threads: &[],
+            interference_sensitive: false,
+            sink_only: None,
             setup: route,
         },
         Arm {
@@ -96,6 +106,9 @@ pub static WORKLOAD: Workload = Workload {
             path: "lf, 3164 and 5424, built, discard",
             boundary: "discard destination",
             threads: &[],
+            // Syslog answers at enqueue, so no batch waits on the runtime's timer.
+            interference_sensitive: false,
+            sink_only: None,
             setup: pipeline,
         },
     ],
@@ -139,24 +152,24 @@ impl Iteration for Syslog {
         (self.step)(self)
     }
 
-    fn last(&self) -> Vec<&[u8]> {
-        self.out.iter().map(Bytes::as_ref).collect()
+    fn last(&self) -> Vec<Vec<u8>> {
+        self.out.iter().map(|record| record.to_vec()).collect()
     }
 }
 
-fn control() -> Built {
+fn control(_: &Arm) -> Built {
     build(copy_step, Framing::Lf, Expect::Sent, false)
 }
 
-fn frame_lf() -> Built {
+fn frame_lf(_: &Arm) -> Built {
     build(frame_step, Framing::Lf, Expect::Sent, false)
 }
 
-fn frame_octet() -> Built {
+fn frame_octet(_: &Arm) -> Built {
     build(frame_step, Framing::Octet, Expect::Sent, false)
 }
 
-fn convert() -> Built {
+fn convert(_: &Arm) -> Built {
     build(
         convert_step,
         Framing::Lf,
@@ -165,7 +178,7 @@ fn convert() -> Built {
     )
 }
 
-fn route() -> Built {
+fn route(_: &Arm) -> Built {
     build(
         route_step,
         Framing::Lf,
@@ -174,7 +187,7 @@ fn route() -> Built {
     )
 }
 
-fn pipeline() -> Built {
+fn pipeline(_: &Arm) -> Built {
     build(pipeline_step, Framing::Lf, Expect::Count, true)
 }
 
@@ -201,9 +214,11 @@ fn build(
         }
     }
     let expected = match expect {
-        Expect::Sent => lines.clone(),
-        Expect::File(path) => harness::cycle(&harness::lines(&harness::read(path)), B),
-        Expect::Count => Vec::new(),
+        Expect::Sent => Expected::records(&lines),
+        Expect::File(path) => {
+            Expected::records(&harness::cycle(&harness::lines(&harness::read(path)), B))
+        }
+        Expect::Count => Expected::Count,
     };
 
     let config = sinks::config();
