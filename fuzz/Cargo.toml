@@ -1,0 +1,118 @@
+# Project:   dfe-receiver
+# File:      fuzz/Cargo.toml
+# Purpose:   cargo-fuzz targets for the receiver's parsers, built with a nightly toolchain
+# Language:  Rust
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+[package]
+name = "dfe-receiver-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+default = ["otlp"]
+otlp = ["dfe-receiver/otlp"]
+
+[dependencies]
+dfe-receiver = { path = ".." }
+libfuzzer-sys = ">=0.4.13, <0.5"
+# The bodies call these through the receiver's own signatures, same ranges as the receiver.
+bytes = "1.12.2"
+http = "1.6.0"
+prost = "0.14.6"
+rmpv = "1.3.1"
+snap = "1.1.2"
+tokio-util = { version = "0.7.20", features = ["codec"] }
+
+[[bin]]
+name = "http_batch"
+path = "fuzz_targets/http_batch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "content_encoding"
+path = "fuzz_targets/content_encoding.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "otlp"
+path = "fuzz_targets/otlp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prometheus_rw"
+path = "fuzz_targets/prometheus_rw.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "splunk_hec"
+path = "fuzz_targets/splunk_hec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "syslog"
+path = "fuzz_targets/syslog.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gelf"
+path = "fuzz_targets/gelf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fluent"
+path = "fuzz_targets/fluent.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lumberjack"
+path = "fuzz_targets/lumberjack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "flow"
+path = "fuzz_targets/flow.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client_ip"
+path = "fuzz_targets/client_ip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "routing"
+path = "fuzz_targets/routing.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace, so a build of the receiver never pulls the fuzzer in.
+[workspace]
