@@ -57,22 +57,6 @@ pub struct PreparedRaw {
     pub lossy: bool,
 }
 
-/// Largest byte length not exceeding `limit` that lands on a char boundary.
-///
-/// Truncating mid-codepoint would panic on `String::truncate` and would emit
-/// broken UTF-8 anyway, so a multi-byte character straddling the cap is
-/// dropped whole.
-fn floor_char_boundary(s: &str, limit: usize) -> usize {
-    if limit >= s.len() {
-        return s.len();
-    }
-    let mut end = limit;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
-}
-
 /// Turn raw wire bytes into the value for `_raw`.
 ///
 /// Returns `None` when capture is disabled, when the payload is empty, or
@@ -95,7 +79,8 @@ pub fn prepare(raw: &[u8], cfg: RawCapture) -> Option<PreparedRaw> {
         match cfg.on_oversize {
             OversizePolicy::Omit => return None,
             OversizePolicy::Truncate => {
-                let end = floor_char_boundary(&text, cfg.max_bytes);
+                // A character straddling the cap is dropped whole: truncate panics mid-codepoint.
+                let end = text.floor_char_boundary(cfg.max_bytes);
                 text.truncate(end);
                 truncated = true;
             }
@@ -120,7 +105,7 @@ pub fn borrow_str(raw: &str, cfg: RawCapture) -> Option<(&str, bool)> {
     }
     match cfg.on_oversize {
         OversizePolicy::Omit => None,
-        OversizePolicy::Truncate => Some((&raw[..floor_char_boundary(raw, cfg.max_bytes)], true)),
+        OversizePolicy::Truncate => Some((&raw[..raw.floor_char_boundary(cfg.max_bytes)], true)),
     }
 }
 
