@@ -15,6 +15,15 @@ server:
   request_timeout_ms: 30000       # HTTP and OTLP HTTP, and the gRPC listeners add their ack hold
   max_concurrent_requests: 10000  # in-flight requests per HTTP listener, past it 503; 0 = unlimited
 
+  # How /ingest reads a body sent as application/xml, text/xml or any +xml type.
+  # Every key is optional and these are the defaults.
+  xml:
+    record: auto       # auto, or a slash path of local names such as /feed/entry
+    arrays: always     # always, or auto to make only a repeated child an array
+    namespaces: strip  # strip, keep or expand
+    soap: true         # unwrap a SOAP 1.1 or 1.2 envelope. A Fault is one record
+    max_depth: 64      # element nesting past this is refused
+
   # Answer a request only once every destination confirmed its records: a
   # Kafka delivery report, a gRPC destination's answer, or a DLQ write. The
   # answer is held up to 25s, short of request_timeout_ms; a record not
@@ -246,6 +255,7 @@ syslog:
   udp_batch_size: 64  # datagrams read per wake and handed over as one batch
   tcp_keepalive_secs: 60  # 0 turns keepalive off
   idle_timeout_ms: 600000  # close a TCP/TLS connection with no frame for 10 min, 0 keeps it
+  message_xml: false  # true adds a message that begins with < as a JSON document in message_xml
 
   # TLS for secure syslog (RFC 5425, port 6514)
   tls:

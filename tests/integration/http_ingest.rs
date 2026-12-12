@@ -228,3 +228,132 @@ async fn ingest_refuses_a_gzip_bomb() {
     assert!(records.is_empty(), "stored {} records", records.len());
     shutdown.cancel();
 }
+
+const XML_FEED: &str =
+    r#"<feed><entry id="1"><n>x</n></entry><entry id="2"><n>y</n></entry></feed>"#;
+const XML_FAULT: &str = r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>s:Server</faultcode><faultstring>no such order</faultstring></s:Fault></s:Body></s:Envelope>"#;
+
+/// An XML media type is read as XML and nothing else is: each type becomes one
+/// event per repeated element, a SOAP Fault one event holding the fault, and a
+/// body the reader refuses is a 400 that stores nothing.
+#[tokio::test]
+async fn an_xml_body_becomes_events_by_its_media_type_and_a_bad_one_is_a_400() {
+    let deep = format!("{}{}", "<a>".repeat(100), "</a>".repeat(100));
+    let laughs = r#"<!DOCTYPE l [<!ENTITY a "aaaa"><!ENTITY b "&a;&a;&a;&a;">]><l>&b;</l>"#;
+    let past_the_cap = format!("<r>{}</r>", "<e/>".repeat(100_001));
+    // (Content-Type, body, status, records stored, text each record or the refusal holds)
+    let cases: Vec<(&str, &str, u16, usize, &str)> = vec![
+        ("application/xml", XML_FEED, 202, 2, "_xml"),
+        ("text/xml; charset=utf-8", XML_FEED, 202, 2, "_xml"),
+        ("application/soap+xml", XML_FEED, 202, 2, "_xml"),
+        ("application/atom+xml", XML_FEED, 202, 2, "_xml"),
+        ("text/xml", XML_FAULT, 202, 1, "no such order"),
+        (
+            "application/xml",
+            deep.as_str(),
+            400,
+            0,
+            "nest deeper than 64",
+        ),
+        ("application/xml", laughs, 400, 0, "DOCTYPE"),
+        ("application/xml", &XML_FEED[..40], 400, 0, "xml:"),
+        ("application/xml", "", 400, 0, "no element"),
+        (
+            "application/xml",
+            r#"{"event_category":"a"}"#,
+            400,
+            0,
+            "xml:",
+        ),
+        (
+            "application/xml",
+            past_the_cap.as_str(),
+            400,
+            0,
+            "batch exceeds",
+        ),
+    ];
+    for (content_type, body, status, stored, needle) in cases {
+        let (endpoint, loader) = crate::common::grpc_destination().await;
+        let (url, shutdown) = start_receiver(&endpoint).await;
+
+        let resp = reqwest::Client::new()
+            .post(format!("{url}/ingest"))
+            .header("content-type", content_type)
+            .body(body.to_string())
+            .send()
+            .await
+            .expect("request failed");
+
+        let got = resp.status().as_u16();
+        let answer = resp.text().await.unwrap();
+        assert_eq!(got, status, "{content_type}: {answer}");
+        if status == 400 {
+            assert!(answer.contains(needle), "{content_type}: {answer}");
+        }
+        let wait = Duration::from_secs(if stored == 0 { 1 } else { 10 });
+        let records = crate::common::stored_within(&loader, stored, wait).await;
+        assert_eq!(records.len(), stored, "{content_type}: {records:?}");
+        for record in &records {
+            let text = String::from_utf8_lossy(record);
+            assert!(text.contains(needle), "{content_type}: {text}");
+        }
+        shutdown.cancel();
+    }
+}
+
+/// The pipeline's JSON depth cap still applies to what the reader produced: with
+/// `arrays: always` each element adds an object and an array, so a document
+/// within `xml.max_depth` can still be refused there.
+#[tokio::test]
+async fn an_xml_body_is_held_to_the_json_depth_cap_after_it_is_read() {
+    // (element levels, status, records stored)
+    let cases = [(10, 202, 1), (40, 400, 0)];
+    for (levels, status, stored) in cases {
+        let (endpoint, loader) = crate::common::grpc_destination().await;
+        let mut config = receiver_config(&endpoint);
+        config.validation.dlq_on_invalid = false;
+        let (addr, shutdown) = start_http(config).await;
+        let body = format!("{}x{}", "<a>".repeat(levels), "</a>".repeat(levels));
+
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/ingest"))
+            .header("content-type", "application/xml")
+            .body(body)
+            .send()
+            .await
+            .expect("request failed");
+
+        let got = resp.status().as_u16();
+        let answer = resp.text().await.unwrap();
+        assert_eq!(got, status, "{levels} levels: {answer}");
+        let wait = Duration::from_secs(if stored == 0 { 1 } else { 10 });
+        let records = crate::common::stored_within(&loader, stored, wait).await;
+        assert_eq!(records.len(), stored, "{levels} levels: {records:?}");
+        shutdown.cancel();
+    }
+}
+
+/// An XML body under any other Content-Type stays on the JSON path: it is not
+/// sniffed, so it is refused as the invalid JSON it is.
+#[tokio::test]
+async fn an_xml_body_under_a_json_content_type_is_not_read_as_xml() {
+    let (endpoint, loader) = crate::common::grpc_destination().await;
+    let mut config = receiver_config(&endpoint);
+    config.validation.dlq_on_invalid = false;
+    let (addr, shutdown) = start_http(config).await;
+
+    let status = reqwest::Client::new()
+        .post(format!("http://{addr}/ingest"))
+        .header("content-type", "application/json")
+        .body(XML_FEED)
+        .send()
+        .await
+        .expect("request failed")
+        .status();
+
+    assert!(status.is_client_error(), "{status}");
+    let records = crate::common::stored_within(&loader, 0, Duration::from_secs(1)).await;
+    assert!(records.is_empty(), "stored {} records", records.len());
+    shutdown.cancel();
+}

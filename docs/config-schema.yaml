@@ -57,6 +57,12 @@ properties:
         header_values: []
       acknowledgements:
         enabled: true
+      xml:
+        record: auto
+        arrays: always
+        namespaces: strip
+        soap: true
+        max_depth: 64
   grpc:
     description: gRPC server configuration.
     $ref: "#/$defs/GrpcConfig"
@@ -222,6 +228,7 @@ properties:
         header_name: ""
         header_values: []
       accept_unauthenticated: false
+      message_xml: false
       raw_capture:
         enabled: null
         max_bytes: null
@@ -602,6 +609,19 @@ $defs:
         $ref: "#/$defs/AcknowledgementsConfig"
         default:
           enabled: true
+      xml:
+        description: |-
+          How an XML body on `/ingest` becomes records. A request is read as XML
+          by its `Content-Type` alone (`application/xml`, `text/xml` or any
+          `+xml` type). Every key is optional and has the same name and default
+          as dfe-fetcher's `xml` block.
+        $ref: "#/$defs/XmlSettings"
+        default:
+          record: auto
+          arrays: always
+          namespaces: strip
+          soap: true
+          max_depth: 64
   RateLimitConfig:
     description: |-
       Per-IP rate limiting configuration using GCRA (token bucket variant).
@@ -1023,6 +1043,63 @@ $defs:
         description: Hold the source acknowledgement until every piece is delivered.
         type: boolean
         default: true
+  XmlSettings:
+    description: How an XML document becomes JSON records. Every key is optional.
+    type: object
+    properties:
+      record:
+        description: |-
+          Which elements are records. `auto` takes the children of the first
+          element down the document that repeats a child name, else the whole
+          document.
+        $ref: "#/$defs/XmlRecord"
+        default: auto
+      arrays:
+        description: When a child element is an array.
+        $ref: "#/$defs/XmlArrays"
+        default: always
+      namespaces:
+        description: How namespaced names are written.
+        $ref: "#/$defs/XmlNamespaces"
+        default: strip
+      soap:
+        description: |-
+          Whether SOAP 1.1 and 1.2 envelopes are unwrapped, so the records come
+          from inside `Body` and a Fault is one record holding the fault.
+        type: boolean
+        default: true
+      max_depth:
+        description: The deepest element nesting a document may have.
+        type: integer
+        format: uint
+        minimum: 1
+        default: 64
+    additionalProperties: false
+  XmlRecord:
+    description: "`auto`, or a slash path of local element names such as /feed/entry"
+    type: string
+    pattern: ^(auto|(/[^/]+)+)$
+  XmlArrays:
+    description: When a child element is written as an array.
+    oneOf:
+    - description: Always, so a key's JSON type never changes between one child and two.
+      type: string
+      const: always
+    - description: Only when the name repeats. Readable, but a key's type can change.
+      type: string
+      const: auto
+  XmlNamespaces:
+    description: How a namespaced name is written.
+    oneOf:
+    - description: The local name, with `xmlns` declarations dropped.
+      type: string
+      const: strip
+    - description: The name as sent, prefix and all.
+      type: string
+      const: keep
+    - description: "`{uri}local`."
+      type: string
+      const: expand
   GrpcConfig:
     description: gRPC server configuration.
     type: object
@@ -1430,6 +1507,15 @@ $defs:
           Start the UDP and plain TCP listeners, which accept every sender that
           can reach them. Required whenever syslog is enabled: neither has a
           handshake to authenticate at.
+        type: boolean
+        default: false
+      message_xml:
+        description: |-
+          Add `message_xml` beside `message` when the message is XML (it opens
+          with `<`): the whole document as one JSON object, read with the `xml`
+          block's defaults and a SOAP envelope as plain XML. A message that
+          opens with `<` and does not parse is counted as a parse failure and
+          keeps its `message` alone. Off by default.
         type: boolean
         default: false
       raw_capture:

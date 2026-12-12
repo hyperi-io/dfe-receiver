@@ -258,3 +258,39 @@ async fn a_refused_record_counts_as_received_and_as_an_error() {
     assert_eq!(totals.total("records_delivered_total"), 2);
     assert_eq!(totals.total("records_error_total"), 1);
 }
+
+/// An XML body counts one record per element it holds, and one the reader
+/// refuses is a 400, a parse failure and no records.
+#[tokio::test]
+async fn a_refused_xml_body_counts_as_a_parse_failure_and_no_records() {
+    let totals = CounterTotals::default();
+    let _recorder = metrics::set_default_local_recorder(&totals);
+    let config = test_config();
+    let (pipeline, metrics) = counted_pipeline(&config).await;
+
+    let handler = HttpHandler::new(config.server.bind_address.clone(), pipeline, metrics);
+    let bound = handler.bound_addr();
+    let (addr, shutdown) = serve(handler, &bound, "HTTP").await;
+
+    let post = |body: &'static str| {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/ingest"))
+            .header("content-type", "application/xml")
+            .body(body)
+            .send()
+    };
+    let taken = post("<feed><e><n>1</n></e><e><n>2</n></e></feed>")
+        .await
+        .expect("request failed")
+        .status();
+    assert!(taken.is_success(), "a well-formed body: {taken}");
+    assert_eq!(totals.total("receiver_parse_failures_total"), 0);
+    assert_eq!(totals.total("records_received_total"), 2);
+
+    let refused = post("<feed><e>").await.expect("request failed").status();
+    shutdown.cancel();
+
+    assert_eq!(refused, 400);
+    assert_eq!(totals.total("receiver_parse_failures_total"), 1);
+    assert_eq!(totals.total("records_received_total"), 2, "none from it");
+}

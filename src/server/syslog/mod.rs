@@ -166,11 +166,14 @@ impl ProtocolHandler for SyslogHandler {
         };
 
         let cfg = &self.config;
-        let converter = Converter::new(cfg.timezone.offset(), self.raw_capture);
+        let mut converter = Converter::new(cfg.timezone.offset(), self.raw_capture);
+        if cfg.message_xml {
+            converter = converter.with_message_xml(cfg.max_message_size, self.metrics.clone());
+        }
         let seconds = |s: u64| (s > 0).then(|| Duration::from_secs(s));
         let millis = |ms: u64| (ms > 0).then(|| Duration::from_millis(ms));
         let connection = Connection {
-            converter,
+            converter: converter.clone(),
             max_message_size: cfg.max_message_size,
             max_frame_size: cfg.max_frame_size,
             keepalive: seconds(cfg.tcp_keepalive_secs),
@@ -186,7 +189,7 @@ impl ProtocolHandler for SyslogHandler {
             pipeline: self.pipeline.clone(),
             metrics: self.metrics.clone(),
             tls,
-            connection,
+            connection: connection.clone(),
             label,
             ip_filter: ip_filter.clone(),
             bound,
