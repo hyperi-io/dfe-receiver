@@ -16,11 +16,11 @@
 //! - `route_batch_b100`: the `_org_id` and original-event strips, the rules, the org clamp and the header fields. A routed record.
 //! - `pipeline_batch_b100`: the pipeline's batch handling and dispatch, in place of the stages run by hand. The discard destination.
 
+use bench_harness::{Arm, BatchIteration, select_all};
 use bytes::Bytes;
 use dfe_receiver::bench_internals;
 use dfe_receiver::pipeline::Acks;
 use dfe_receiver::tenancy::{Ingest, Principal};
-use grippo_bench_harness::{Arm, BatchIteration, select_all};
 
 use crate::sinks::{self, Pipeline, Stages};
 
@@ -61,22 +61,43 @@ impl Expect {
     }
 }
 
-/// Each arm's name, path, step and check, the control first.
-const ARMS: [(&str, &str, Step, Expect); 6] = [
+/// Each arm's name, path, step, check and digest, the control first. The digest is the bytes one
+/// step makes (none where the count alone is checked), and a unit test holds it to the fixtures.
+const ARMS: [(&str, &str, Step, Expect, u64); 6] = [
     (
         "control_copy_batch_b100",
         "control",
         copy_step,
         Expect::Sent,
+        73_450,
     ),
-    ("split_batch_b100", "ndjson", split_step, Expect::Sent),
-    ("depth_batch_b100", "ndjson", depth_step, Expect::Sent),
-    ("validate_batch_b100", "ndjson", validate_step, Expect::Sent),
+    (
+        "split_batch_b100",
+        "ndjson",
+        split_step,
+        Expect::Sent,
+        73_450,
+    ),
+    (
+        "depth_batch_b100",
+        "ndjson",
+        depth_step,
+        Expect::Sent,
+        73_450,
+    ),
+    (
+        "validate_batch_b100",
+        "ndjson",
+        validate_step,
+        Expect::Sent,
+        73_450,
+    ),
     (
         "route_batch_b100",
         "ndjson, sent",
         route_step,
         Expect::File("w1/routed.ndjson"),
+        80_650,
     ),
     // Interference-sensitive: the HTTP listener holds its answer, so each batch runs under a timeout on the runtime's timer.
     (
@@ -84,24 +105,21 @@ const ARMS: [(&str, &str, Step, Expect); 6] = [
         "ndjson, sent, discard",
         pipeline_step,
         Expect::Count,
+        0,
     ),
 ];
 
-/// The workload's arms. `checked` reads each arm's expected sum from the
-/// fixtures, which only the counted process has.
-pub fn arms(checked: bool) -> Vec<Arm> {
-    let mut arms = Vec::with_capacity(ARMS.len());
-    for &(name, path, step, expect) in &ARMS {
-        let mut arm = Arm::batch(name, N, B, move || build(name, step, expect)).path(path);
-        if arms.is_empty() {
-            arm = arm.control();
-        }
-        if checked && let Some(records) = expect.records() {
-            arm = arm.expect(sinks::total(&records, N));
-        }
-        arms.push(arm);
-    }
-    arms
+/// The workload's arms.
+pub fn arms() -> Vec<Arm> {
+    ARMS.iter()
+        .enumerate()
+        .map(|(at, &(name, path, step, expect, digest))| {
+            let arm = Arm::batch(name, N, B, move || build(name, step, expect))
+                .path(path)
+                .expect(digest);
+            if at == 0 { arm.control() } else { arm }
+        })
+        .collect()
 }
 
 /// One arm's state, built outside the count.
@@ -196,4 +214,27 @@ fn pipeline_step(http: &mut Http) -> (u64, u64) {
     };
     let outcome = pipeline.offer(&split_body(&http.body), acks, &http.ingest);
     (0, outcome.accepted as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    /// A fixture change moves an arm's bytes, and the failure names the digest to commit.
+    #[test]
+    fn each_arms_digest_is_one_steps_bytes_from_the_fixtures() {
+        use super::{ARMS, sinks};
+
+        // A unit test has no config() to hand the counted process its fixtures.
+        let corpus = concat!(env!("CARGO_MANIFEST_DIR"), "/benches/instr/fixtures");
+        temp_env::with_var("BENCH_FIXTURES", Some(corpus), || {
+            for (name, _, _, expect, digest) in ARMS {
+                let bytes = expect
+                    .records()
+                    .map_or(0, |records| sinks::total(&records, 1));
+                assert_eq!(
+                    bytes, digest,
+                    "{name}: the fixtures make {bytes} bytes a step, so commit {bytes} in ARMS"
+                );
+            }
+        });
+    }
 }

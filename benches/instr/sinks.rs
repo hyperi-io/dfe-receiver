@@ -18,6 +18,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bench_harness::fixture;
 use bytes::Bytes;
 use dfe_receiver::config::{Config, DISCARD_TRANSPORT, OrgBinding};
 use dfe_receiver::metrics::Metrics;
@@ -26,7 +27,6 @@ use dfe_receiver::routing::{self, Router};
 use dfe_receiver::tenancy::Ingest;
 use dfe_receiver::validation::depth::{self, MAX_PARSE_DEPTH};
 use dfe_receiver::validation::{ValidationResult, Validator};
-use grippo_bench_harness::fixture;
 use scalo::metrics::{MetricsConfig, MetricsManager};
 use scalo::rules::{MatchConfig, RuleConfig, SetAction};
 use tokio::runtime::Runtime;
@@ -232,6 +232,10 @@ pub fn made(out: &[Bytes]) -> (u64, u64) {
 }
 
 /// The sum teardown expects of `n` steps that each make `records`.
+#[allow(
+    dead_code,
+    reason = "the unit tests call it, and cargo bench compiles them out"
+)]
 pub fn total(records: &[Vec<u8>], n: usize) -> u64 {
     let bytes: u64 = records.iter().map(|record| record.len() as u64).sum();
     bytes * n as u64

@@ -29,9 +29,9 @@ An agent sends steps 2 to 6 as one `hyperi-ai remote run --quiet -- <cmd>` job. 
 taskset -c 0 cargo bench -p dfe-receiver --bench instr --features jemalloc,bench-internals -- --default-tool=perf --nocapture
 ```
 
-perf's `cpu_core` and `cpu_atom` lines are summed. The harness is `grippo-bench-harness`, a dev-dependency on grippo-rs at the rev `Cargo.toml` pins. Fixtures come from `BENCH_FIXTURES`, else `corpus` beside the executable, else `benches/instr/fixtures` when cargo started the bench.
+perf's `cpu_core` and `cpu_atom` lines are summed. The harness is `bench-harness`, a dev-dependency on bench-harness-rs at the rev `Cargo.toml` pins. Fixtures come from `BENCH_FIXTURES`, else `corpus` beside the executable, else `benches/instr/fixtures` when cargo started the bench.
 
-Each arm's setup warms one step and checks its records against the fixtures. Teardown checks the count is N x B, the bytes the steps made and the thread set, then appends one `BENCH_ROW` JSON line, record `observed`, to the file `BENCH_ROWS_FILE` names. The row's `cpus` has the pinned CPU, its SMT sibling and their `/proc/stat` ticks across the counted run.
+Each arm's setup warms one step and checks its records against the fixtures. The arm's digest, the bytes of one step, is committed in its workload's `ARMS` table because the harness reads it before any fixture is open. A unit test holds each digest to the fixtures, so a fixture change fails `cargo nextest run --features jemalloc,bench-internals` with the new value. Teardown checks the count is N x B, the bytes the steps made and the thread set, then appends one `BENCH_ROW` JSON line, record `observed`, to the file `BENCH_ROWS_FILE` names. The row's `cpus` has the pinned CPU, its SMT sibling and their `/proc/stat` ticks across the counted run.
 
 With `BENCH_ROWS_FILE` set, a run not pinned to one CPU stops in setup. With it unset, the checks still run, no row is written and stderr says so. The run writes an `inventory` row an arm to `instr-inventory.jsonl` in Gungraun's home, `target/gungraun` under cargo. Rows the bench host counts under a confirmed lease go in [performance.tsv](performance.tsv), one row an arm a revision.
 

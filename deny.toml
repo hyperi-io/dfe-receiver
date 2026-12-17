@@ -60,4 +60,4 @@ multiple-versions = "warn"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/hyperi-io/grippo-rs.git"]
+allow-git = ["https://github.com/hyperi-io/bench-harness-rs"]
