@@ -175,12 +175,19 @@ scalo = { version = ">=2.14.74, <3", features = [
     "transport-kafka-test-support",
 ] }
 
+# Instruction counts for benches/instr only. Its perf mode runs on Linux alone.
+# A git rev with no version, so cargo publish drops it. It re-exports gungraun.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+bench-harness = { git = "https://github.com/hyperi-io/bench-harness-rs", rev = "ae9001d8d898c4831ba697e2e6f2ecf3556c0035" }
+
 [features]
 default = ["otlp"]
 otlp = []
 jemalloc = ["dep:tikv-jemallocator"]
 # PGO workload driver (scripts/pgo-workload.sh). It sends OTLP logs, so it needs otlp.
 pgo-driver = ["dep:reqwest", "otlp"]
+# Crate-private hot paths, exposed to benches/instr and nothing else.
+bench-internals = []
 
 [profile.release]
 lto = "thin"
@@ -225,6 +232,18 @@ harness = false
 [[bench]]
 name = "gelf"
 harness = false
+
+[[bench]]
+name = "instr"
+path = "benches/instr/main.rs"
+harness = false
+required-features = ["jemalloc", "bench-internals"]
+
+# The instr bench's committed digests against its fixtures. Linux only, like the harness.
+[[test]]
+name = "instr_digests"
+path = "tests/instr_digests.rs"
+required-features = ["bench-internals"]
 
 [[bin]]
 name = "pgo-driver"

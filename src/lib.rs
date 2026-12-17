@@ -69,3 +69,26 @@ pub mod tenancy;
 pub mod validation;
 
 pub use error::{Error, Result};
+
+/// Crate-private hot paths for the instruction-count bench, never an API.
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench_internals {
+    use std::borrow::Cow;
+
+    use bytes::Bytes;
+
+    use crate::metrics::Metrics;
+
+    /// The HTTP ingest handler's split of a batched body.
+    #[inline]
+    pub fn split_batch_body(body: &Bytes) -> Option<crate::Result<Vec<Bytes>>> {
+        crate::server::http::split_batch_body(body)
+    }
+
+    /// The syslog listeners' text decode of one frame.
+    #[inline]
+    pub fn decode_lossy<'a>(bytes: &'a [u8], metrics: &Metrics) -> Cow<'a, str> {
+        crate::server::syslog::decode_lossy(bytes, metrics)
+    }
+}
