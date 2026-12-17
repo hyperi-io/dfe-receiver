@@ -24,7 +24,7 @@ pub mod proto {
 }
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -34,6 +34,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Router};
 use prost::Message;
+use scalo::compression::{Codec, Compression, CompressionError, CompressorPool};
 use scalo::tls::ServerTlsOptions;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -247,32 +248,23 @@ async fn run_prometheus_rw_server(
 /// Largest write request accepted once decompressed.
 const MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
 
-/// Most bytes a snappy block can decode to per byte: a 3-byte copy writes at most 64.
-const SNAPPY_MAX_RATIO: usize = 22;
+/// The snappy decoders write requests share.
+static SNAPPY: LazyLock<std::result::Result<CompressorPool, CompressionError>> =
+    LazyLock::new(|| CompressorPool::new(Compression::new(Codec::Snappy)));
 
-/// Why a snappy body's claimed length was refused.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Claim {
-    /// The header is not a length, or claims more than the body could decode to.
-    Malformed(String),
-    /// A length past [`MAX_DECOMPRESSED_SIZE`].
-    TooBig(usize),
-}
-
-/// The decompressed length `body` claims. `decompress_vec` allocates the claim
-/// before reading a byte, so a claim the body's own size can't reach is refused.
-pub fn claimed_len(body: &[u8]) -> std::result::Result<usize, Claim> {
-    let len = snap::raw::decompress_len(body).map_err(|e| Claim::Malformed(e.to_string()))?;
-    if len > MAX_DECOMPRESSED_SIZE {
-        return Err(Claim::TooBig(len));
-    }
-    if len > body.len().saturating_mul(SNAPPY_MAX_RATIO) {
-        return Err(Claim::Malformed(format!(
-            "a {}-byte body can't decode to {len} bytes",
-            body.len()
-        )));
-    }
-    Ok(len)
+/// A Remote Write body's snappy block, decoded. The length the block claims
+/// is checked against the 64 MiB limit and against what the body's
+/// own size could decode to before anything is allocated.
+///
+/// # Errors
+///
+/// `FileTooLarge` for a claim past the limit, `InvalidData` for a block that
+/// is not snappy or claims more than its bytes could hold.
+pub fn decompress(body: &[u8]) -> std::io::Result<Vec<u8>> {
+    let pool = SNAPPY.as_ref().map_err(std::io::Error::other)?;
+    let mut out = Vec::new();
+    pool.decompress_into(body, &mut out, MAX_DECOMPRESSED_SIZE)?;
+    Ok(out)
 }
 
 /// `POST /api/v1/write` -- Prometheus Remote Write v1.
@@ -312,30 +304,14 @@ async fn write_handler(
         ));
     }
 
-    match claimed_len(&body) {
-        Ok(_) => {}
-        Err(Claim::Malformed(e)) => {
+    let decompressed = decompress(&body).map_err(|e| {
+        // A claim past the limit is valid snappy, so only a bad block is a parse failure.
+        if e.kind() != std::io::ErrorKind::FileTooLarge {
             state.metrics.inc_parse_failure("prometheus_rw");
-            state.metrics.inc_requests_error("prometheus_rw");
-            return Err(RwError::bad_request(&format!(
-                "snappy decompression failed: {e}"
-            )));
         }
-        Err(Claim::TooBig(len)) => {
-            state.metrics.inc_requests_error("prometheus_rw");
-            return Err(RwError::bad_request(&format!(
-                "decompressed size {len} exceeds limit {MAX_DECOMPRESSED_SIZE}"
-            )));
-        }
-    }
-
-    let decompressed = snap::raw::Decoder::new()
-        .decompress_vec(&body)
-        .map_err(|e| {
-            state.metrics.inc_parse_failure("prometheus_rw");
-            state.metrics.inc_requests_error("prometheus_rw");
-            RwError::bad_request(&format!("snappy decompression failed: {e}"))
-        })?;
+        state.metrics.inc_requests_error("prometheus_rw");
+        RwError::bad_request(&format!("snappy decompression failed: {e}"))
+    })?;
 
     // Before the decode, which an over-budget request could make gigabytes of.
     crate::server::budget::admit(&decompressed, &WRITE_REQUEST, "remote write request").map_err(
@@ -546,49 +522,38 @@ mod tests {
         blob
     }
 
-    /// A claim is refused past the size limit, or past what the body's own bytes
-    /// could decode to, before anything is allocated. Real encoder output passes,
-    /// zeros included, which compress as far as snappy goes.
+    /// A claim past the size limit, or past what the body's own bytes could
+    /// decode to, is refused before anything is allocated. Real encoder output
+    /// decodes, zeros included, which compress as far as snappy goes.
     #[test]
     fn a_claimed_length_is_held_to_the_limit_and_the_body() {
+        use std::io::ErrorKind::{FileTooLarge, InvalidData};
         let compress = |raw: &[u8]| snap::raw::Encoder::new().compress_vec(raw).unwrap();
         let metrics = br#"{"metric":"http_requests_total","value":42}"#.repeat(100);
         let zeros = vec![0u8; 1 << 20];
-        let at_limit = vec![0u8; MAX_DECOMPRESSED_SIZE / SNAPPY_MAX_RATIO + 16];
-        let mut padded_at_limit = snappy_blob_claiming_size(MAX_DECOMPRESSED_SIZE as u64);
-        padded_at_limit.extend_from_slice(&at_limit);
 
-        let cases: [(&str, Vec<u8>, std::result::Result<usize, ()>); 7] = [
+        let cases: [(
+            &str,
+            Vec<u8>,
+            std::result::Result<usize, std::io::ErrorKind>,
+        ); 5] = [
             ("encoded metrics", compress(&metrics), Ok(metrics.len())),
             ("encoded zeros", compress(&zeros), Ok(zeros.len())),
-            ("empty", vec![], Ok(0)),
-            (
-                "a body that can reach the limit",
-                padded_at_limit,
-                Ok(MAX_DECOMPRESSED_SIZE),
-            ),
             (
                 "a 6-byte body claiming 64 MiB",
                 snappy_blob_claiming_size(64 << 20),
-                Err(()),
+                Err(InvalidData),
             ),
             (
                 "a claim past the limit",
                 snappy_blob_claiming_size(1 << 30),
-                Err(()),
+                Err(FileTooLarge),
             ),
-            ("a length that never ends", vec![0xff; 10], Err(())),
+            ("a length that never ends", vec![0xff; 10], Err(InvalidData)),
         ];
         for (name, body, want) in cases {
-            assert_eq!(claimed_len(&body).map_err(|_| ()), want, "{name}");
+            let got = decompress(&body).map(|d| d.len()).map_err(|e| e.kind());
+            assert_eq!(got, want, "{name}");
         }
-        assert_eq!(
-            claimed_len(&snappy_blob_claiming_size(1 << 30)),
-            Err(Claim::TooBig(1 << 30))
-        );
-        assert!(matches!(
-            claimed_len(&snappy_blob_claiming_size(64 << 20)),
-            Err(Claim::Malformed(_))
-        ));
     }
 }

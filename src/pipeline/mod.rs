@@ -18,8 +18,10 @@
 pub mod acks;
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -1671,28 +1673,34 @@ impl PipelineState {
 
     /// Reload configuration, rebuilding the router, the validator and the
     /// destination senders as [`rebuild_components`](Self::rebuild_components)
-    /// does, then publishing the new config.
+    /// does, then publishing the new config. The future is boxed, as it holds
+    /// a whole `Config`, past clippy's `large_futures` bound.
     ///
     /// # Errors
     ///
     /// [`Error::Config`] when the router does not build. The routes and the
     /// published config both stay on the last good version. A destination
     /// whose sender fails to build is reported and skipped, not returned.
-    pub async fn reload_config(&self, new_config: Config) -> Result<()> {
-        // Boxed: the rebuild future passes clippy's large_futures bound.
-        Box::pin(self.rebuild_components(&new_config)).await?;
+    pub fn reload_config(
+        &self,
+        new_config: Config,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            // Boxed: the rebuild future passes clippy's large_futures bound.
+            Box::pin(self.rebuild_components(&new_config)).await?;
 
-        // Published only once the routes it describes are live.
-        self.shared_config.update(new_config);
-        security::config_changed(
-            "config_reload",
-            "system",
-            "pipeline config reloaded (router, validator, destinations)",
-        );
+            // Published only once the routes it describes are live.
+            self.shared_config.update(new_config);
+            security::config_changed(
+                "config_reload",
+                "system",
+                "pipeline config reloaded (router, validator, destinations)",
+            );
 
-        let version = self.shared_config.version();
-        info!(version, "Configuration reloaded successfully");
-        Ok(())
+            let version = self.shared_config.version();
+            info!(version, "Configuration reloaded successfully");
+            Ok(())
+        })
     }
 
     /// Rebuild mutable pipeline components from new configuration.
@@ -4299,7 +4307,7 @@ mod tests {
     async fn a_batch_counts_every_record_it_carries() {
         let totals = CounterTotals::default();
         let _recorder = metrics::set_default_local_recorder(&totals);
-        let (state, _) = counting_state(test_config(), None).await;
+        let (state, _) = Box::pin(counting_state(test_config(), None)).await;
         let payloads: Vec<Bytes> = (1..=5)
             .map(|i| Bytes::from(format!(r#"{{"id":{i}}}"#)))
             .collect();
@@ -4321,7 +4329,7 @@ mod tests {
         let _recorder = metrics::set_default_local_recorder(&totals);
         let mut config = test_config();
         config.validation.dlq_on_invalid = false;
-        let (state, _) = counting_state(config, None).await;
+        let (state, _) = Box::pin(counting_state(config, None)).await;
         let payloads = vec![
             Bytes::from(r#"{"ok":1}"#),
             Bytes::from("not json"),
@@ -4343,7 +4351,7 @@ mod tests {
     async fn a_single_record_counts_once() {
         let totals = CounterTotals::default();
         let _recorder = metrics::set_default_local_recorder(&totals);
-        let (state, _) = counting_state(test_config(), None).await;
+        let (state, _) = Box::pin(counting_state(test_config(), None)).await;
 
         state
             .process(Bytes::from(r#"{"id":1}"#), &http())
@@ -4373,7 +4381,7 @@ mod tests {
             },
             scalo::memory::UsageSource::Reservations,
         );
-        let (state, _) = counting_state(test_config(), Some(Arc::new(guard))).await;
+        let (state, _) = Box::pin(counting_state(test_config(), Some(Arc::new(guard)))).await;
         state.memory_guard().add_bytes(900);
 
         let outcome = state
@@ -4399,7 +4407,7 @@ mod tests {
         grpc_destinations(&mut config, &["alpha"]);
         // An at-enqueue listener is what builds the buffer.
         config.server.acknowledgements = AcknowledgementsConfig::new(false);
-        let (state, metrics) = counting_state(config, None).await;
+        let (state, metrics) = Box::pin(counting_state(config, None)).await;
 
         let outcome = state
             .process_batch(

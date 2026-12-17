@@ -12,7 +12,6 @@
 //! Supports Message, Forward, PackedForward and gzip CompressedPackedForward modes.
 
 use std::borrow::Cow;
-use std::io::Read;
 
 use bytes::Bytes;
 use rmpv::Value;
@@ -231,17 +230,15 @@ pub fn unsupported_compression(msg: &Value) -> Option<String> {
 /// Inflate a gzip PackedForward blob, which may hold several concatenated
 /// gzip members, refusing one that inflates past `limit` bytes.
 fn inflate(blob: &[u8], limit: usize) -> std::result::Result<Vec<u8>, Refused> {
-    let mut packed = Vec::new();
-    flate2::read::MultiGzDecoder::new(blob)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut packed)
-        .map_err(|e| Error::Validation(format!("Fluent PackedForward gzip is not valid: {e}")))?;
-    if packed.len() > limit {
-        return Err(Refused::TooBig(format!(
-            "Fluent PackedForward entries are past {limit} bytes once decompressed"
-        )));
-    }
-    Ok(packed)
+    crate::server::content_encoding::gunzip(blob, limit).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::FileTooLarge {
+            Refused::TooBig(format!(
+                "Fluent PackedForward entries are past {limit} bytes once decompressed"
+            ))
+        } else {
+            Error::Validation(format!("Fluent PackedForward gzip is not valid: {e}")).into()
+        }
+    })
 }
 
 /// The packed entries of a PackedForward message's second element. Fluent Bit

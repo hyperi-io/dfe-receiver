@@ -304,7 +304,7 @@ async fn an_xml_body_becomes_events_by_its_media_type_and_a_bad_one_is_a_400() {
 
 /// The pipeline's JSON depth cap still applies to what the reader produced: with
 /// `arrays: always` each element adds an object and an array, so a document
-/// within `xml.max_depth` can still be refused there.
+/// within `xml.limits.max_depth` can still be refused there.
 #[tokio::test]
 async fn an_xml_body_is_held_to_the_json_depth_cap_after_it_is_read() {
     // (element levels, status, records stored)
@@ -355,5 +355,51 @@ async fn an_xml_body_under_a_json_content_type_is_not_read_as_xml() {
     assert!(status.is_client_error(), "{status}");
     let records = crate::common::stored_within(&loader, 0, Duration::from_secs(1)).await;
     assert!(records.is_empty(), "stored {} records", records.len());
+    shutdown.cancel();
+}
+
+/// With `server.autoparse` on, each line of a text body is one record of the
+/// fields its format holds, a syslog line keeps its CEF body under `cef`, and
+/// a text body no format takes is refused as it is with autoparse off.
+#[tokio::test]
+async fn autoparse_sends_each_text_line_as_its_fields() {
+    let (endpoint, loader) = crate::common::grpc_destination().await;
+    let mut config = receiver_config(&endpoint);
+    config.server.autoparse.enabled = true;
+    let (addr, shutdown) = start_http(config).await;
+    let url = format!("http://{addr}");
+
+    let status = post(
+        &url,
+        "CEF:0|Acme|Firewall|1.0|100|blocked|5|src=10.0.0.1\n\
+         <134>1 2026-12-12T10:00:00Z fw01 app - - - CEF:0|Acme|Router|2.0|7|up|3|act=allow\n",
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::ACCEPTED);
+    let records: Vec<serde_json::Value> = collect(&loader, 2)
+        .await
+        .iter()
+        .map(|r| serde_json::from_slice(r).unwrap())
+        .collect();
+    assert_eq!(records.len(), 2, "{records:?}");
+    let cef = records.iter().find(|r| r["device_product"] == "Firewall");
+    assert_eq!(cef.unwrap()["src"], "10.0.0.1", "{records:?}");
+    let syslog = records
+        .iter()
+        .find(|r| r["cef"]["device_product"] == "Router");
+    assert_eq!(syslog.unwrap()["cef"]["act"], "allow", "{records:?}");
+
+    assert_eq!(
+        post(&url, "a plain line no format takes").await,
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post(&url, r#"{"still":"json"}"#).await,
+        reqwest::StatusCode::ACCEPTED
+    );
+    let records = collect(&loader, 1).await;
+    assert_eq!(records.len(), 1);
+    let record: serde_json::Value = serde_json::from_slice(&records[0]).unwrap();
+    assert_eq!(record["still"], "json", "{record}");
     shutdown.cancel();
 }

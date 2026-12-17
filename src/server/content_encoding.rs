@@ -6,14 +6,16 @@
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! `Content-Encoding` on an HTTP request body: `identity` and gzip (pure Rust,
-//! `flate2`). Any other encoding is refused, so the sender is told rather than
-//! the compressed bytes being read as the payload.
+//! `Content-Encoding` on an HTTP request body: `identity` and gzip, on
+//! scalo's codecs. Any other encoding is refused, so the sender is told rather
+//! than the compressed bytes being read as the payload.
 
 use std::borrow::Cow;
-use std::io::Read;
+use std::io;
+use std::sync::LazyLock;
 
 use axum::http::{HeaderMap, StatusCode, header::CONTENT_ENCODING};
+use scalo::compression::{Codec, Compression, CompressionError, CompressorPool};
 
 use crate::error::Error;
 use crate::metrics::Metrics;
@@ -86,16 +88,28 @@ pub fn decode<'a>(
     if !encoding.eq_ignore_ascii_case("gzip") {
         return Err(EncodingError::Unsupported(encoding.to_string()));
     }
-    // RFC 1952 lets a body hold several gzip members, and `GzDecoder` stops after the first.
-    let mut decoded = Vec::new();
-    flate2::read::MultiGzDecoder::new(body)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut decoded)
-        .map_err(|e| EncodingError::Invalid(e.to_string()))?;
-    if decoded.len() > limit {
-        return Err(EncodingError::TooLarge(limit));
+    match gunzip(body, limit) {
+        Ok(decoded) => Ok(Cow::Owned(decoded)),
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => Err(EncodingError::TooLarge(limit)),
+        Err(e) => Err(EncodingError::Invalid(e.to_string())),
     }
-    Ok(Cow::Owned(decoded))
+}
+
+/// The gzip decoders request bodies share.
+static GZIP: LazyLock<Result<CompressorPool, CompressionError>> =
+    LazyLock::new(|| CompressorPool::new(Compression::new(Codec::Gzip)));
+
+/// Every gzip member of `body` (RFC 1952 allows several), stopping one byte
+/// past `limit`, so a small body can't expand in memory beyond it.
+///
+/// # Errors
+///
+/// `FileTooLarge` past `limit`, and `InvalidData` for bytes that are not gzip.
+pub(crate) fn gunzip(body: &[u8], limit: usize) -> io::Result<Vec<u8>> {
+    let pool = GZIP.as_ref().map_err(io::Error::other)?;
+    let mut decoded = Vec::new();
+    pool.decompress_into(body, &mut decoded, limit)?;
+    Ok(decoded)
 }
 
 #[cfg(test)]

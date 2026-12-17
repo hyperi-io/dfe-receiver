@@ -492,3 +492,43 @@ async fn hec_refuses_a_gzip_bomb() {
     assert!(stored.is_empty(), "stored {} records", stored.len());
     shutdown.cancel();
 }
+
+/// With `splunk_hec.autoparse` on, a raw CEF line lands as `cef.*` beside the
+/// request's metadata, and a plain line in the shape it has with autoparse off.
+#[tokio::test]
+async fn autoparse_puts_a_raw_cef_line_under_cef_beside_its_metadata() {
+    let (endpoint, destination) = crate::common::grpc_destination().await;
+    let mut config = test_config();
+    config.loader.transport = "grpc".to_string();
+    config.loader.grpc_endpoint = Some(endpoint);
+    config.routing.dlq.enabled = false;
+    config.splunk_hec.autoparse.enabled = true;
+    let (shutdown, _metrics, url) = start_hec_handler(config).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!(
+            "{url}/services/collector/raw?host=fw01&sourcetype=cef"
+        ))
+        .body("CEF:0|Acme|Firewall|1.0|100|blocked|5|src=10.0.0.1\na plain line\n")
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status().as_u16(), 200);
+    let records: Vec<serde_json::Value> =
+        crate::common::stored_within(&destination, 2, std::time::Duration::from_secs(10))
+            .await
+            .iter()
+            .map(|r| serde_json::from_slice(r).unwrap())
+            .collect();
+    shutdown.cancel();
+
+    assert_eq!(records.len(), 2, "{records:?}");
+    let cef = records.iter().find(|r| r.get("cef").is_some()).unwrap();
+    assert_eq!(cef["cef"]["device_vendor"], "Acme", "{cef}");
+    assert_eq!(cef["host"], "fw01", "{cef}");
+    assert_eq!(cef["sourcetype"], "cef", "{cef}");
+    assert!(cef.get("message").is_none(), "{cef}");
+    let plain = records.iter().find(|r| r.get("cef").is_none()).unwrap();
+    assert_eq!(plain["message"], "a plain line", "{plain}");
+    assert_eq!(plain["host"], "fw01", "{plain}");
+}

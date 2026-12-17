@@ -21,8 +21,9 @@ server:
     record: auto       # auto, or a slash path of local names such as /feed/entry
     arrays: always     # always, or auto to make only a repeated child an array
     namespaces: strip  # strip, keep or expand
-    soap: true         # unwrap a SOAP 1.1 or 1.2 envelope. A Fault is one record
-    max_depth: 64      # element nesting past this is refused
+    dialects: auto     # auto unwraps a SOAP 1.1 or 1.2 envelope (a Fault is one record), off reads it as plain XML
+    limits:
+      max_depth: 64    # element nesting past this is refused
 
   # Answer a request only once every destination confirmed its records: a
   # Kafka delivery report, a gRPC destination's answer, or a DLQ write. The
