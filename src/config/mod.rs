@@ -22,13 +22,11 @@ pub mod autoparse;
 pub mod raw_capture;
 mod shared;
 pub mod utc_offset;
-pub mod xml;
 
 pub use autoparse::AutoparseConfig;
 pub use raw_capture::{OversizePolicy, RawCapture, RawCaptureConfig};
 pub use shared::SharedConfig;
 pub use utc_offset::UtcOffset;
-pub use xml::XmlSettings;
 
 use std::collections::HashMap;
 
@@ -36,6 +34,7 @@ use scalo::SensitiveString;
 use scalo::config;
 use scalo::config::flat_env::{self, ApplyFlatEnv, Normalize};
 use scalo::crypto::{CryptoProfile, TlsException};
+use scalo::grippo::xml::XmlConfig;
 use scalo::tls_config::Removed;
 use scalo::transport::AcknowledgementsConfig;
 use serde::{Deserialize, Serialize};
@@ -486,9 +485,7 @@ impl Config {
         self.validate_ip_filters()?;
         crate::server::client_ip::TrustedProxies::parse(&self.server.trusted_proxies)
             .map_err(|e| Error::Config(format!("server.trusted_proxies: {e}")))?;
-        self.server
-            .xml
-            .validate()
+        crate::server::xml::validate(&self.server.xml)
             .map_err(|e| Error::Config(format!("server.xml: {e}")))?;
         // A zero hold answers every held OTLP HTTP export as not confirmed.
         #[cfg(feature = "otlp")]
@@ -1220,9 +1217,9 @@ pub struct ServerConfig {
 
     /// How an XML body on `/ingest` becomes records. A request is read as XML
     /// by its `Content-Type` alone (`application/xml`, `text/xml` or any
-    /// `+xml` type). Every key is optional and has the same name and default
-    /// as dfe-fetcher's `xml` block.
-    pub xml: XmlSettings,
+    /// `+xml` type). grippo's XML reader config: every key is optional, and
+    /// a record or read-ahead past `max_body_size` is held to it.
+    pub xml: XmlConfig,
     /// Autoparse on `/ingest`: a body that does not open JSON splits into
     /// lines, and a line a format takes is sent as its fields (off by
     /// default). `autowash` is the same key. See [`autoparse`].
@@ -1244,7 +1241,7 @@ impl Default for ServerConfig {
             tls: TlsConfig::default(),
             auth: AuthConfig::default(),
             acknowledgements: AcknowledgementsConfig::default(),
-            xml: XmlSettings::default(),
+            xml: XmlConfig::default(),
             autoparse: AutoparseConfig::default(),
         }
     }

@@ -10,10 +10,11 @@
 name = "dfe-receiver"
 version = "1.15.10"
 edition = "2024"
+rust-version = "1.100"
 description = "The front door of a DFE deployment: takes events in the protocols agents already speak and hands them on as JSON."
-license-file = "LICENSE"
 repository = "https://github.com/hyperi-io/dfe-receiver"
 exclude = [".github/", "docs/", "reference/", "scripts/", "benches/"]
+license = "LicenseRef-BUSL-1.1-HyperI"
 
 [lib]
 name = "dfe_receiver"
@@ -60,6 +61,8 @@ scalo = { version = ">=2.14.81, <3", features = [
     "grippo-format-syslog",
     # grippo's XML reader turns an XML /ingest body and a syslog XML message into JSON.
     "grippo-xml",
+    # Request bodies: gzip Content-Encoding, Fluent PackedForward gzip and Remote Write snappy.
+    "compression-snappy",
     # Autoparse: the parse driver, the formats it detects, and the record's JSON writer.
     "parse",
     "grippo-format-cef",
@@ -78,13 +81,13 @@ rdkafka = { version = ">=0.40.0, <0.41", features = ["dynamic-linking"] }
 # Direct, for the labelled counter!/gauge! macros.
 metrics = "0.24.6"
 
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.2", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["rt", "codec"] }
 tokio-stream = "0.1.19"
 futures-core = "0.3.34"
 
 sonic-rs = "0.5.12"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 
 axum = "0.8.9"
@@ -93,11 +96,11 @@ tower = { version = "0.5.3", features = ["limit", "load-shed"] }
 tower-http = { version = "0.7.1", features = ["timeout", "limit"] }
 http = "1.6.0"
 hyper = { version = "1.13.1", features = ["server", "http1", "http2"] }
-hyper-util = { version = "0.1.21", features = ["tokio", "server", "server-auto", "service"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "server", "server-auto", "service"] }
 
 # aws-lc-rs only: with ring compiled in too, rustls cannot pick a provider and every TLS listener panics.
-tonic = { version = "0.14.9", features = ["tls-aws-lc"] }
-tonic-prost = "0.14.9"
+tonic = { version = "0.14.11", features = ["tls-aws-lc"] }
+tonic-prost = "0.14.11"
 prost = "0.14.6"
 prost-types = "0.14.6"
 
@@ -112,7 +115,7 @@ ipnet-trie = "0.3.1"
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 
 memchr = "2.8.4"
-rustc-hash = "2.1.4"
+rustc-hash = "2.1.5"
 parking_lot = "0.13.0"
 arc-swap = "1.9.5"
 
@@ -121,8 +124,8 @@ anyhow = "1.0.105"
 
 clap = { version = "4.6.10", features = ["derive", "env"] }
 
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["json", "env-filter"] }
 
 syslog_loose = "0.24.0"
 
@@ -135,13 +138,13 @@ snap = "1.1.2"
 
 base64 = "0.23.1"
 
-jiff = ">=1.1.0, <2"
+jiff = ">=1.1.1, <2"
 uuid = { version = "1.29.3", features = ["v4"] }
 async-trait = "0.1.92"
 
 netgauze-flow-pkt = { version = ">=0.14.0, <0.15", features = ["serde", "codec"] }
 nom = ">=8.0, <9"
-socket2 = ">=0.6.5, <0.7"
+socket2 = ">=0.6.7, <0.7"
 # Batched syslog UDP reads. The line quinn already locks.
 quinn-udp = { version = ">=0.6.3, <0.7", default-features = false }
 dashmap = ">=6.2.1, <7"
@@ -152,7 +155,7 @@ tikv-jemallocator = { version = "0.8.0", optional = true }
 reqwest = { version = "0.13.5", features = ["json"], optional = true }
 
 [build-dependencies]
-tonic-prost-build = "0.14.9"
+tonic-prost-build = "0.14.11"
 
 [dev-dependencies]
 criterion = { version = "0.8.2", features = ["html_reports"] }
@@ -162,7 +165,7 @@ tokio-test = "0.4.6"
 reqwest = { version = "0.13.5", features = ["json"] }
 dotenvy = "0.15.7"
 # The TLS client the listener tests handshake with.
-rustls = "0.23.48"
+rustls = "0.23.49"
 # aws-lc-rs only, like the runtime: ring beside it leaves rustls without a default provider.
 rcgen = { version = ">=0.14.12, <0.15", default-features = false, features = ["pem", "aws_lc_rs"] }
 rdkafka = { version = ">=0.40.0, <0.41", features = ["cmake-build", "ssl", "sasl"] }

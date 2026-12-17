@@ -20,7 +20,7 @@ Off by default. With a transport's `autoparse.enabled` on, the receiver runs gri
 | `splunk_hec.autoparse` | each `/services/collector/raw` line | `[syslog, cef, leef, xml]` | the request's `host`, `source`, `sourcetype` and `index`, the line's fields under its format, and no `message` |
 | `server.autoparse` | each line of an `/ingest` body that does not open JSON | `[syslog, cef, leef, xml]` | one record a line, the line's fields at the top level |
 
-A syslog line on HEC `/raw` or `/ingest` is taken as `syslog`, and its body is detected in turn, so a CEF body lands under `cef`. A record no format takes is sent as it is with autoparse off: an `/ingest` line is then refused as not JSON. So is a Windows event whose `EventData` repeats `Data`, which grippo's JSON writer can't spell yet. Each record counts on `receiver_autoparse_hits_total{transport,format}` or `receiver_autoparse_misses_total{transport}`.
+A syslog line on HEC `/raw` or `/ingest` is taken as `syslog`, and its body is detected in turn, so a CEF body lands under `cef`. A record no format takes is sent as it is with autoparse off: an `/ingest` line is then refused as not JSON. A Windows event whose `EventData` repeats `Data` is taken as `xml`, the repeated element written as a list. Each record counts on `receiver_autoparse_hits_total{transport,format}` or `receiver_autoparse_misses_total{transport}`.
 
 `candidates` names grippo formats in the order they are tried. An empty list or a format this build doesn't detect fails the config load. The block is read when the listener starts, so a change takes a restart.
 
@@ -47,12 +47,14 @@ grippo's XML reader makes the records. With `server.xml.record: auto` they are t
 | `record` | `auto` | `auto`, or a slash path of local names |
 | `arrays` | `always` | `auto` makes only a repeated child an array |
 | `namespaces` | `strip` | `strip`, `keep` or `expand` |
-| `soap` | `true` | Unwrap a SOAP 1.1 or 1.2 envelope to its Body |
-| `max_depth` | `64` | Element nesting past this is refused |
+| `dialects` | `auto` | `auto` unwraps a SOAP 1.1 or 1.2 envelope to its Body, `off` reads it as plain XML |
+| `limits.max_depth` | `64` | Element nesting past this is refused |
 
-A SOAP Fault is one record holding `version`, `code` and `reason`. A `<!DOCTYPE>` is refused, so no entity is expanded. A body that is not well-formed, nests past `max_depth`, holds a record over `server.max_body_size` or ends part way in is a 400, counted on `receiver_parse_failures_total{transport="http"}`. So is a body of more than 100,000 records.
+The block is grippo's XML reader config, so its other keys (`single`, `carry`, `attr_prefix`, `text_key`, `trim_text`, `meta_key`, `envelopes` and the rest of `limits`) are read too. [config-schema.yaml](config-schema.yaml) lists each with its default.
 
-The pipeline refuses JSON nested past 64 levels, and `arrays: always` makes each element an object inside an array, so a document nested about 30 elements deep or more is refused there whatever `max_depth` says.
+A SOAP Fault is one record holding `version`, `code` and `reason`. A `<!DOCTYPE>` is refused, so no entity is expanded. A body that is not well-formed, nests past `limits.max_depth`, holds a record over `server.max_body_size` (or a lower `limits.max_record_bytes`) or ends part way in is a 400, counted on `receiver_parse_failures_total{transport="http"}`. So is a body of more than 100,000 records.
+
+The pipeline refuses JSON nested past 64 levels, and `arrays: always` makes each element an object inside an array, so a document nested about 30 elements deep or more is refused there whatever `limits.max_depth` says.
 
 `syslog.message_xml: true` (default `false`) adds a message that begins with `<` as one JSON document in `message_xml`, beside `message`. It is never split and a SOAP envelope is left whole. A message the reader refuses is counted on `receiver_parse_failures_total{transport="syslog"}` and lands without the field.
 

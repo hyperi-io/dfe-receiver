@@ -304,7 +304,7 @@ async fn an_xml_body_becomes_events_by_its_media_type_and_a_bad_one_is_a_400() {
 
 /// The pipeline's JSON depth cap still applies to what the reader produced: with
 /// `arrays: always` each element adds an object and an array, so a document
-/// within `xml.max_depth` can still be refused there.
+/// within `xml.limits.max_depth` can still be refused there.
 #[tokio::test]
 async fn an_xml_body_is_held_to_the_json_depth_cap_after_it_is_read() {
     // (element levels, status, records stored)

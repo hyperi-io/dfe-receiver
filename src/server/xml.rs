@@ -37,6 +37,30 @@ pub fn is_xml_request(headers: &HeaderMap) -> bool {
         .is_some_and(is_xml_media_type)
 }
 
+/// Refuse a `server.xml` block whose depth cap is zero, or that grippo's own
+/// checks refuse.
+///
+/// # Errors
+///
+/// A message naming the key.
+pub fn validate(config: &XmlConfig) -> std::result::Result<(), String> {
+    if config.limits.max_depth == 0 {
+        return Err("`limits.max_depth` must be > 0".into());
+    }
+    config.check().map_err(|e| e.to_string())
+}
+
+/// `config` with one record, and the bytes read ahead to find one, held to
+/// at most `max_record_bytes`.
+#[must_use]
+pub fn reader(config: &XmlConfig, max_record_bytes: usize) -> XmlConfig {
+    let held = max_record_bytes.max(1);
+    let mut reader = config.clone();
+    reader.limits.max_record_bytes = reader.limits.max_record_bytes.clamp(1, held);
+    reader.limits.detect_bytes = reader.limits.detect_bytes.clamp(1, held);
+    reader
+}
+
 /// The records of one XML body as JSON payloads.
 ///
 /// A SOAP Fault is one record holding the fault. A body the reader refuses, or
@@ -89,7 +113,6 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::config::xml::XmlSettings;
     use crate::metrics::testing::CounterTotals;
 
     const FEED: &str =
@@ -97,7 +120,7 @@ mod tests {
     const FAULT: &str = r#"<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><soap:Fault><faultcode>soap:Server</faultcode><faultstring>no such order</faultstring></soap:Fault></soap:Body></soap:Envelope>"#;
 
     fn reader() -> Arc<XmlConfig> {
-        Arc::new(XmlSettings::default().reader(1 << 20))
+        Arc::new(super::reader(&XmlConfig::default(), 1 << 20))
     }
 
     /// The records of `body` as JSON without their `_xml` metadata, or the
@@ -196,6 +219,41 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// The block reads with grippo's key names, a zero depth cap or an empty
+    /// attribute prefix is refused, and the reader never holds more than the
+    /// caller's bound.
+    #[test]
+    fn the_block_is_validated_and_the_reader_held_to_the_bound() {
+        let full: XmlConfig = serde_json::from_str(
+            r#"{"record": "/feed/entry", "arrays": "auto", "namespaces": "expand",
+                "dialects": "off", "limits": {"max_depth": 8}}"#,
+        )
+        .unwrap();
+        assert!(validate(&full).is_ok());
+        assert_eq!(full.limits.max_depth, 8);
+        for bad in [
+            r#"{"soap": false}"#,
+            r#"{"max_depth": 8}"#,
+            r#"{"record": "feed"}"#,
+            r#"{"attr_prefix": ""}"#,
+        ] {
+            assert!(serde_json::from_str::<XmlConfig>(bad).is_err(), "{bad}");
+        }
+        let mut zero = XmlConfig::default();
+        zero.limits.max_depth = 0;
+        assert!(validate(&zero).unwrap_err().contains("max_depth"));
+
+        // (bound, record cap held)
+        for (bound, held) in [(1 << 10, 1 << 10), (0, 1), (usize::MAX, 16 << 20)] {
+            let limits = super::reader(&XmlConfig::default(), bound).limits;
+            assert_eq!(
+                (limits.max_record_bytes, limits.detect_bytes),
+                (held, held),
+                "{bound}"
+            );
+        }
     }
 
     #[test]

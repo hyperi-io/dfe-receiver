@@ -342,7 +342,7 @@ async fn serve(
             Some(request_timeout),
         ),
         max_body_size: config.server.max_body_size,
-        xml: Arc::new(config.server.xml.reader(config.server.max_body_size)),
+        xml: Arc::new(xml::reader(&config.server.xml, config.server.max_body_size)),
         autoparse: Autoparser::build(&config.server.autoparse, &autoparse::INGEST)?,
     };
 
@@ -1266,7 +1266,7 @@ fn split_ndjson(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
 /// an integer wider than `u64` does not survive a parse to a value tree and
 /// back.
 ///
-/// `Some(Err(..))` is an array that exceeded [`MAX_BATCH_EVENTS`] and must be
+/// `Some(Err(..))` is an array that exceeded `MAX_BATCH_EVENTS` and must be
 /// rejected rather than forwarded whole.
 pub fn split_json_array(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
     if *body.iter().find(|b| !b.is_ascii_whitespace())? != b'[' {
@@ -1352,7 +1352,7 @@ mod tests {
             auth: AuthState::new(config.server.auth.clone()),
             ip_filter: IpFilter::from_config(&config.server.ip_filter),
             max_body_size: config.server.max_body_size,
-            xml: Arc::new(config.server.xml.reader(config.server.max_body_size)),
+            xml: Arc::new(xml::reader(&config.server.xml, config.server.max_body_size)),
             autoparse: None,
         };
         let app = Router::new()

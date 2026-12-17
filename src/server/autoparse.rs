@@ -95,7 +95,7 @@ impl Autoparser {
             let outcome = self.plan.parse(input, &mut fields);
             let format = outcome
                 .format()
-                .filter(|_| outcome.layers() > 0 && outcome.status != ParseStatus::Rejected);
+                .filter(|_| outcome.layers() > 0 && outcome.status() != ParseStatus::Rejected);
             let written = format.filter(|format| {
                 let start = out.len();
                 out.reserve(input.len() * 2 + format.len() + 8);
@@ -180,8 +180,8 @@ mod tests {
 
     const CEF: &str = "CEF:0|Acme|Firewall|1.0|100|blocked|5|src=10.0.0.1 act=deny";
 
-    /// A CEF line under each place, a plain line, a JSON line and a Windows
-    /// event whose repeated `Data` the writer can't spell yet.
+    /// A CEF line under each place, a Windows event whose repeated `Data` is
+    /// written as a list, and a plain line and a JSON line left alone.
     #[test]
     fn a_record_parses_to_its_fields_or_is_left_alone() {
         let body = autoparser(&SYSLOG);
@@ -208,7 +208,16 @@ mod tests {
 
         let windows = "<Event><EventData><Data Name=\"a\">1</Data><Data Name=\"b\">2</Data>\
                        </EventData></Event>";
-        for miss in ["a plain message", r#"{"a":1}"#, "", windows] {
+        let mut out = String::new();
+        assert_eq!(
+            body.parse(windows.as_bytes(), Place::Whole, &mut out),
+            Some("xml")
+        );
+        let event: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let text = event.to_string();
+        assert!(text.contains("\"1\"") && text.contains("\"2\""), "{out}");
+
+        for miss in ["a plain message", r#"{"a":1}"#, ""] {
             let mut out = String::from("kept");
             assert_eq!(
                 body.parse(miss.as_bytes(), Place::UnderFormat, &mut out),

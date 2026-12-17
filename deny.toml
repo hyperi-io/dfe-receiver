@@ -36,6 +36,7 @@ allow = [
     "CC0-1.0",
     "Artistic-2.0",
     "CDLA-Permissive-2.0",
+    "LicenseRef-BUSL-1.1-HyperI",
 ]
 confidence-threshold = 0.8
 

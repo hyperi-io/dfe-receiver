@@ -48,8 +48,8 @@ use dfe_receiver::server::otlp::pb::collector::logs::v1::ExportLogsServiceReques
 use dfe_receiver::server::otlp::pb::collector::metrics::v1::ExportMetricsServiceRequest;
 #[cfg(feature = "otlp")]
 use dfe_receiver::server::otlp::pb::collector::trace::v1::ExportTraceServiceRequest;
-use dfe_receiver::server::prometheus_rw::claimed_len;
 use dfe_receiver::server::prometheus_rw::convert::{PrometheusRwMode, write_request_to_json};
+use dfe_receiver::server::prometheus_rw::decompress;
 use dfe_receiver::server::prometheus_rw::proto::WriteRequest;
 use dfe_receiver::server::sflow::decoder::SflowDecoder;
 use dfe_receiver::server::sflow::parser::parse_datagram;
@@ -152,12 +152,9 @@ pub fn otlp(data: &[u8]) {
     }
 }
 
-/// Prometheus remote write: the claimed-length check, snappy block, protobuf decode, conversion.
+/// Prometheus remote write: the snappy block, protobuf decode, conversion.
 pub fn prometheus_rw(data: &[u8]) {
-    if claimed_len(data).is_err() {
-        return;
-    }
-    let Ok(decompressed) = snap::raw::Decoder::new().decompress_vec(data) else {
+    let Ok(decompressed) = decompress(data) else {
         return;
     };
     let Ok(request) = WriteRequest::decode(decompressed.as_slice()) else {
@@ -194,7 +191,7 @@ pub fn splunk_hec(data: &[u8]) {
     if let Ok(lines) = raw_lines(body, &metadata) {
         assert!(lines.len() <= MAX_RECORDS, "{} lines", lines.len());
         for line in lines {
-            let _ = raw_to_json(line, &metadata, raw_capture(selector));
+            let _ = raw_to_json(line, &metadata, raw_capture(selector), None);
         }
     }
 }

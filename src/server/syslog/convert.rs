@@ -24,13 +24,13 @@ use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, ZonedDateTime};
 use rustc_hash::FxHashSet;
 use scalo::grippo::format::syslog::severity_name;
-use scalo::grippo::xml::{XmlConfig, to_json as xml_document};
 use scalo::grippo::record::Json;
+use scalo::grippo::xml::{Envelopes, XmlConfig, to_json as xml_document};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use syslog_loose::{ProcId, Protocol, StructuredElement, SyslogFacility, SyslogSeverity, Variant};
 
 use super::TRANSPORT;
-use crate::config::{RawCapture, XmlSettings};
+use crate::config::RawCapture;
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::server::autoparse::{self, Autoparser, Place};
@@ -109,12 +109,10 @@ impl Converter {
     /// `metrics`.
     #[must_use]
     pub fn with_message_xml(mut self, max_message_bytes: usize, metrics: Arc<Metrics>) -> Self {
-        let settings = XmlSettings {
-            soap: false,
-            ..XmlSettings::default()
-        };
+        let mut document = XmlConfig::default();
+        document.dialects = Envelopes::Off;
         self.message_xml = Some(MessageXml {
-            reader: Arc::new(settings.reader(max_message_bytes)),
+            reader: Arc::new(crate::server::xml::reader(&document, max_message_bytes)),
             metrics,
         });
         self

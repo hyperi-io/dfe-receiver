@@ -18,8 +18,10 @@
 pub mod acks;
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -1671,28 +1673,34 @@ impl PipelineState {
 
     /// Reload configuration, rebuilding the router, the validator and the
     /// destination senders as [`rebuild_components`](Self::rebuild_components)
-    /// does, then publishing the new config.
+    /// does, then publishing the new config. The future is boxed, as it holds
+    /// a whole `Config`, past clippy's `large_futures` bound.
     ///
     /// # Errors
     ///
     /// [`Error::Config`] when the router does not build. The routes and the
     /// published config both stay on the last good version. A destination
     /// whose sender fails to build is reported and skipped, not returned.
-    pub async fn reload_config(&self, new_config: Config) -> Result<()> {
-        // Boxed: the rebuild future passes clippy's large_futures bound.
-        Box::pin(self.rebuild_components(&new_config)).await?;
+    pub fn reload_config(
+        &self,
+        new_config: Config,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            // Boxed: the rebuild future passes clippy's large_futures bound.
+            Box::pin(self.rebuild_components(&new_config)).await?;
 
-        // Published only once the routes it describes are live.
-        self.shared_config.update(new_config);
-        security::config_changed(
-            "config_reload",
-            "system",
-            "pipeline config reloaded (router, validator, destinations)",
-        );
+            // Published only once the routes it describes are live.
+            self.shared_config.update(new_config);
+            security::config_changed(
+                "config_reload",
+                "system",
+                "pipeline config reloaded (router, validator, destinations)",
+            );
 
-        let version = self.shared_config.version();
-        info!(version, "Configuration reloaded successfully");
-        Ok(())
+            let version = self.shared_config.version();
+            info!(version, "Configuration reloaded successfully");
+            Ok(())
+        })
     }
 
     /// Rebuild mutable pipeline components from new configuration.
