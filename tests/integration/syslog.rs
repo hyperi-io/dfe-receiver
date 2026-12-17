@@ -795,3 +795,70 @@ async fn an_idle_syslog_tcp_connection_is_closed() {
     );
     syslog.shutdown.cancel();
 }
+
+/// With `syslog.message_xml` on, a message that is XML lands its document beside
+/// `message` over UDP and TCP. A message that is not XML, or that the reader
+/// refuses, lands as before, and with the option off none gains the field.
+#[tokio::test]
+async fn message_xml_lands_beside_message_when_on_and_never_when_off() {
+    use tokio::io::AsyncWriteExt;
+
+    const HEAD: &str = "<14>1 2026-03-03T10:30:00Z host app 1 ID - ";
+    let xml = r#"<event id="7"><a>1</a></event>"#;
+    let messages = [
+        xml,
+        "<event><a>2</a></event>",
+        "plain text",
+        "<event><a>3</event>",
+    ];
+    for on in [true, false] {
+        let (loader_endpoint, loader) = crate::common::grpc_destination().await;
+        let mut config = test_config();
+        config.loader.transport = "grpc".to_string();
+        config.loader.grpc_endpoint = Some(loader_endpoint);
+        config.routing.dlq.enabled = false;
+        config.syslog.message_xml = on;
+        let syslog = start_syslog_handler(config).await;
+
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut tcp = tokio::net::TcpStream::connect(syslog.tcp).await.unwrap();
+        for (i, message) in messages.iter().enumerate() {
+            let line = format!("{HEAD}{message}");
+            if i % 2 == 0 {
+                udp.send_to(line.as_bytes(), syslog.udp).await.unwrap();
+            } else {
+                tcp.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            }
+        }
+        tcp.flush().await.unwrap();
+
+        let records = receive_records(&loader, messages.len(), Duration::from_secs(10)).await;
+        drop(tcp);
+        syslog.shutdown.cancel();
+
+        assert_eq!(
+            records.len(),
+            messages.len(),
+            "on={on}: every message lands"
+        );
+        for message in messages {
+            let record = records
+                .iter()
+                .find(|r| r["message"] == message)
+                .unwrap_or_else(|| panic!("on={on}: no record for {message:?} in {records:?}"));
+            let document = record.get("message_xml");
+            match (on, message) {
+                (true, m) if m == xml => {
+                    let d = document.unwrap_or_else(|| panic!("no document: {record}"));
+                    assert_eq!(d["@id"], "7", "{record}");
+                    assert_eq!(d["a"], serde_json::json!(["1"]), "{record}");
+                }
+                (true, "<event><a>2</a></event>") => {
+                    let d = document.unwrap_or_else(|| panic!("no document: {record}"));
+                    assert_eq!(d["a"], serde_json::json!(["2"]), "{record}");
+                }
+                _ => assert!(document.is_none(), "on={on}: {record}"),
+            }
+        }
+    }
+}

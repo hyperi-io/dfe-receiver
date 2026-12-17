@@ -58,6 +58,8 @@ scalo = { version = ">=2.14.74, <3", features = [
     "grippo-framing",
     # grippo's syslog tables name a GELF level's severity.
     "grippo-format-syslog",
+    # grippo's XML reader turns an XML /ingest body and a syslog XML message into JSON.
+    "grippo-xml",
 ] }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
@@ -176,7 +178,7 @@ scalo = { version = ">=2.14.74, <3", features = [
 # Instruction counts for benches/instr only. Its perf mode runs on Linux alone.
 # A git rev with no version, so cargo publish drops it. It re-exports gungraun.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-grippo-bench-harness = { git = "https://github.com/hyperi-io/grippo-rs.git", rev = "ca0733a79446f6e6bde67acd52b285a6a492dca3" }
+bench-harness = { git = "https://github.com/hyperi-io/bench-harness-rs", rev = "ae9001d8d898c4831ba697e2e6f2ecf3556c0035" }
 
 [features]
 default = ["otlp"]
@@ -236,6 +238,12 @@ name = "instr"
 path = "benches/instr/main.rs"
 harness = false
 required-features = ["jemalloc", "bench-internals"]
+
+# The instr bench's committed digests against its fixtures. Linux only, like the harness.
+[[test]]
+name = "instr_digests"
+path = "tests/instr_digests.rs"
+required-features = ["bench-internals"]
 
 [[bin]]
 name = "pgo-driver"

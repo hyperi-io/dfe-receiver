@@ -33,6 +33,7 @@ Application-level hardening, and cost-conscious fronting on Kubernetes and AWS.
 | Header auth | HTTP ingest, HEC and remote write, against `accepted_headers` (or the legacy `header_name`). An unknown `*.auth.mode`, or an accepted header listed with no values, stops startup | `server.auth.mode: header` |
 | Credential-less listeners | Refuse to start without client certificates required or the opt-out | `*.accept_unauthenticated` |
 | JSON validation | Global, always on: a body that is not JSON is refused with a 400 | Not configurable |
+| XML bodies | Read only when the `Content-Type` is an XML type, never sniffed. A `<!DOCTYPE>` is refused outright so no entity expands, and element depth, attributes per element, the bytes of one record (`server.max_body_size`) and 100,000 records per request are capped. The reader is fed 16 KiB at a time, so a body of empty elements stops at the record cap. A refusal is a 400, counted on `receiver_parse_failures_total` | `server.xml.max_depth` |
 | Required field check | Global | `validation.required_fields` |
 | Dead-letter queue | Global | `routing.dlq` |
 | Memory pressure backpressure | 503 / `UNAVAILABLE` on HTTP and gRPC ingest | `DFE_RECEIVER_MEMORY_PRESSURE_THRESHOLD`, `self_regulation.*` (`buffer.*` bounds the destination queues and nothing else) |
