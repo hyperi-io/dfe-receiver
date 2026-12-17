@@ -1,6 +1,6 @@
 // Project:   dfe-receiver
 // File:      src/server/ip_filter.rs
-// Purpose:   IP allowlist/denylist on a CIDR trie, checked as connections are accepted
+// Purpose:   IP allowlist/denylist on a CIDR set, checked as connections are accepted
 // Language:  Rust
 //
 // License:   BUSL-1.1
@@ -9,14 +9,15 @@
 //! IP-based connection filtering, run by each accept loop before any protocol work.
 //!
 //! Supports allowlist (only listed CIDRs pass) and denylist (listed CIDRs
-//! blocked) modes. Uses a prefix trie for O(prefix-length) lookup per connection.
+//! blocked) modes. The CIDRs compile to one sorted range list, so a lookup is
+//! one binary search per connection.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use ipnet::IpNet;
-use ipnet_trie::IpnetTrie;
+use scalo::grippo::ip::{Families, IpSet};
 use scalo::logger::log_debounced;
 use tracing::{error, info};
 
@@ -36,26 +37,27 @@ pub struct IpFilter {
 
 enum IpFilterInner {
     Disabled,
-    Allowlist(IpnetTrie<()>),
-    Denylist(IpnetTrie<()>),
+    Allowlist(IpSet),
+    Denylist(IpSet),
     /// A configuration that did not parse: nothing is admitted.
     DenyAll,
 }
 
-/// Parse `cidrs` into a trie, refusing the first entry that is not a CIDR.
+/// Parse `cidrs` into a set, refusing the first entry that is not a CIDR.
 ///
 /// An IPv4-mapped IPv6 CIDR (`::ffff:10.0.0.0/104`) is stored as the IPv4 CIDR
-/// it maps, since a peer is looked up by its canonical address.
-pub(crate) fn parse_cidrs(cidrs: &[String]) -> Result<IpnetTrie<()>, String> {
-    let mut trie = IpnetTrie::new();
+/// it maps, since a peer is looked up by its canonical address. The families
+/// stay apart, so `::/0` holds no IPv4 peer.
+pub(crate) fn parse_cidrs(cidrs: &[String]) -> Result<IpSet, String> {
+    let mut nets: Vec<String> = Vec::with_capacity(cidrs.len());
     for cidr in cidrs {
-        let net = cidr
+        let net: IpNet = cidr
             .trim()
-            .parse::<IpNet>()
+            .parse()
             .map_err(|e| format!("'{cidr}' is not a CIDR ({e})"))?;
-        trie.insert(canonical(net), ());
+        nets.push(canonical(net).to_string());
     }
-    Ok(trie)
+    IpSet::with_families(&nets, Families::Apart).map_err(|e| format!("CIDR list: {e}"))
 }
 
 /// `net` as an IPv4 CIDR when it lies wholly inside `::ffff:0:0/96`.
@@ -148,14 +150,8 @@ impl IpFilter {
     pub fn is_allowed(&self, ip: IpAddr) -> bool {
         match self.inner.as_ref() {
             IpFilterInner::Disabled => true,
-            IpFilterInner::Allowlist(trie) => {
-                let net = IpNet::from(ip.to_canonical());
-                trie.longest_match(&net).is_some()
-            }
-            IpFilterInner::Denylist(trie) => {
-                let net = IpNet::from(ip.to_canonical());
-                trie.longest_match(&net).is_none()
-            }
+            IpFilterInner::Allowlist(set) => set.contains(ip.to_canonical()),
+            IpFilterInner::Denylist(set) => !set.contains(ip.to_canonical()),
             IpFilterInner::DenyAll => false,
         }
     }
@@ -219,6 +215,21 @@ mod tests {
                 assert_eq!(deny.is_allowed(peer), !listed, "denylist {cidr} {peer}");
                 assert_eq!(allow.is_allowed(peer), listed, "allowlist {cidr} {peer}");
             }
+        }
+    }
+
+    /// `::/0` lists every IPv6 peer and no IPv4 one, dual-stack mapped peers included.
+    #[test]
+    fn an_ipv6_cidr_holds_no_ipv4_peer() {
+        let deny = make_filter("denylist", &["::/0"]);
+        for (peer, listed) in [
+            ("2001:db8::1", true),
+            ("::1", true),
+            ("10.0.0.1", false),
+            ("::ffff:10.0.0.1", false),
+        ] {
+            let peer: IpAddr = peer.parse().unwrap();
+            assert_eq!(deny.is_allowed(peer), !listed, "{peer}");
         }
     }
 

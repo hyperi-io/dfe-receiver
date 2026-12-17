@@ -20,8 +20,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::HeaderMap;
 use axum::middleware::Next;
 use axum::response::Response;
-use ipnet::IpNet;
-use ipnet_trie::IpnetTrie;
+use scalo::grippo::ip::IpSet;
 use tower_governor::GovernorError;
 use tower_governor::key_extractor::KeyExtractor;
 
@@ -34,7 +33,7 @@ pub struct ClientIp(pub IpAddr);
 
 /// The proxies whose forwarding headers are believed.
 #[derive(Clone, Default)]
-pub struct TrustedProxies(Option<Arc<IpnetTrie<()>>>);
+pub struct TrustedProxies(Option<Arc<IpSet>>);
 
 impl TrustedProxies {
     /// Parse `cidrs`, refusing the first entry that is not a CIDR.
@@ -42,17 +41,16 @@ impl TrustedProxies {
         if cidrs.is_empty() {
             return Ok(Self(None));
         }
-        let trie = crate::server::ip_filter::parse_cidrs(cidrs)?;
-        Ok(Self(Some(Arc::new(trie))))
+        let set = crate::server::ip_filter::parse_cidrs(cidrs)?;
+        Ok(Self(Some(Arc::new(set))))
     }
 
     /// Whether `ip` is a trusted proxy, an IPv4-mapped IPv6 address matching
     /// as its IPv4 address.
     fn contains(&self, ip: IpAddr) -> bool {
-        self.0.as_ref().is_some_and(|trie| {
-            trie.longest_match(&IpNet::from(ip.to_canonical()))
-                .is_some()
-        })
+        self.0
+            .as_ref()
+            .is_some_and(|set| set.contains(ip.to_canonical()))
     }
 
     /// The client behind a connection from `peer`.

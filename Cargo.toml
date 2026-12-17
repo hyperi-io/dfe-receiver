@@ -69,6 +69,8 @@ scalo = { version = ">=2.14.81, <3", features = [
     "grippo-format-leef",
     "grippo-format-xml",
     "grippo-record",
+    # IpSet: the IP filter and trusted proxy CIDR lists.
+    "grippo-field",
 ] }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
@@ -109,7 +111,6 @@ tokio-rustls = "0.26.6"
 tower_governor = { version = "0.8", features = ["axum"] }
 
 ipnet = "2.12.3"
-ipnet-trie = "0.3.1"
 
 # Token hashing and webhook HMAC on the provider rustls and tonic already use.
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
