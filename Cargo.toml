@@ -173,7 +173,7 @@ rdkafka = { version = ">=0.40.0, <0.41", features = ["cmake-build", "ssl", "sasl
 temp-env = { version = "0.3.6", features = ["async_closure"] }
 pcap-file = ">=3.0.0, <4"
 # The netflow tests build netgauze's chrono timestamps.
-chrono = "0.4.45"
+chrono = "0.4.46"
 sha2 = ">=0.11.3, <0.12"
 # Allocation counts for benches/syslog_allocs.rs only.
 allocation-counter = "0.8.1"
