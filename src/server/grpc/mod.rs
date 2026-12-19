@@ -40,10 +40,10 @@ use tracing::{debug, info, trace};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::metrics::{ConnectionGuard, Metrics};
+use crate::metrics::Metrics;
 use crate::pipeline::{Acks, BatchOutcome, PipelineState};
 use crate::server::auth::{AuthMode, AuthState, grpc_auth_interceptor, principal_or_listener};
-use crate::server::http::{ConnectionLimits, Slot, create_auth_state};
+use crate::server::http::{Accept, Admitted, ConnectionLimits, create_auth_state};
 use crate::server::tls::{Handshake, grpc_options, handshake, load_server_tls};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::Ingest;
@@ -215,8 +215,7 @@ fn push_answer(
 pub(crate) struct CountedConnection<S> {
     stream: S,
     info: TcpConnectInfo,
-    _open: ConnectionGuard,
-    _slot: Slot,
+    _admitted: Admitted,
 }
 
 impl<S> Connected for CountedConnection<S> {
@@ -267,28 +266,29 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountedConnection<S> {
     }
 }
 
-/// `incoming` with each connection counted open on `metrics` under
-/// `transport`, and one past the listener's cap closed as it is accepted.
+/// `incoming` with each connection admitted by `accept` as it is taken: closed
+/// when the IP filter refuses its peer or the listener holds its most, counted
+/// open until it drops otherwise.
+///
+/// The filter runs before the slot is taken and before any TLS handshake, so a
+/// barred peer costs one lookup. A socket already reset has no peer to check
+/// and is dropped.
 pub(crate) fn count_connections(
     incoming: TcpIncoming,
-    metrics: Arc<Metrics>,
-    transport: &'static str,
-    limits: ConnectionLimits,
+    accept: Accept,
 ) -> impl Stream<Item = io::Result<CountedConnection<TcpStream>>> {
-    tokio_stream::StreamExt::filter_map(incoming, move |conn| match conn {
-        Ok(stream) => {
-            let Some(slot) = limits.slot() else {
-                metrics.inc_connection_closed(transport, "over_limit");
-                return None;
-            };
-            Some(Ok(CountedConnection {
-                info: stream.connect_info(),
-                stream,
-                _open: metrics.open_connection(transport),
-                _slot: slot,
-            }))
-        }
-        Err(e) => Some(Err(e)),
+    tokio_stream::StreamExt::filter_map(incoming, move |conn| {
+        let stream = match conn {
+            Ok(stream) => stream,
+            Err(e) => return Some(Err(e)),
+        };
+        let info = stream.connect_info();
+        let admitted = accept.admit(info.remote_addr()?)?;
+        Some(Ok(CountedConnection {
+            stream,
+            info,
+            _admitted: admitted,
+        }))
     })
 }
 
@@ -348,16 +348,14 @@ impl CountedConnection<TcpStream> {
         let Self {
             stream,
             info,
-            _open: open,
-            _slot: slot,
+            _admitted: admitted,
         } = self;
         let peer = info.remote_addr()?;
         let stream = handshake(tls, stream, peer, metrics).await?;
         Some(CountedConnection {
             stream,
             info,
-            _open: open,
-            _slot: slot,
+            _admitted: admitted,
         })
     }
 }
@@ -554,10 +552,10 @@ async fn serve(
 
     let tls = load_server_tls(&config.grpc.tls, &config.server.connections, grpc_options()).await?;
 
-    let limits = ConnectionLimits::new(&config.server.connections);
+    let accept = Accept::new(&config.server, metrics.clone(), TRANSPORT);
     let mut builder = tonic_limits(
         tonic::transport::Server::builder(),
-        &limits,
+        &accept.limits,
         request_timeout,
     )
     .layer(count_oversize(metrics.clone(), TRANSPORT));
@@ -585,7 +583,7 @@ async fn serve(
 
     info!(addr = %addr, tls = tls.is_some(), "gRPC server listening");
 
-    let connections = count_connections(incoming, metrics.clone(), TRANSPORT, limits);
+    let connections = count_connections(incoming, accept);
     let served = match tls {
         Some(tls) => {
             router

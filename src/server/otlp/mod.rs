@@ -46,7 +46,6 @@ use crate::server::content_encoding;
 use crate::server::grpc::{
     count_connections, count_oversize, count_unsupported_encoding, handshake_connections,
 };
-use crate::server::http::ConnectionLimits;
 use crate::server::http::{Accept, create_auth_state};
 use crate::server::tls::{Handshake, grpc_options, load_server_tls};
 use crate::server::traits::{BoundAddr, Listeners, ProtocolHandler};
@@ -383,10 +382,10 @@ async fn run_grpc_server(
         );
     }
 
-    let limits = ConnectionLimits::new(&pipeline_server.connections);
+    let accept = Accept::new(&pipeline_server, metrics.clone(), TRANSPORT);
     let mut builder = crate::server::grpc::tonic_limits(
         tonic::transport::Server::builder(),
-        &limits,
+        &accept.limits,
         request_timeout,
     )
     .layer(count_oversize(metrics.clone(), TRANSPORT))
@@ -434,7 +433,7 @@ async fn run_grpc_server(
 
     info!(addr = %addr, mode = ?mode, tls = tls.is_some(), "OTLP gRPC server listening");
 
-    let connections = count_connections(incoming, metrics.clone(), TRANSPORT, limits);
+    let connections = count_connections(incoming, accept);
     let served = match tls {
         Some(tls) => {
             router
@@ -495,8 +494,8 @@ async fn run_http_server(
     let mode = OtlpMode::from_str(&config.mode);
 
     // `server.ip_filter` and `server.rate_limit` govern the ingest surface, not
-    // one port of it. The gRPC endpoint on 4317 gets neither: tonic owns its
-    // accept loop, so there is no place to run either control there.
+    // one port of it. The gRPC endpoint on 4317 takes the filter in its accept
+    // stream and no rate limit: there is no HTTP layer there to count.
     let server = pipeline.config().server;
 
     let state = OtlpHttpState {

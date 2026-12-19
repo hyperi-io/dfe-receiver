@@ -30,6 +30,7 @@ use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
 use dfe_receiver::server::fluent::FluentHandler;
 use dfe_receiver::server::gelf::GelfHandler;
+use dfe_receiver::server::grpc::GrpcVectorHandler;
 use dfe_receiver::server::lumberjack::LumberjackHandler;
 #[cfg(feature = "otlp")]
 use dfe_receiver::server::otlp::OtlpHandler;
@@ -532,6 +533,193 @@ async fn an_allowlist_admits_only_the_sources_it_names() {
         "a peer outside the allowlist must be dropped"
     );
     shutdown.cancel();
+}
+
+// ---------------------------------------------------------------------------
+// gRPC listeners
+// ---------------------------------------------------------------------------
+
+/// A gRPC listener, with how it is configured, built and called.
+#[derive(Clone, Copy)]
+enum GrpcPort {
+    Vector,
+    #[cfg(feature = "otlp")]
+    Otlp,
+}
+
+impl GrpcPort {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Vector => "gRPC (Vector)",
+            #[cfg(feature = "otlp")]
+            Self::Otlp => "OTLP gRPC",
+        }
+    }
+
+    fn configure(self, config: &mut Config) {
+        match self {
+            Self::Vector => {
+                config.grpc.enabled = true;
+                config.grpc.bind_address = "127.0.0.1:0".to_string();
+                config.grpc.auth.mode = "none".to_string();
+            }
+            #[cfg(feature = "otlp")]
+            Self::Otlp => configure_otlp(config),
+        }
+    }
+
+    /// A handler over `config` reporting to `metrics`, and the address cell of
+    /// its gRPC listener.
+    fn build(
+        self,
+        config: &Config,
+        pipeline: Arc<PipelineState>,
+        metrics: Arc<Metrics>,
+    ) -> (Box<dyn ProtocolHandler>, BoundAddr) {
+        match self {
+            Self::Vector => {
+                let handler = GrpcVectorHandler::new(config.clone(), pipeline, metrics);
+                let bound = handler.bound_addr();
+                (Box::new(handler), bound)
+            }
+            #[cfg(feature = "otlp")]
+            Self::Otlp => {
+                let handler = OtlpHandler::new(config.otlp.clone(), pipeline, metrics);
+                let bound = handler.grpc_bound_addr();
+                (Box::new(handler), bound)
+            }
+        }
+    }
+
+    /// One RPC the listener answers when it admits the caller, `Err` with the
+    /// failure when the call does not complete.
+    async fn call(self, addr: SocketAddr) -> Result<(), String> {
+        match self {
+            Self::Vector => vector_health_check(addr).await,
+            #[cfg(feature = "otlp")]
+            Self::Otlp => otlp_empty_export(addr).await,
+        }
+    }
+}
+
+async fn vector_health_check(addr: SocketAddr) -> Result<(), String> {
+    use dfe_receiver::server::grpc::pb::vector::{HealthCheckRequest, HealthCheckResponse};
+
+    let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut client = tonic::client::Grpc::new(channel);
+    client.ready().await.map_err(|e| e.to_string())?;
+    let codec = tonic_prost::ProstCodec::<HealthCheckRequest, HealthCheckResponse>::default();
+    let path = http::uri::PathAndQuery::from_static("/vector.Vector/HealthCheck");
+    client
+        .unary(tonic::Request::new(HealthCheckRequest {}), path, codec)
+        .await
+        .map(|_| ())
+        .map_err(|status| status.to_string())
+}
+
+#[cfg(feature = "otlp")]
+async fn otlp_empty_export(addr: SocketAddr) -> Result<(), String> {
+    use dfe_receiver::server::otlp::pb::collector::logs::v1::ExportLogsServiceRequest;
+    use dfe_receiver::server::otlp::pb::collector::logs::v1::logs_service_client::LogsServiceClient;
+
+    let mut client = LogsServiceClient::connect(format!("http://{addr}"))
+        .await
+        .map_err(|e| e.to_string())?;
+    client
+        .export(ExportLogsServiceRequest::default())
+        .await
+        .map(|_| ())
+        .map_err(|status| status.to_string())
+}
+
+/// One filter setting, and whether the loopback test client passes it.
+struct FilterCase {
+    name: &'static str,
+    apply: fn(&mut Config),
+    admitted: bool,
+}
+
+const FILTER_CASES: [FilterCase; 4] = [
+    FilterCase {
+        name: "no filter",
+        apply: |_| {},
+        admitted: true,
+    },
+    FilterCase {
+        name: "a denylist naming the peer",
+        apply: deny_loopback,
+        admitted: false,
+    },
+    FilterCase {
+        name: "an allowlist naming the peer",
+        apply: |config| allow_only(config, "127.0.0.0/8"),
+        admitted: true,
+    },
+    FilterCase {
+        name: "an allowlist not naming the peer",
+        apply: |config| allow_only(config, "10.0.0.0/8"),
+        admitted: false,
+    },
+];
+
+/// A gRPC listener answers a call from an admitted peer and closes on a barred
+/// one, counting each refusal.
+///
+/// The admitted cases prove the listener answers, so a barred case is a
+/// refusal and not a listener that never started.
+async fn grpc_honours_the_shared_ip_filter(port: GrpcPort) {
+    for FilterCase {
+        name: case,
+        apply,
+        admitted,
+    } in FILTER_CASES
+    {
+        let mut config = base_config();
+        port.configure(&mut config);
+        apply(&mut config);
+
+        let metrics = Arc::new(Metrics::default());
+        let pipeline = pipeline_for(&config).await;
+        let (handler, bound) = port.build(&config, pipeline, metrics.clone());
+        let (shutdown, addr) = spawn(handler, bound).await;
+        let answer = tokio::time::timeout(Duration::from_secs(5), port.call(addr))
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{} with {case}: the call neither completed nor failed",
+                    port.name()
+                )
+            });
+        shutdown.cancel();
+
+        assert_eq!(
+            answer.is_ok(),
+            admitted,
+            "{} with {case}: the call returned {answer:?}",
+            port.name()
+        );
+        assert_eq!(
+            metrics.get_ip_filter_rejected_total() > 0,
+            !admitted,
+            "{} with {case}: receiver_ip_filter_rejected_total counts a refusal exactly when the peer is barred",
+            port.name()
+        );
+    }
+}
+
+#[tokio::test]
+async fn grpc_applies_the_configured_ip_filter() {
+    grpc_honours_the_shared_ip_filter(GrpcPort::Vector).await;
+}
+
+#[cfg(feature = "otlp")]
+#[tokio::test]
+async fn otlp_grpc_applies_the_configured_ip_filter() {
+    grpc_honours_the_shared_ip_filter(GrpcPort::Otlp).await;
 }
 
 /// Start a syslog handler on `config` and wait for its UDP listener to bind.

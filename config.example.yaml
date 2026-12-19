@@ -44,9 +44,8 @@ server:
   # the rate the listener answers 429 and the others keep serving.
   #
   # It cannot apply to the raw TCP/UDP listeners (syslog, lumberjack, fluent,
-  # gelf): there is no HTTP request there to count. Nor to the gRPC ports, where
-  # tonic owns the accept loop. flow.rate_limit below is the per-source packet
-  # limit for flow.
+  # gelf): there is no HTTP request there to count. Nor to the gRPC ports.
+  # flow.rate_limit below is the per-source packet limit for flow.
   #
   # requests_per_second is a RATE, not an interval: the limiter replenishes one
   # request of the quota every 1/requests_per_second of a second. At 100 that is
@@ -78,18 +77,16 @@ server:
   #
   # Runs in the accept loop, before the TLS handshake and before any protocol
   # work, on every listener the receiver owns an accept loop for: /ingest, the
-  # webhook intake, splunk_hec, prometheus_rw, OTLP HTTP, lumberjack, fluent,
-  # gelf, and syslog (per connection on TCP and TLS, per datagram on UDP).
-  #
-  # It does NOT reach the gRPC ports (grpc, and OTLP on 4317): tonic owns those
-  # accept loops, so close them with auth.mode: bearer, or mtls with
-  # tls.client_auth: required. flow has its own optional flow.ip_filter.
+  # webhook intake, splunk_hec, prometheus_rw, OTLP HTTP, the gRPC ports (grpc,
+  # and OTLP on 4317), lumberjack, fluent, gelf, and syslog (per connection on
+  # TCP and TLS, per datagram on UDP). flow has its own optional flow.ip_filter.
   #
   # UPGRADE: that list used to be /ingest and the webhook intake alone. ONE
   # filter now governs every listener, so an allowlist written for the /ingest
   # senders also decides which sources syslog, lumberjack, fluent, gelf,
-  # splunk_hec, prometheus_rw and OTLP HTTP are accepted from. Widen cidrs to
-  # cover every sender, or those events are dropped in the accept loop.
+  # splunk_hec, prometheus_rw, OTLP HTTP and the gRPC ports are accepted from.
+  # Widen cidrs to cover every sender, or those events are dropped in the
+  # accept loop.
   #
   # Startup is refused for an unknown mode, an entry in cidrs that is not a
   # CIDR, or an allowlist with no cidrs -- none of them filters what it reads as
@@ -156,9 +153,9 @@ grpc:
     # key_secret: "vault:secret/tls:key"
     # refresh_interval_secs: 60         # Re-read interval for cert, key and CA. Unset: scalo's default
 
-  # server.ip_filter and server.rate_limit do NOT reach this port: tonic owns
-  # the accept loop, so there is nowhere to reject a connection before it is
-  # served. Close it with auth below, or at the network edge.
+  # server.ip_filter runs in this port's accept loop, before the TLS handshake.
+  # server.rate_limit does NOT reach it: there is no HTTP layer here to count.
+  # Close it with auth below, or at the network edge.
   #
   # gRPC auth. none, bearer, or mtls -- and mtls only alongside tls.enabled:
   # true and tls.client_auth: required, since it is the handshake that does the
