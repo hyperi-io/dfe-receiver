@@ -33,10 +33,15 @@ impl Drop for ServerProcess {
     }
 }
 
+/// How many times the receiver is started when another process takes its metrics port first.
+const START_ATTEMPTS: u32 = 3;
+
 /// Take a port from the OS, then release it for the receiver's metrics server.
 ///
 /// scalo's service runtime binds `--metrics-addr` itself and reports no bound
-/// address, so this listener cannot be given port 0 and read back.
+/// address, so this listener cannot be given port 0 and read back. Another
+/// process can take the port before the receiver binds it, so a start that
+/// fails with `Address already in use` is tried again on a fresh port.
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.local_addr().unwrap().port()
@@ -52,6 +57,21 @@ fn free_port() -> u16 {
 /// never appears.
 #[tokio::test]
 async fn orchestrator_runs_while_the_listeners_serve() {
+    let mut attempt = 1;
+    loop {
+        match run_receiver_and_read_metrics().await {
+            Ok(()) => return,
+            Err(e) if attempt < START_ATTEMPTS && e.contains("Address already in use") => {
+                attempt += 1;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Start the binary on a fresh metrics port and wait for the orchestrator's
+/// gauge on `/metrics`.
+async fn run_receiver_and_read_metrics() -> Result<(), String> {
     let metrics_port = free_port();
 
     let dir = tempfile::tempdir().unwrap();
@@ -98,13 +118,13 @@ dlq:
     while Instant::now() < deadline {
         if let Some(status) = guard.0.try_wait().unwrap() {
             let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-            panic!("receiver exited early with {status}:\n{log}");
+            return Err(format!("receiver exited early with {status}:\n{log}"));
         }
 
         if let Ok(response) = reqwest::get(&url).await {
             body = response.text().await.unwrap_or_default();
             if body.contains("receiver_events_per_second") {
-                return;
+                return Ok(());
             }
         }
 
@@ -112,9 +132,9 @@ dlq:
     }
 
     let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-    panic!(
+    Err(format!(
         "receiver_events_per_second absent from /metrics after 30s while the \
          listeners were serving, so the orchestrator never started.\n\
          --- /metrics ---\n{body}\n--- stderr ---\n{log}"
-    );
+    ))
 }

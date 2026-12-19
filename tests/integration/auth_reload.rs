@@ -296,6 +296,8 @@ const REFUSED_RELOAD_WINDOW: Duration = Duration::from_secs(1);
 /// turned away, because the running handshake checks no certificate.
 #[tokio::test]
 async fn a_reload_into_mtls_over_plaintext_keeps_the_current_auth() {
+    // Only the otlp build adds listeners, so without it `mut` is unused.
+    #[cfg_attr(not(feature = "otlp"), allow(unused_mut))]
     let mut listeners = vec![
         Listener::Http,
         Listener::SplunkHec,

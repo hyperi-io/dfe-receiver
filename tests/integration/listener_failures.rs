@@ -41,7 +41,7 @@ use scalo::transport::AcknowledgementsConfig;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::common::peers::{Cases, free_addr, free_port};
+use crate::common::peers::{Cases, START_ATTEMPTS, free_addr, free_port};
 use crate::common::{ClosedPort, HeldUdpPort};
 
 /// How long a handler gets to report that a listener could not bind.
@@ -649,9 +649,17 @@ kafka:
     )
 }
 
+/// How long one probe may wait for an answer.
+const PROBE_DEADLINE: Duration = Duration::from_secs(5);
+
 /// The status and body a probe path answers, or None while nothing is listening.
 async fn probe_body(url: &str) -> Option<(u16, String)> {
-    let response = reqwest::get(url).await.ok()?;
+    // A port some other process holds can accept and never answer, and the row must go on to see that.
+    let client = reqwest::Client::builder()
+        .timeout(PROBE_DEADLINE)
+        .build()
+        .ok()?;
+    let response = client.get(url).send().await.ok()?;
     let status = response.status().as_u16();
     Some((status, response.text().await.unwrap_or_default()))
 }
@@ -689,30 +697,67 @@ impl Held {
     }
 }
 
-/// Run the binary on one row and check what a kubelet and an operator see.
+/// Whether the receiver's `log` shows a bind failure the row did not ask for.
+///
+/// `free_port` only finds a port nothing holds at that moment, so another
+/// process can take one before the receiver binds it. The only bind failure a
+/// row expects is the held listener's own `Protocol handler failed` line, so any
+/// other `Address already in use` means a port was lost to someone else.
+fn lost_a_port(log: &str, held: Option<Held>) -> bool {
+    log.lines()
+        .filter(|line| line.contains("Address already in use"))
+        .any(|line| {
+            !held.is_some_and(|victim| {
+                line.contains("Protocol handler failed") && line.contains(victim.listener())
+            })
+        })
+}
+
+/// Run the binary on one row, again on fresh ports when another process took
+/// one first, up to [`START_ATTEMPTS`] times.
+async fn run_readiness_row(held: Option<Held>) -> Result<(), String> {
+    let mut attempt = 1;
+    loop {
+        let held_port = match held {
+            Some(_) => Some(ClosedPort::loopback().map_err(|e| format!("hold a TCP port: {e}"))?),
+            None => None,
+        };
+        let pick = |which: Held| match (&held_port, held) {
+            (Some(port), Some(victim)) if victim == which => port.addr(),
+            _ => free_addr(),
+        };
+        let ports = RunPorts {
+            ingest: free_addr(),
+            fluent: pick(Held::Fluent),
+            gelf: pick(Held::Gelf),
+            syslog_tcp: pick(Held::SyslogTcp),
+        };
+        let dir = tempfile::tempdir().map_err(|e| format!("temp dir: {e}"))?;
+        let (mut receiver, base, log_path) = spawn_receiver(dir.path(), &ports);
+        let outcome = check_readiness_row(held, &ports, &mut receiver, &base, &log_path).await;
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if outcome.is_err() && attempt < START_ATTEMPTS && lost_a_port(&log, held) {
+            attempt += 1;
+            continue;
+        }
+        return outcome;
+    }
+}
+
+/// Check what a kubelet and an operator see from the binary started on one row.
 ///
 /// With a listener held the row waits for the failure to be logged, then expects
 /// both `/readyz` endpoints to answer 503 with the ingest port naming the
 /// handler and nothing else, the log holding the listener and the bind error,
 /// the process live, and every other handler's port still accepting. With nothing held it expects both `/readyz` endpoints to answer 200.
-async fn run_readiness_row(held: Option<Held>) -> Result<(), String> {
-    let held_port = match held {
-        Some(_) => Some(ClosedPort::loopback().map_err(|e| format!("hold a TCP port: {e}"))?),
-        None => None,
-    };
-    let pick = |which: Held| match (&held_port, held) {
-        (Some(port), Some(victim)) if victim == which => port.addr(),
-        _ => free_addr(),
-    };
-    let ports = RunPorts {
-        ingest: free_addr(),
-        fluent: pick(Held::Fluent),
-        gelf: pick(Held::Gelf),
-        syslog_tcp: pick(Held::SyslogTcp),
-    };
-    let dir = tempfile::tempdir().map_err(|e| format!("temp dir: {e}"))?;
-    let (mut receiver, base, log_path) = spawn_receiver(dir.path(), &ports);
-    let log = || std::fs::read_to_string(&log_path).unwrap_or_default();
+async fn check_readiness_row(
+    held: Option<Held>,
+    ports: &RunPorts,
+    receiver: &mut ServerProcess,
+    base: &str,
+    log_path: &std::path::Path,
+) -> Result<(), String> {
+    let log = || std::fs::read_to_string(log_path).unwrap_or_default();
     let readyz = format!("{base}/readyz");
     let ingest_readyz = format!("http://{}/readyz", ports.ingest);
 
@@ -853,6 +898,36 @@ async fn readiness_names_the_listener_that_cannot_bind() {
         });
     }
     cases.finish(String::new);
+}
+
+/// A row starts over on a bind failure it did not ask for, and not on the one it did.
+#[test]
+fn a_port_lost_to_another_process_is_told_from_the_one_a_row_holds() {
+    let metrics = "fatal: metrics server could not start on 127.0.0.1:30768: failed to start \
+                   metrics server: Address already in use (os error 98)";
+    let gelf = r#"ERROR Protocol handler failed handler="gelf" error=server error: failed to bind GELF TCP listener: Address already in use (os error 98)"#;
+    let fluent = r#"ERROR Protocol handler failed handler="fluent-forward" error=server error: failed to bind Fluent Forward listener: Address already in use (os error 98)"#;
+    for (case, log, held, lost) in [
+        ("metrics port, nothing held", metrics, None, true),
+        (
+            "metrics port, a listener held",
+            metrics,
+            Some(Held::Fluent),
+            true,
+        ),
+        ("a listener nothing holds", gelf, None, true),
+        ("a bystander listener", gelf, Some(Held::Fluent), true),
+        ("the held listener", fluent, Some(Held::Fluent), false),
+        (
+            "both",
+            &format!("{fluent}\n{gelf}"),
+            Some(Held::Fluent),
+            true,
+        ),
+        ("no bind failure", "INFO started", Some(Held::Fluent), false),
+    ] {
+        assert_eq!(lost_a_port(log, held), lost, "{case}");
+    }
 }
 
 // ---------------------------------------------------------------------------
