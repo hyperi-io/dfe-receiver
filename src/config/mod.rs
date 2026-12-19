@@ -1081,9 +1081,6 @@ impl ApplyFlatEnv for Config {
         if let Some(v) = flat_env::flat_env_parsed::<usize>(prefix, "FLOW_RECV_BUFFER_BYTES") {
             self.flow.recv_buffer_bytes = v;
         }
-        if let Some(v) = flat_env::flat_env_parsed::<usize>(prefix, "FLOW_CHANNEL_CAPACITY") {
-            self.flow.channel_capacity = v;
-        }
         if let Some(v) = flat_env::flat_env_bool(prefix, "FLOW_NETFLOW_ENABLED") {
             self.flow.netflow.enabled = v;
         }

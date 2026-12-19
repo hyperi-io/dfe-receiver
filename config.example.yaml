@@ -687,7 +687,6 @@ flow:
   # retention is now a raw_capture override, and composes with either mode.
   # raw_capture:
   #   enabled: true
-  channel_capacity: 4096
   recv_buffer_bytes: 8388608  # 8 MiB SO_RCVBUF
   # ip_filter: see IpFilterConfig docs above
   rate_limit:
