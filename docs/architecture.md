@@ -17,6 +17,8 @@ config:
     htmlLabels: true
   elk:
     preset: modelOrder
+    nodePlacementStrategy: BRANDES_KOEPF
+    nodePlacementAlignment: BALANCED
   themeVariables:
     fontSize: 15px
     lineColor: "#64748B"
@@ -40,6 +42,7 @@ config:
     .labelBkg{background:transparent!important}
     span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
     span.edgeLabel p{background:transparent!important}
+    span.edgeLabel:empty{display:none}
     .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
     .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
     .icon-shape p{background:transparent!important;color:#0F172A}
@@ -58,25 +61,19 @@ flowchart TB
     agents("<b>Agents</b><br/><span>Filebeat, OTel, rsyslog</span>")
     products("<b>Products</b><br/><span>push webhooks</span>")
     subgraph receiver["dfe-receiver"]
-        direction TB
-        subgraph TAKE["Take in"]
-            direction LR
-            handlers("<b>Protocol handlers</b><br/><span>framing into JSON</span>")
-            webhook("<b>Webhook intake</b><br/><span>per-caller auth and filter</span>")
-            handlers ~~~ webhook
-        end
-        subgraph PROC["Every record"]
-            direction LR
-            validate("<b>Validate</b><br/><span>shape and required fields</span>")
-            route("<b>Route and stamp</b><br/><span>topic, _source, _org_id</span>")
-            delivery("<b>Delivery</b><br/><span>sinks, buffer, answers</span>")
-            validate --> route --> delivery
-        end
-        TAKE --> PROC
+        direction LR
+        handlers("<b>Protocol handlers</b><br/><span>framing into JSON</span>")
+        webhook("<b>Webhook intake</b><br/><span>per-caller auth and filter</span>")
+        validate("<b>Validate</b><br/><span>shape and required fields</span>")
+        route("<b>Route and stamp</b><br/><span>topic, _source, _org_id</span>")
+        delivery("<b>Delivery</b><br/><span>sinks, buffer, answers</span>")
+        handlers --> validate
+        webhook --> validate
+        validate --> route --> delivery
     end
-    kafka[("<b>Kafka topics</b>")]
+    kafka("<b>Kafka topics</b><br/><span>default transport</span>")
     grpc("<b>gRPC destinations</b><br/><span>loader, transforms, archiver</span>")
-    dlq[("<b>DLQ</b><br/><span>dead-letter queue</span>")]
+    dlq("<b>DLQ</b><br/><span>dead-letter queue</span>")
     agents -->|events| receiver
     products -->|webhooks| receiver
     receiver -->|records| kafka
@@ -86,20 +83,20 @@ flowchart TB
   class handlers,webhook,validate,route,delivery part
   class kafka,dlq bus
   class grpc load
-  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
-  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
-  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
-  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
-  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
-  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
-  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
-  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
-  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
-  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
-  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style receiver fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style TAKE fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  style PROC fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:begin
+    classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
+    classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
+    classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
+    classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
+    classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
+    classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
+    classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
+    classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
+    classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
+    classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
+    classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
+    style receiver fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
+    %% merrow:end
 ```
 
 *Figure 1. L3 Components -- Receiver. Agents and Products are outside DFE.* Up: [L2 Services -- DFE deployment](https://github.com/hyperi-io/dfe-infra/blob/main/docs/architecture.md). Down: [L4 Detail -- Protocol handlers](protocol-handlers.md), [L4 Detail -- Webhook intake](webhook-setup.md), [L4 Detail -- Delivery](delivery.md).
