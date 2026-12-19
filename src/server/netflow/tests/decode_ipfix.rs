@@ -28,22 +28,15 @@ use tokio_util::codec::{Decoder, Encoder};
 
 const TEMPLATE_ID: u16 = 400;
 
-fn build_ipfix_template_and_data() -> (Vec<u8>, Vec<u8>) {
+/// Build a (template_bytes, data_bytes) pair of one record in `layout`.
+fn build_ipfix_pair(layout: Box<[FieldSpecifier]>, record: Box<[ie::Field]>) -> (Vec<u8>, Vec<u8>) {
     let template = IpfixPacket::new(
         Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
         1000,
         42,
         Box::new([IpfixSet::Template(Box::new([TemplateRecord::new(
             TEMPLATE_ID,
-            Box::new([
-                FieldSpecifier::new(ie::IE::sourceIPv4Address, 4).unwrap(),
-                FieldSpecifier::new(ie::IE::destinationIPv4Address, 4).unwrap(),
-                FieldSpecifier::new(ie::IE::sourceTransportPort, 2).unwrap(),
-                FieldSpecifier::new(ie::IE::destinationTransportPort, 2).unwrap(),
-                FieldSpecifier::new(ie::IE::protocolIdentifier, 1).unwrap(),
-                FieldSpecifier::new(ie::IE::octetDeltaCount, 8).unwrap(),
-                FieldSpecifier::new(ie::IE::packetDeltaCount, 8).unwrap(),
-            ]),
+            layout,
         )]))]),
     );
 
@@ -53,18 +46,7 @@ fn build_ipfix_template_and_data() -> (Vec<u8>, Vec<u8>) {
         42,
         Box::new([IpfixSet::Data {
             id: DataSetId::new(TEMPLATE_ID).unwrap(),
-            records: Box::new([DataRecord::new(
-                Box::new([]),
-                Box::new([
-                    ie::Field::sourceIPv4Address(Ipv4Addr::new(192, 0, 2, 100)),
-                    ie::Field::destinationIPv4Address(Ipv4Addr::new(203, 0, 113, 50)),
-                    ie::Field::sourceTransportPort(45_678),
-                    ie::Field::destinationTransportPort(443),
-                    ie::Field::protocolIdentifier(ie::protocolIdentifier::TCP),
-                    ie::Field::octetDeltaCount(8192),
-                    ie::Field::packetDeltaCount(12),
-                ]),
-            )]),
+            records: Box::new([DataRecord::new(Box::new([]), record)]),
         }]),
     );
 
@@ -84,6 +66,29 @@ fn build_ipfix_template_and_data() -> (Vec<u8>, Vec<u8>) {
         .encode(FlowInfo::IPFIX(data), &mut data_buf)
         .expect("encode data");
     (tpl_buf.to_vec(), data_buf.to_vec())
+}
+
+fn build_ipfix_template_and_data() -> (Vec<u8>, Vec<u8>) {
+    build_ipfix_pair(
+        Box::new([
+            FieldSpecifier::new(ie::IE::sourceIPv4Address, 4).unwrap(),
+            FieldSpecifier::new(ie::IE::destinationIPv4Address, 4).unwrap(),
+            FieldSpecifier::new(ie::IE::sourceTransportPort, 2).unwrap(),
+            FieldSpecifier::new(ie::IE::destinationTransportPort, 2).unwrap(),
+            FieldSpecifier::new(ie::IE::protocolIdentifier, 1).unwrap(),
+            FieldSpecifier::new(ie::IE::octetDeltaCount, 8).unwrap(),
+            FieldSpecifier::new(ie::IE::packetDeltaCount, 8).unwrap(),
+        ]),
+        Box::new([
+            ie::Field::sourceIPv4Address(Ipv4Addr::new(192, 0, 2, 100)),
+            ie::Field::destinationIPv4Address(Ipv4Addr::new(203, 0, 113, 50)),
+            ie::Field::sourceTransportPort(45_678),
+            ie::Field::destinationTransportPort(443),
+            ie::Field::protocolIdentifier(ie::protocolIdentifier::TCP),
+            ie::Field::octetDeltaCount(8192),
+            ie::Field::packetDeltaCount(12),
+        ]),
+    )
 }
 
 #[test]
@@ -159,4 +164,37 @@ fn an_ipfix_record_builds_no_verbatim_form_with_raw_capture_off() {
         .expect("ipfix data decode");
     assert_eq!(decoded.records[0].raw_json, "");
     assert!(decoded.records[0].fields.src_ip.is_some());
+}
+
+/// An IPFIX header carries no uptime, so a `flowStartSysUpTime` reading has no
+/// wall-clock anchor: the two times stay unset and the duration is the readings'
+/// difference.
+#[test]
+fn ipfix_sysuptime_readings_give_a_duration_and_no_times() {
+    let (tpl, data) = build_ipfix_pair(
+        Box::new([
+            FieldSpecifier::new(ie::IE::flowStartSysUpTime, 4).unwrap(),
+            FieldSpecifier::new(ie::IE::flowEndSysUpTime, 4).unwrap(),
+        ]),
+        Box::new([
+            ie::Field::flowStartSysUpTime(45_000),
+            ie::Field::flowEndSysUpTime(45_500),
+        ]),
+    );
+    let mut dec = NetflowDecoder::new(
+        1000,
+        10_000,
+        crate::server::flow::metrics::mock::flow_metrics_for_test(),
+    );
+    let exporter: IpAddr = "198.51.100.5".parse().unwrap();
+    dec.decode(&tpl, exporter, ProtocolKind::Ipfix)
+        .expect("template decode");
+    let decoded = dec
+        .decode(&data, exporter, ProtocolKind::Ipfix)
+        .expect("data decode");
+
+    let fields = &decoded.records[0].fields;
+    assert_eq!(fields.t_flow_start, None);
+    assert_eq!(fields.t_flow_end, None);
+    assert_eq!(fields.duration_ms, Some(500));
 }

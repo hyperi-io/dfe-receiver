@@ -112,5 +112,5 @@ Limits:
 
 - NetFlow v7, a Cisco variant for early-2000s Catalyst switches, is refused as a parse error, counted on `transport_decode_err_total{transport="netflow", reason="parse_err"}`.
 - Template misses count as parse errors, so `transport_decode_err_total{reason="template_miss"}` stays 0.
-- A v9 or IPFIX sysUpTime field gives `t_flow_start` and `t_flow_end` as relative `sysup:<ms>` strings, because the anchor is not resolved. An absolute millisecond field gives RFC 3339.
+- NetFlow v5 `First` and `Last` and v9 `flowStartSysUpTime` and `flowEndSysUpTime` are uptime readings. They resolve to RFC 3339 in UTC against the export header's uptime and unix time, and `duration_ms` is their difference. An IPFIX header carries no uptime, so IPFIX sysUpTime fields give `duration_ms` and leave `t_flow_start` and `t_flow_end` unset.
 - The Linux listener drains up to 256 datagrams per readiness wake with `try_recv_from`, one syscall each, with no `recvmmsg` batching.

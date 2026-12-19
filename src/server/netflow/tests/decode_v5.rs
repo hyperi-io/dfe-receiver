@@ -110,8 +110,73 @@ fn v5_canonical_render_contains_known_fields() {
     assert_eq!(parsed["src_as"], 64500);
     assert_eq!(parsed["dst_as"], 64501);
     assert_eq!(parsed["ip_version"], 4);
+    assert_eq!(parsed["t_flow_start"], "2023-11-14T22:13:19.500Z");
+    assert_eq!(parsed["t_flow_end"], "2023-11-14T22:13:19.800Z");
+    assert_eq!(parsed["duration_ms"], 300);
     // next_hop was 0.0.0.0 (unspecified) -- canonical mapping skips it.
     assert!(parsed.get("next_hop").map_or(true, Value::is_null));
+}
+
+/// The fixture with its header clocks and the record's flow times replaced.
+fn v5_with_times(
+    sys_uptime: u32,
+    export_secs: u32,
+    residual_nanos: u32,
+    first: u32,
+    last: u32,
+) -> Vec<u8> {
+    let mut pkt = build_v5_packet_with_one_flow();
+    pkt[4..8].copy_from_slice(&sys_uptime.to_be_bytes());
+    pkt[8..12].copy_from_slice(&export_secs.to_be_bytes());
+    pkt[12..16].copy_from_slice(&residual_nanos.to_be_bytes());
+    pkt[48..52].copy_from_slice(&first.to_be_bytes());
+    pkt[52..56].copy_from_slice(&last.to_be_bytes());
+    pkt
+}
+
+/// `First` and `Last` are the exporter's uptime in milliseconds when the flow
+/// started and ended. The header holds the uptime and the wall clock of one
+/// instant, so each reading lands that long before the export time.
+#[test]
+fn v5_flow_times_resolve_against_the_export_header() {
+    // The fixture exports at 2023-11-14T22:13:20Z with an uptime of 1000 ms.
+    let cases = [
+        (
+            "the fixture",
+            build_v5_packet_with_one_flow(),
+            ("2023-11-14T22:13:19.500Z", "2023-11-14T22:13:19.800Z", 300),
+        ),
+        (
+            "residual nanoseconds count to the millisecond",
+            v5_with_times(1000, 1_700_000_000, 250_900_000, 500, 800),
+            ("2023-11-14T22:13:19.750Z", "2023-11-14T22:13:20.050Z", 300),
+        ),
+        (
+            "residual nanoseconds past a second are not a time",
+            v5_with_times(1000, 1_700_000_000, 4_000_000_000, 500, 800),
+            ("2023-11-14T22:13:19.500Z", "2023-11-14T22:13:19.800Z", 300),
+        ),
+        (
+            "an uptime counter that wrapped between First and the header",
+            v5_with_times(100, 1_700_000_000, 0, 4_294_967_000, 50),
+            ("2023-11-14T22:13:19.604Z", "2023-11-14T22:13:19.950Z", 346),
+        ),
+    ];
+
+    for (case, pkt, (start, end, duration_ms)) in cases {
+        let mut dec = NetflowDecoder::new(
+            1000,
+            10_000,
+            crate::server::flow::metrics::mock::flow_metrics_for_test(),
+        );
+        let decoded = dec
+            .decode(&pkt, "127.0.0.1".parse().unwrap(), ProtocolKind::NetflowV5)
+            .expect("v5 decode succeeds");
+        let fields = &decoded.records[0].fields;
+        assert_eq!(fields.t_flow_start.as_deref(), Some(start), "{case}");
+        assert_eq!(fields.t_flow_end.as_deref(), Some(end), "{case}");
+        assert_eq!(fields.duration_ms, Some(duration_ms), "{case}");
+    }
 }
 
 #[test]
