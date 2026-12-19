@@ -16,7 +16,6 @@
 
 use bench_harness::Arm;
 
-use crate::sinks;
 use crate::w1::{Expect, Step, build, copy_step, route_step, split_step};
 
 /// N: the batches each arm counts.
@@ -72,7 +71,8 @@ mod tests {
     /// A fixture change moves an arm's bytes, and the failure names the digest to commit.
     #[test]
     fn each_arms_digest_is_one_steps_bytes_from_the_fixtures() {
-        use super::{ARMS, sinks};
+        use super::ARMS;
+        use crate::sinks;
 
         // A unit test has no config() to hand the counted process its fixtures.
         let corpus = concat!(env!("CARGO_MANIFEST_DIR"), "/benches/instr/fixtures");
