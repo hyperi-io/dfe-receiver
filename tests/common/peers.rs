@@ -78,16 +78,17 @@ const EXEC_DEADLINE: Duration = Duration::from_secs(90);
 const RECEIVER_START_DEADLINE: Duration = Duration::from_secs(60);
 
 /// How many times a receiver start is tried when a reserved port was taken first.
-const START_ATTEMPTS: u32 = 3;
+pub const START_ATTEMPTS: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // Ports
 // ---------------------------------------------------------------------------
 
-/// First port of the range the receiver binary's ports come from, below the kernel's ephemeral range.
+/// First port of the range the receiver binary's ports come from. Linux's default ephemeral range starts at
+/// 32768, above it, but a host can widen that range, as the build host does.
 const PORT_BASE: u32 = 20_000;
 
-/// Ports each test process draws from, and how many such windows fit between [`PORT_BASE`] and the ephemeral range.
+/// Ports each test process draws from, and how many such windows fit between [`PORT_BASE`] and 32768.
 const PORT_WINDOW: u32 = 50;
 const PORT_WINDOWS: u32 = 255;
 
@@ -96,13 +97,20 @@ static PORTS_TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 
 /// A loopback port nothing is bound to at the moment of the call.
 ///
-/// The receiver binary binds its own listeners, so the port has to be named in
-/// its config before it starts. nextest runs tests as concurrent processes, and
-/// two of them asking the kernel for a free port can be given the same one. Each
-/// process therefore draws from a window picked by its pid, and falls back to the
-/// kernel's choice only once the window is used up. Two pids that share a window
-/// differ by a multiple of [`PORT_WINDOWS`], so the walk starts at an offset taken
-/// from the quotient and the pair do not draw the same port first.
+/// This is not a reservation. The receiver binary binds its own listeners, so
+/// the port has to be named in its config before it starts, and another process
+/// can take it in between. The window below sits inside the ephemeral range of
+/// the build host (10240 to 65535), so any outgoing connection can hold one of
+/// these ports as its source port. A caller that starts the binary on the port
+/// therefore starts again on a fresh one when the start fails with `Address
+/// already in use`, up to [`START_ATTEMPTS`] times.
+///
+/// nextest runs tests as concurrent processes, and two of them asking the kernel
+/// for a free port can be given the same one. Each process therefore draws from a
+/// window picked by its pid, and falls back to the kernel's choice only once the
+/// window is used up. Two pids that share a window differ by a multiple of
+/// [`PORT_WINDOWS`], so the walk starts at an offset taken from the quotient and
+/// the pair do not draw the same port first.
 ///
 /// # Panics
 ///
