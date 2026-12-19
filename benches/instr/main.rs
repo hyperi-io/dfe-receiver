@@ -6,7 +6,7 @@
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! W1 is an HTTP NDJSON body and W2 a syslog TCP stream, each taken through
+//! W1 is an HTTP NDJSON body, W2 a syslog TCP stream and W3 a body of relayed records that clash with the receiver's header fields, each taken through
 //! the receiver one stage further an arm. Gungraun counts each arm's N
 //! iterations in perf direct mode, and bench-harness keeps setup and
 //! teardown outside the count:
@@ -30,6 +30,8 @@ mod sinks;
 mod w1;
 #[cfg(target_os = "linux")]
 mod w2;
+#[cfg(target_os = "linux")]
+mod w3;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -39,7 +41,7 @@ mod linux {
     use bench_harness::{Allocator, Case, Done, case, gungraun, run, teardown};
     use gungraun::{LibraryBenchmarkConfig, library_benchmark, library_benchmark_group};
 
-    use crate::{w1, w2};
+    use crate::{w1, w2, w3};
 
     /// The allocator this bench links, as the release build links it.
     const ALLOCATOR: Allocator = if cfg!(feature = "jemalloc") {
@@ -59,6 +61,7 @@ mod linux {
         let workloads = [
             ("W1", "w1_http", w1::arms()),
             ("W2", "w2_syslog", w2::arms()),
+            ("W3", "w3_relayed", w3::arms()),
         ];
         bench_harness::config(ALLOCATOR, MODULE, &workloads, Path::new(CHECKOUT))
     }
@@ -69,6 +72,10 @@ mod linux {
 
     fn setup_w2(name: &str) -> Case {
         case("W2", &w2::arms(), name)
+    }
+
+    fn setup_w3(name: &str) -> Case {
+        case("W3", &w3::arms(), name)
     }
 
     #[library_benchmark(setup = setup_w1, teardown = teardown)]
@@ -93,7 +100,15 @@ mod linux {
         black_box(run(arm))
     }
 
-    library_benchmark_group!(name = instr, benchmarks = [w1_http, w2_syslog]);
+    #[library_benchmark(setup = setup_w3, teardown = teardown)]
+    #[bench::control_copy_batch_b100("control_copy_batch_b100")]
+    #[bench::split_batch_b100("split_batch_b100")]
+    #[bench::route_batch_b100("route_batch_b100")]
+    fn w3_relayed(arm: Case) -> Done {
+        black_box(run(arm))
+    }
+
+    library_benchmark_group!(name = instr, benchmarks = [w1_http, w2_syslog, w3_relayed]);
 }
 
 #[cfg(target_os = "linux")]

@@ -83,6 +83,16 @@ The pipeline arm runs as W1's does and checks its count alone, but syslog answer
 
 W2 path files: `src/server/syslog/framing.rs`, `src/server/frame_scan.rs`, `src/server/syslog/mod.rs` (the text decode), `src/server/syslog/convert.rs`, `src/server/time_text.rs`, `src/server/raw_capture.rs`, and W1's `src/validation/`, `src/routing/`, `src/tenancy.rs`, `src/pipeline/` and `src/metrics/mod.rs`.
 
+W3 is one HTTP POST body of B = 100 records dfe-fetcher relayed, cycled from 4 (`benches/instr/fixtures/w3/events.ndjson`). Each holds a `_timestamp_received`, a `_source` or an `_org_id` of its own, so the header write replaces it and parks the sender's value. One takes the byte swap and three the parse fallback, which `receiver_header_replaced_total{path}` counts.
+
+| Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint | Standing | Cold | Runs |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `control_copy_batch_b100` | A copy of each record, the drift check no receiver change touches | control | 20,000 | 100 | batch | - | - | - | - | none | no | none |
+| `split_batch_b100` | The NDJSON split, one payload a record | ndjson | 20,000 | 100 | batch | - | - | - | - | none | no | none |
+| `route_batch_b100` | The strips, the rules, the org clamp and the header fields, the sender's values replaced | ndjson, relayed, replaced | 20,000 | 100 | batch | - | - | - | - | none | no | none |
+
+W3 runs W1's stages on other records, so its path files are W1's, and `src/routing/header.rs` (`Header::write`, `swap` and `rewrite`) is the code it exists for. The rows have no counts yet, as no quiet-host `table` run has read them.
+
 ## The build
 
 hyperi-ci builds the binary at an optimisation tier set by the release channel, with no opt-in. The rules are in hyperi-ci's [docs/runtime/pgo-bolt.md](https://github.com/hyperi-io/hyperi-ci/blob/main/docs/runtime/pgo-bolt.md).
