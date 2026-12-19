@@ -116,10 +116,9 @@ impl FlowHandler {
         FlowListenerConfig {
             enabled: self.cfg.enabled,
             bind_address: self.cfg.bind_address,
-            // The listener reads neither `ports` nor `channel_capacity`.
+            // The listener reads no `ports`.
             ports: self.cfg.ports.clone(),
             output: self.cfg.output.clone(),
-            channel_capacity: self.cfg.channel_capacity,
             recv_buffer_bytes: self.cfg.recv_buffer_bytes,
             ip_filter: self.cfg.ip_filter.clone(),
             rate_limit: self.cfg.rate_limit.clone(),

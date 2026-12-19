@@ -193,9 +193,6 @@ pub struct FlowConfig {
     #[serde(default)]
     pub output: FlowOutputConfig,
 
-    #[serde(default = "default_channel_capacity")]
-    pub channel_capacity: usize,
-
     #[serde(default = "default_recv_buffer_bytes")]
     pub recv_buffer_bytes: usize,
 
@@ -229,10 +226,6 @@ fn default_ports() -> Vec<u16> {
     vec![2055, 4739, 6343]
 }
 
-fn default_channel_capacity() -> usize {
-    4096
-}
-
 fn default_recv_buffer_bytes() -> usize {
     8 * 1024 * 1024
 }
@@ -244,7 +237,6 @@ impl Default for FlowConfig {
             bind_address: default_bind(),
             ports: default_ports(),
             output: FlowOutputConfig::default(),
-            channel_capacity: default_channel_capacity(),
             recv_buffer_bytes: default_recv_buffer_bytes(),
             ip_filter: None,
             rate_limit: RateLimitConfig::default(),
@@ -271,8 +263,6 @@ pub struct FlowListenerConfig {
     pub ports: Vec<u16>,
     #[serde(default)]
     pub output: FlowOutputConfig,
-    #[serde(default = "default_channel_capacity")]
-    pub channel_capacity: usize,
     #[serde(default = "default_recv_buffer_bytes")]
     pub recv_buffer_bytes: usize,
     pub ip_filter: Option<IpFilterConfig>,

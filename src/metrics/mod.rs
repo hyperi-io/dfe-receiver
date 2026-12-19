@@ -563,21 +563,13 @@ impl Metrics {
         self.messages_dlq.load(Ordering::Relaxed)
     }
 
-    /// Increment spilled messages counter.
-    #[inline]
-    pub fn add_messages_spilled(&self, count: u64) {
-        self.messages_spilled.fetch_add(count, Ordering::Relaxed);
-    }
-
-    /// Increment drained messages counter.
-    #[inline]
-    pub fn add_messages_drained(&self, count: u64) {
-        self.messages_drained.fetch_add(count, Ordering::Relaxed);
-    }
-
     /// Publish the destination buffers' running totals: records held back from
     /// their sink, and records sent on from the hold since.
+    ///
+    /// The `spill` scaling component reads them back as the records still held.
     pub fn set_buffered_totals(&self, spilled: u64, drained: u64) {
+        self.messages_spilled.store(spilled, Ordering::Relaxed);
+        self.messages_drained.store(drained, Ordering::Relaxed);
         metrics::counter!("receiver_messages_spilled_total").absolute(spilled);
         metrics::counter!("receiver_messages_drained_total").absolute(drained);
     }
@@ -910,18 +902,6 @@ impl Metrics {
         self.batch_queue_bytes.load(Ordering::Relaxed)
     }
 
-    /// Get spilled messages counter.
-    #[inline]
-    pub fn get_messages_spilled(&self) -> u64 {
-        self.messages_spilled.load(Ordering::Relaxed)
-    }
-
-    /// Get drained messages counter.
-    #[inline]
-    pub fn get_messages_drained(&self) -> u64 {
-        self.messages_drained.load(Ordering::Relaxed)
-    }
-
     /// Get active connections count.
     #[inline]
     pub fn get_active_connections(&self) -> u64 {
@@ -993,6 +973,9 @@ impl Metrics {
     // ======================================================================
 
     /// Set circuit breaker state. 0=Closed, 1=Open, 2=HalfOpen.
+    ///
+    /// Called every second with the breaker's current state, so a transition
+    /// is counted only when the state differs from the last one reported.
     #[inline]
     pub fn set_circuit_state(&self, state: crate::buffer::CircuitState, failures: u32) {
         let (code, state_str) = match state {
@@ -1000,12 +983,14 @@ impl Metrics {
             crate::buffer::CircuitState::Open => (1, "open"),
             crate::buffer::CircuitState::HalfOpen => (2, "half_open"),
         };
-        self.circuit_state.store(code, Ordering::Relaxed);
+        let previous = self.circuit_state.swap(code, Ordering::Relaxed);
         self.circuit_consecutive_failures
             .store(u64::from(failures), Ordering::Relaxed);
         if let Some(ref cb) = self.cb_group {
             cb.set_state("kafka", code);
-            cb.record_transition("kafka", state_str);
+            if previous != code {
+                cb.record_transition("kafka", state_str);
+            }
         }
     }
 
@@ -1053,10 +1038,11 @@ impl Metrics {
             "connections",
             self.active_connections.load(Ordering::Relaxed) as f64,
         );
-        self.scaling.set_component(
-            "spill",
-            self.messages_spilled.load(Ordering::Relaxed) as f64,
-        );
+        let held_back = self
+            .messages_spilled
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.messages_drained.load(Ordering::Relaxed));
+        self.scaling.set_component("spill", held_back as f64);
 
         let mem_used = self.memory_used_bytes.load(Ordering::Relaxed);
         let mem_limit = self.memory_limit_bytes.load(Ordering::Relaxed);
@@ -1081,6 +1067,17 @@ impl Metrics {
     /// Delegates to the `ScalingPressure` engine from scalo.
     pub fn scaling_pressure(&self) -> f64 {
         self.scaling.calculate()
+    }
+
+    /// What the scaling engine holds for the component `name`.
+    #[cfg(test)]
+    pub(crate) fn scaling_component(&self, name: &str) -> Option<f64> {
+        self.scaling
+            .snapshot()
+            .components
+            .iter()
+            .find(|component| component.name == name)
+            .map(|component| component.raw_value)
     }
 }
 
@@ -1758,6 +1755,49 @@ mod tests {
         assert_eq!(totals.total("receiver_messages_drained_total"), 4);
     }
 
+    /// The pipeline reports the breaker's state every second, so only a state
+    /// that differs from the last one is a transition.
+    #[test]
+    fn only_a_changed_circuit_state_counts_as_a_transition() {
+        use crate::buffer::CircuitState::{Closed, HalfOpen, Open};
+
+        let manager = MetricsManager::with_config(scalo::metrics::MetricsConfig::offline(""));
+        let totals = CounterTotals::default();
+        metrics::with_local_recorder(&totals, || {
+            let metrics = Metrics::register_on(
+                Arc::new(crate::config::ScalingConfig::default().build_pressure()),
+                &manager,
+            );
+            // The breaker starts closed: the first Closed is no change.
+            for state in [Closed, Closed, Open, Open, Open, HalfOpen, Closed, Closed] {
+                metrics.set_circuit_state(state, 0);
+            }
+        });
+
+        assert_eq!(
+            totals.total("circuit_breaker_transitions_total"),
+            3,
+            "closed to open, open to half open, half open to closed"
+        );
+    }
+
+    /// The `spill` scaling component is the records the buffers hold back that
+    /// have not been sent on, and it falls as they drain.
+    #[test]
+    fn held_back_records_feed_the_spill_component() {
+        let metrics = Metrics::default();
+
+        for (spilled, drained, held) in [(1500, 500, 1000.0), (1500, 1500, 0.0), (10, 20, 0.0)] {
+            metrics.set_buffered_totals(spilled, drained);
+            metrics.update_scaling();
+            assert_eq!(
+                metrics.scaling_component("spill"),
+                Some(held),
+                "{spilled} spilled, {drained} drained"
+            );
+        }
+    }
+
     #[test]
     fn test_metrics_counters() {
         let metrics = Metrics::default();
@@ -1821,17 +1861,6 @@ mod tests {
         let metric = metrics.scaling_pressure();
         // Memory gate fires at 100% -> returns 100.0
         assert!(metric <= 100.0);
-    }
-
-    #[test]
-    fn test_spill_metrics() {
-        let metrics = Metrics::default();
-
-        metrics.add_messages_spilled(10);
-        metrics.add_messages_drained(5);
-
-        assert_eq!(metrics.get_messages_spilled(), 10);
-        assert_eq!(metrics.get_messages_drained(), 5);
     }
 
     #[test]

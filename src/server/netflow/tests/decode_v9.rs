@@ -27,9 +27,11 @@ use tokio_util::codec::{Decoder, Encoder};
 
 const TEMPLATE_ID: u16 = 307;
 
-/// Build a (template_bytes, data_bytes) pair for a simple 4-field v9 flow:
-/// src/dst IPv4, octets, packets.
-fn build_v9_template_and_data() -> (Vec<u8>, Vec<u8>) {
+/// Build a (template_bytes, data_bytes) pair of one record in `layout`.
+///
+/// The data packet's header says the exporter has been up 45_647 ms at
+/// 2026-01-01T00:00:01Z.
+fn build_v9_pair(layout: Box<[FieldSpecifier]>, record: Box<[ie::Field]>) -> (Vec<u8>, Vec<u8>) {
     let template = NetFlowV9Packet::new(
         45_646,
         Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
@@ -37,13 +39,7 @@ fn build_v9_template_and_data() -> (Vec<u8>, Vec<u8>) {
         0,
         Box::new([NfSet::Template(Box::new([TemplateRecord::new(
             TEMPLATE_ID,
-            Box::new([
-                FieldSpecifier::new(ie::IE::sourceIPv4Address, 4).unwrap(),
-                FieldSpecifier::new(ie::IE::destinationIPv4Address, 4).unwrap(),
-                FieldSpecifier::new(ie::IE::protocolIdentifier, 1).unwrap(),
-                FieldSpecifier::new(ie::IE::octetDeltaCount, 4).unwrap(),
-                FieldSpecifier::new(ie::IE::packetDeltaCount, 4).unwrap(),
-            ]),
+            layout,
         )]))]),
     );
 
@@ -54,16 +50,7 @@ fn build_v9_template_and_data() -> (Vec<u8>, Vec<u8>) {
         0,
         Box::new([NfSet::Data {
             id: DataSetId::new(TEMPLATE_ID).unwrap(),
-            records: Box::new([DataRecord::new(
-                Box::new([]),
-                Box::new([
-                    ie::Field::sourceIPv4Address(Ipv4Addr::new(10, 0, 0, 1)),
-                    ie::Field::destinationIPv4Address(Ipv4Addr::new(10, 0, 0, 2)),
-                    ie::Field::protocolIdentifier(ie::protocolIdentifier::TCP),
-                    ie::Field::octetDeltaCount(1500),
-                    ie::Field::packetDeltaCount(5),
-                ]),
-            )]),
+            records: Box::new([DataRecord::new(Box::new([]), record)]),
         }]),
     );
 
@@ -86,6 +73,26 @@ fn build_v9_template_and_data() -> (Vec<u8>, Vec<u8>) {
         .encode(FlowInfo::NetFlowV9(data), &mut data_buf)
         .expect("encode data");
     (tpl_buf.to_vec(), data_buf.to_vec())
+}
+
+/// A simple v9 flow: src/dst IPv4, protocol, octets, packets.
+fn build_v9_template_and_data() -> (Vec<u8>, Vec<u8>) {
+    build_v9_pair(
+        Box::new([
+            FieldSpecifier::new(ie::IE::sourceIPv4Address, 4).unwrap(),
+            FieldSpecifier::new(ie::IE::destinationIPv4Address, 4).unwrap(),
+            FieldSpecifier::new(ie::IE::protocolIdentifier, 1).unwrap(),
+            FieldSpecifier::new(ie::IE::octetDeltaCount, 4).unwrap(),
+            FieldSpecifier::new(ie::IE::packetDeltaCount, 4).unwrap(),
+        ]),
+        Box::new([
+            ie::Field::sourceIPv4Address(Ipv4Addr::new(10, 0, 0, 1)),
+            ie::Field::destinationIPv4Address(Ipv4Addr::new(10, 0, 0, 2)),
+            ie::Field::protocolIdentifier(ie::protocolIdentifier::TCP),
+            ie::Field::octetDeltaCount(1500),
+            ie::Field::packetDeltaCount(5),
+        ]),
+    )
 }
 
 #[test]
@@ -157,4 +164,66 @@ fn v9_record_kind_defaults_to_flow() {
         .decode(&data, exporter, ProtocolKind::NetflowV9)
         .expect("data decode");
     assert_eq!(NetflowDecoder::record_kind(&decoded.records[0]), "flow");
+}
+
+/// `flowStartSysUpTime` and `flowEndSysUpTime` are uptime readings. The v9
+/// header holds the uptime and the wall clock of one instant, so each reading
+/// lands that long before the export time. A reading with no partner gives
+/// its own time and no duration.
+#[test]
+fn v9_sysuptime_flow_times_resolve_against_the_export_header() {
+    // Both readings are before the header's 45_647 ms at 2026-01-01T00:00:01Z.
+    let cases = [
+        (
+            Some(45_000),
+            Some(45_500),
+            (
+                Some("2026-01-01T00:00:00.353Z"),
+                Some("2026-01-01T00:00:00.853Z"),
+                Some(500),
+            ),
+        ),
+        (
+            Some(45_000),
+            None,
+            (Some("2026-01-01T00:00:00.353Z"), None, None),
+        ),
+        (
+            None,
+            Some(45_500),
+            (None, Some("2026-01-01T00:00:00.853Z"), None),
+        ),
+    ];
+
+    for (start, end, (want_start, want_end, want_duration)) in cases {
+        let mut layout = vec![FieldSpecifier::new(ie::IE::sourceIPv4Address, 4).unwrap()];
+        let mut record = vec![ie::Field::sourceIPv4Address(Ipv4Addr::new(10, 0, 0, 1))];
+        if let Some(ms) = start {
+            layout.push(FieldSpecifier::new(ie::IE::flowStartSysUpTime, 4).unwrap());
+            record.push(ie::Field::flowStartSysUpTime(ms));
+        }
+        if let Some(ms) = end {
+            layout.push(FieldSpecifier::new(ie::IE::flowEndSysUpTime, 4).unwrap());
+            record.push(ie::Field::flowEndSysUpTime(ms));
+        }
+        let (tpl, data) = build_v9_pair(layout.into(), record.into());
+
+        let mut dec = NetflowDecoder::new(
+            1000,
+            10_000,
+            crate::server::flow::metrics::mock::flow_metrics_for_test(),
+        );
+        let exporter: IpAddr = "192.0.2.10".parse().unwrap();
+        dec.decode(&tpl, exporter, ProtocolKind::NetflowV9)
+            .expect("template decode");
+        let decoded = dec
+            .decode(&data, exporter, ProtocolKind::NetflowV9)
+            .expect("data decode");
+
+        let fields = &decoded.records[0].fields;
+        let case = format!("start {start:?}, end {end:?}");
+        assert_eq!(fields.t_flow_start.as_deref(), want_start, "{case}");
+        assert_eq!(fields.t_flow_end.as_deref(), want_end, "{case}");
+        assert_eq!(fields.duration_ms, want_duration, "{case}");
+    }
 }

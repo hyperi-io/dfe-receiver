@@ -27,6 +27,7 @@ use crate::server::flow::dispatch::ProtocolKind;
 use crate::server::flow::metrics::FlowMetrics;
 use crate::server::flow::schema::CanonicalRecord;
 use bytes::BytesMut;
+use jiff::{SignedDuration, Timestamp};
 use netgauze_flow_pkt::codec::{FlowInfoCodec, FlowInfoCodecDecoderError};
 use netgauze_flow_pkt::ie::Field;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -52,6 +53,47 @@ const CISCO_IE_USERNAME: u16 = 40000;
 const CISCO_IE_INGRESS_ACL_ID: u16 = 33000;
 /// Cisco NSEL: NF_F_EGRESS_ACL_ID (12-byte octet array, rendered as hex).
 const CISCO_IE_EGRESS_ACL_ID: u16 = 33001;
+
+/// The two clocks a v5 or v9 export header carries for one instant: the
+/// exporter's uptime in milliseconds and the wall-clock time.
+///
+/// A flow's `First`, `Last`, `flowStartSysUpTime` or `flowEndSysUpTime` is an
+/// uptime reading, so it happened `sys_up_ms - reading` before `export`.
+#[derive(Debug, Clone, Copy)]
+struct UptimeAnchor {
+    sys_up_ms: u32,
+    export: Timestamp,
+}
+
+impl UptimeAnchor {
+    /// The anchor of a v5 header, from its `unix_secs` and `unix_nsecs`. The
+    /// residual nanoseconds are kept to the millisecond the flow times have,
+    /// and dropped when they are not under a second.
+    fn v5(sys_up_ms: u32, export_secs: u32, residual_nanos: u32) -> Option<Self> {
+        let residual_ms = if residual_nanos < 1_000_000_000 {
+            residual_nanos / 1_000_000
+        } else {
+            0
+        };
+        let export =
+            Timestamp::from_millisecond(i64::from(export_secs) * 1000 + i64::from(residual_ms))
+                .ok()?;
+        Some(Self { sys_up_ms, export })
+    }
+
+    /// RFC 3339 time, in UTC to the millisecond, of an uptime reading.
+    ///
+    /// The 32-bit millisecond uptime wraps about every 49.7 days, so the
+    /// reading's age is the difference modulo 2^32.
+    fn rfc3339(self, reading_ms: u32) -> Option<String> {
+        let age_ms = self.sys_up_ms.wrapping_sub(reading_ms);
+        let at = self
+            .export
+            .checked_sub(SignedDuration::from_millis(i64::from(age_ms)))
+            .ok()?;
+        Some(format!("{at:.3}"))
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum NetflowError {
@@ -479,15 +521,16 @@ fn decode_v5(
         )));
     }
 
-    let _sys_uptime = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-    let _unix_secs = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
-    let _unix_nsecs = u32::from_be_bytes([data[12], data[13], data[14], data[15]]);
+    let sys_uptime = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    let export_secs = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+    let residual_nanos = u32::from_be_bytes([data[12], data[13], data[14], data[15]]);
+    let anchor = UptimeAnchor::v5(sys_uptime, export_secs, residual_nanos);
     let flow_sequence = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
 
     let mut records = Vec::with_capacity(count);
     for i in 0..count {
         let off = V5_HEADER_BYTES + i * V5_RECORD_BYTES;
-        let rec = parse_v5_record(&data[off..off + V5_RECORD_BYTES], raw)?;
+        let rec = parse_v5_record(&data[off..off + V5_RECORD_BYTES], anchor, raw)?;
         records.push(rec);
     }
 
@@ -500,7 +543,11 @@ fn decode_v5(
     })
 }
 
-fn parse_v5_record(buf: &[u8], raw: bool) -> Result<NetflowRecord, NetflowError> {
+fn parse_v5_record(
+    buf: &[u8],
+    anchor: Option<UptimeAnchor>,
+    raw: bool,
+) -> Result<NetflowRecord, NetflowError> {
     if buf.len() < V5_RECORD_BYTES {
         return Err(NetflowError::Parse(format!(
             "v5 record short: {} bytes",
@@ -514,7 +561,8 @@ fn parse_v5_record(buf: &[u8], raw: bool) -> Result<NetflowRecord, NetflowError>
     let output = u16::from_be_bytes([buf[14], buf[15]]);
     let pkts = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
     let octets = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
-    // first/last (4 each), src_port/dst_port (2 each)
+    let first = u32::from_be_bytes([buf[24], buf[25], buf[26], buf[27]]);
+    let last = u32::from_be_bytes([buf[28], buf[29], buf[30], buf[31]]);
     let src_port = u16::from_be_bytes([buf[32], buf[33]]);
     let dst_port = u16::from_be_bytes([buf[34], buf[35]]);
     // buf[36] is pad1
@@ -543,6 +591,9 @@ fn parse_v5_record(buf: &[u8], raw: bool) -> Result<NetflowRecord, NetflowError>
         Some(IpAddr::V4(next_hop))
     };
     fields.ip_version = Some(4);
+    fields.t_flow_start = anchor.and_then(|anchor| anchor.rfc3339(first));
+    fields.t_flow_end = anchor.and_then(|anchor| anchor.rfc3339(last));
+    fields.duration_ms = Some(u64::from(last.wrapping_sub(first)));
 
     // v5 has no netgauze object to serialise, so the verbatim form is built
     // from the parsed fields.
@@ -613,6 +664,18 @@ fn decode_v9_or_ipfix(
 
     let observation_domain = flow_info.observation_domain_id();
     let packet_seq = flow_info.sequence_number();
+    // An IPFIX header has an export time and no uptime, so only v9 can anchor one.
+    let anchor = match &flow_info {
+        NetgauzeFlowInfo::NetFlowV9(packet) => {
+            Timestamp::from_second(packet.unix_time().timestamp())
+                .ok()
+                .map(|export| UptimeAnchor {
+                    sys_up_ms: packet.sys_up_time(),
+                    export,
+                })
+        }
+        NetgauzeFlowInfo::IPFIX(_) => None,
+    };
 
     let mut records: Vec<NetflowRecord> = Vec::new();
     for (_set_id, fields) in flow_info.data_record_fields() {
@@ -621,7 +684,7 @@ fn decode_v9_or_ipfix(
         } else {
             String::new()
         };
-        let canonical = map_fields_to_canonical(fields);
+        let canonical = map_fields_to_canonical(fields, anchor);
         records.push(NetflowRecord {
             raw_json,
             fields: canonical,
@@ -643,11 +706,33 @@ fn decode_v9_or_ipfix(
 /// We pattern-match those
 /// by IE number and decode the raw bytes inline. The IANA `firewallEvent` IE
 /// (233) is exposed as a named variant and is mapped on its own arm.
-fn map_fields_to_canonical(fields: &[Field]) -> NetflowFields {
+///
+/// The uptime readings `flowStartSysUpTime` and `flowEndSysUpTime` resolve to
+/// RFC 3339 times against `anchor`. Their difference gives `duration_ms` with
+/// or without one, and the times are left unset without one.
+fn map_fields_to_canonical(fields: &[Field], anchor: Option<UptimeAnchor>) -> NetflowFields {
     let mut out = NetflowFields::new();
+    let (mut start_up, mut end_up) = (None, None);
 
     for field in fields {
-        map_single_field(field, &mut out);
+        match field {
+            Field::flowStartSysUpTime(ms) => start_up = Some(*ms),
+            Field::flowEndSysUpTime(ms) => end_up = Some(*ms),
+            _ => map_single_field(field, &mut out),
+        }
+    }
+
+    // An absolute millisecond time, where the record has one, wins.
+    if let Some(anchor) = anchor {
+        if out.t_flow_start.is_none() {
+            out.t_flow_start = start_up.and_then(|ms| anchor.rfc3339(ms));
+        }
+        if out.t_flow_end.is_none() {
+            out.t_flow_end = end_up.and_then(|ms| anchor.rfc3339(ms));
+        }
+    }
+    if let (Some(start), Some(end)) = (start_up, end_up) {
+        out.duration_ms = Some(u64::from(end.wrapping_sub(start)));
     }
 
     // Derive ip_version from src_ip if not explicitly set elsewhere.
@@ -659,10 +744,8 @@ fn map_fields_to_canonical(fields: &[Field]) -> NetflowFields {
         };
     }
 
-    // Derive duration_ms when both start and end timestamps are present.
-    // We use ms-precision timestamps where available; sysUpTime is a u32
-    // delta against the exporter boot time so a coarse subtract is fine
-    // for the duration field.
+    // Derive duration_ms from absolute start and end timestamps, where the
+    // uptime readings gave none.
     if out.duration_ms.is_none()
         && let (Some(start), Some(end)) = (&out.t_flow_start, &out.t_flow_end)
         && let (Ok(s), Ok(e)) = (
@@ -747,20 +830,6 @@ fn map_single_field(field: &Field, out: &mut NetflowFields) {
         }
         Field::flowEndMilliseconds(dt) => {
             out.t_flow_end = Some(dt.to_rfc3339());
-        }
-        Field::flowStartSysUpTime(ms) | Field::flowEndSysUpTime(ms) => {
-            // SysUpTime IEs are u32 deltas against the exporter's boot
-            // time. Without the option-template "exporterSysUpTime" anchor
-            // we can't render an absolute RFC 3339 timestamp here, so we
-            // contribute to duration_ms via the start/end pair. Stash the
-            // raw delta on the *_sys_up_time-less fields opportunistically:
-            // first writer wins (start) so we can compute end-start.
-            if matches!(field, Field::flowStartSysUpTime(_)) {
-                out.t_flow_start
-                    .get_or_insert_with(|| format!("sysup:{ms}"));
-            } else {
-                out.t_flow_end.get_or_insert_with(|| format!("sysup:{ms}"));
-            }
         }
 
         // ----- NSEL: IANA firewallEvent (IE 233) -----

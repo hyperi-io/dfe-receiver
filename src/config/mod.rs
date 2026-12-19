@@ -1039,19 +1039,6 @@ impl ApplyFlatEnv for Config {
             self.buffer.spillover.path = std::path::PathBuf::from(v);
         }
 
-        // Metrics
-        if let Some(v) = flat_env::flat_env_string(prefix, "METRICS_ADDRESS") {
-            self.metrics.address = v;
-        }
-
-        // Scaling
-        if let Some(v) = flat_env::flat_env_bool(prefix, "SCALING_ENABLED") {
-            self.scaling.enabled = v;
-        }
-        if let Some(v) = flat_env::flat_env_parsed::<f64>(prefix, "SCALING_MEMORY_GATE_THRESHOLD") {
-            self.scaling.memory_gate_threshold = v;
-        }
-
         // Config reload
         if let Some(v) = flat_env::flat_env_parsed::<u64>(prefix, "CONFIG_RELOAD_SECS") {
             self.config_reload_secs = v;
@@ -1080,9 +1067,6 @@ impl ApplyFlatEnv for Config {
         }
         if let Some(v) = flat_env::flat_env_parsed::<usize>(prefix, "FLOW_RECV_BUFFER_BYTES") {
             self.flow.recv_buffer_bytes = v;
-        }
-        if let Some(v) = flat_env::flat_env_parsed::<usize>(prefix, "FLOW_CHANNEL_CAPACITY") {
-            self.flow.channel_capacity = v;
         }
         if let Some(v) = flat_env::flat_env_bool(prefix, "FLOW_NETFLOW_ENABLED") {
             self.flow.netflow.enabled = v;
@@ -5133,12 +5117,27 @@ webhook:
         });
     }
 
+    /// scalo's runtime reads the metrics address and the scaling gate from the
+    /// cascade, never from the receiver's typed config, so a flat name for them
+    /// would set a field nothing reads. Left unread, scalo warns about it.
     #[test]
-    fn test_env_override_metrics_address() {
-        with_env(&[("DFE_RECEIVER_METRICS_ADDRESS", "0.0.0.0:8888")], || {
+    fn flat_env_names_for_cascade_sections_set_nothing() {
+        let env = [
+            ("DFE_RECEIVER_METRICS_ADDRESS", "0.0.0.0:8888"),
+            ("DFE_RECEIVER_SCALING_ENABLED", "false"),
+            ("DFE_RECEIVER_SCALING_MEMORY_GATE_THRESHOLD", "0.5"),
+        ];
+        with_env(&env, || {
             let mut config = Config::default();
             config.apply_flat_env(ENV_PREFIX);
-            assert_eq!(config.metrics.address, "0.0.0.0:8888");
+            let default = Config::default();
+            assert_eq!(config.metrics.address, default.metrics.address);
+            assert_eq!(config.scaling.enabled, default.scaling.enabled);
+            assert!(
+                (config.scaling.memory_gate_threshold - default.scaling.memory_gate_threshold)
+                    .abs()
+                    < f64::EPSILON
+            );
         });
     }
 

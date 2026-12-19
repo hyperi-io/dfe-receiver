@@ -366,7 +366,6 @@ properties:
       output:
         mode: canonical
         max_records_per_packet: 200
-      channel_capacity: 4096
       recv_buffer_bytes: 8388608
       ip_filter: null
       rate_limit:
@@ -2090,11 +2089,6 @@ $defs:
         default:
           mode: canonical
           max_records_per_packet: 200
-      channel_capacity:
-        type: integer
-        format: uint
-        minimum: 0
-        default: 4096
       recv_buffer_bytes:
         type: integer
         format: uint
@@ -2257,11 +2251,6 @@ $defs:
         default:
           mode: canonical
           max_records_per_packet: 200
-      channel_capacity:
-        type: integer
-        format: uint
-        minimum: 0
-        default: 4096
       recv_buffer_bytes:
         type: integer
         format: uint

@@ -208,7 +208,7 @@ pub fn contract() -> DeploymentContract {
 
 /// The config keys the contract advertises as the deployment default. Each
 /// value is read from `Config::default()`, so the two cannot drift.
-const DEFAULT_CONFIG_KEYS: [&str; 47] = [
+const DEFAULT_CONFIG_KEYS: [&str; 46] = [
     "/server/bind_address",
     "/server/max_body_size",
     "/server/request_timeout_ms",
@@ -239,7 +239,6 @@ const DEFAULT_CONFIG_KEYS: [&str; 47] = [
     "/flow/ports",
     "/flow/output/mode",
     "/flow/output/max_records_per_packet",
-    "/flow/channel_capacity",
     "/flow/recv_buffer_bytes",
     "/flow/rate_limit/enabled",
     "/flow/rate_limit/packets_per_second",
