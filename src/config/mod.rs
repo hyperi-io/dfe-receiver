@@ -1312,9 +1312,8 @@ impl Default for ConnectionsConfig {
 /// front the receiver with a proxy listed in `server.trusted_proxies`.
 ///
 /// It cannot apply to the raw TCP and UDP listeners (syslog, Lumberjack, Fluent
-/// Forward, GELF) or to the gRPC ports: there is no HTTP request there to count
-/// and tonic owns its own accept loop. Flow has its own per-source packet limit
-/// under `flow.rate_limit`.
+/// Forward, GELF) or to the gRPC ports: there is no HTTP request there to count.
+/// Flow has its own per-source packet limit under `flow.rate_limit`.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RateLimitConfig {
@@ -1346,19 +1345,15 @@ impl Default for RateLimitConfig {
 ///
 /// Enforced in the accept loop, before the TLS handshake and before any
 /// protocol work: `/ingest`, the webhook intake, Splunk HEC, Prometheus remote
-/// write, OTLP HTTP, syslog (UDP per datagram, TCP and TLS per connection),
-/// Lumberjack, Fluent Forward and GELF.
-///
-/// It does not reach the gRPC ports (`grpc`, and OTLP on 4317): tonic owns
-/// those accept loops, so authenticate them with `auth.mode: bearer`, or
-/// `mtls` with `tls.client_auth: required`. Flow has its own optional
-/// `flow.ip_filter` per listener.
+/// write, OTLP HTTP, the gRPC ports (`grpc`, and OTLP on 4317), syslog (UDP per
+/// datagram, TCP and TLS per connection), Lumberjack, Fluent Forward and GELF.
+/// Flow has its own optional `flow.ip_filter` per listener.
 ///
 /// One filter governs every listener, so an allowlist written for the `/ingest`
 /// senders also decides which sources syslog, Lumberjack, Fluent Forward, GELF,
-/// Splunk HEC, Prometheus remote write and OTLP HTTP are accepted from. Widen
-/// `cidrs` to cover every sender, or those events are dropped in the accept
-/// loop.
+/// Splunk HEC, Prometheus remote write, OTLP HTTP and the gRPC ports are
+/// accepted from. Widen `cidrs` to cover every sender, or those events are
+/// dropped in the accept loop.
 ///
 /// Each refusal counts on `receiver_ip_filter_rejected_total`, labelled with
 /// the listener's transport.

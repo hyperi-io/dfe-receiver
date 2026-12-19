@@ -24,7 +24,7 @@ Application-level hardening, and cost-conscious fronting on Kubernetes and AWS.
 | Concurrency limit | 10,000 in-flight requests default, per HTTP listener. A request past it is answered 503 with `Retry-After` at once, never queued | `server.max_concurrent_requests` |
 | Per-IP rate limiting | GCRA via tower-governor, opt-in, per HTTP listener, keyed on the TCP peer (forwarding headers from `server.trusted_proxies` alone). Clients with a refilled budget are dropped from its key map every 5s | `server.rate_limit.*`, `server.trusted_proxies` |
 | Flow per-source rate limiting | Token bucket per UDP source, opt-in. The bucket map never holds more than `cache_size` (default 4096) sources: a further source past it evicts an idle bucket where one is among the first 32 looked at, else the first, counted on `flow_rate_limit_evicted_total`, so spoofed sources cannot grow it | `flow.rate_limit.*` |
-| IP filter (allowlist/denylist) | CIDR trie, connection-level reject, in every accept loop the receiver runs. The gRPC and OTLP gRPC ports have none: tonic runs their accept loops. An unknown mode, a bad CIDR or an empty allowlist stops startup | `server.ip_filter.*` |
+| IP filter (allowlist/denylist) | CIDR trie, connection-level reject, in every accept loop the receiver runs, the gRPC and OTLP gRPC ports included. An unknown mode, a bad CIDR or an empty allowlist stops startup | `server.ip_filter.*` |
 | 503 backpressure | While the pipeline is not ready, HTTP ingest, HEC, remote write and OTLP HTTP answer an authenticated POST with 503 before reading its body, so an unauthenticated caller never learns readiness. The webhook answers 503 after its signature checks, since the signature covers the body. gRPC answers `UNAVAILABLE`. Syslog TCP and GELF TCP have no acknowledgement, so they hold off reading the next frame until the pipeline is ready. Lumberjack and Fluent Forward with chunk acks read the frame, acknowledge only what was taken and close, so the sender resends the rest | `Retry-After: 5` |
 | TLS termination | Per-protocol. Every TLS listener re-reads its certificate, key and client CA every `refresh_interval_secs`, from a file or a secret reference, and serves a rotated certificate from the next handshake. Every other `tls.*` setting loads once at start, so a change to it is a restart. Every listener defaults to profile `cnsa2`, TLS 1.3 only, and `cnsa2-strict` is the other choice. A listener takes TLS 1.2 senders only through its `tls.exception` with `versions: tls12`, which adds TLS 1.2 with the ECDHE AES-256-GCM-SHA384 suites, is logged at start and can't be set on `cnsa2-strict`. A client certificate must sign with ECDSA P-384 or ML-DSA-87, so an mTLS listener whose clients hold RSA or P-256 keys takes `signatures: public_pki` the same way. scalo logs a TLS 1.2 handshake at most once an hour per profile, with no sender address, and counts each on `tls_tls12_handshakes_total`. The sinks the receiver dials run `cnsa2` too, widened only by an exception on their client `tls` section | `*.tls.enabled`, `*.tls.profile`, `*.tls.exception`, `*.tls.cert_file`, `*.tls.cert_secret` |
 | TLS handshake timeout | 10s, every TLS listener the receiver accepts on | `server.connections.tls_handshake_timeout_ms` |
@@ -166,7 +166,7 @@ server:
 
 ## Which listener gets which control
 
-`server.ip_filter` runs in every accept loop the receiver owns, so an allowlist written for the `/ingest` senders DROPS syslog, Beats, Fluent Forward, GELF, HEC, remote write or OTLP HTTP from any other range. Each drop counts on `receiver_ip_filter_rejected_total{transport}`. Widen `cidrs` to cover every sender, or set `mode: disabled` and restrict at the network edge. `server.rate_limit` is a tower layer over an HTTP request, so it
+`server.ip_filter` runs in every accept loop the receiver owns, so an allowlist written for the `/ingest` senders DROPS syslog, Beats, Fluent Forward, GELF, HEC, remote write, OTLP HTTP, gRPC or OTLP gRPC from any other range. Each drop counts on `receiver_ip_filter_rejected_total{transport}`. Widen `cidrs` to cover every sender, or set `mode: disabled` and restrict at the network edge. `server.rate_limit` is a tower layer over an HTTP request, so it
 reaches HTTP alone. Each HTTP listener builds a separate governor: the configured
 rate is per source IP PER LISTENER, not a receiver-wide total.
 
@@ -186,8 +186,8 @@ default) makes every client behind one node share its budget: set
 | Splunk HEC (TLS and plaintext) | yes | yes | `splunk_hec.auth` |
 | Prometheus remote write | yes | yes | `prometheus_rw.auth` |
 | OTLP HTTP (4318) | yes | yes | `otlp.auth` |
-| OTLP gRPC (4317) | no -- tonic runs the accept loop | no -- no HTTP layer there | `otlp.auth.mode: bearer`, or `mtls` with `otlp.tls.client_auth: required` |
-| gRPC / Vector | no -- tonic runs the accept loop | no -- no HTTP layer there | `grpc.auth.mode: bearer`, or `mtls` with `grpc.tls.client_auth: required` |
+| OTLP gRPC (4317) | yes | no -- no HTTP layer there | `otlp.auth.mode: bearer`, or `mtls` with `otlp.tls.client_auth: required` |
+| gRPC / Vector | yes | no -- no HTTP layer there | `grpc.auth.mode: bearer`, or `mtls` with `grpc.tls.client_auth: required` |
 | Syslog UDP / TCP / TLS | yes (per datagram on UDP) | no -- no HTTP request to count | `client_auth: required` on the TLS listener alone. Syslog starts with `syslog.accept_unauthenticated: true` and not otherwise |
 | Lumberjack / Beats | yes | no -- no HTTP request to count | `lumberjack.tls.client_auth: required`, or `lumberjack.accept_unauthenticated: true` |
 | Fluent Forward | yes | no -- no HTTP request to count | `fluent.tls.client_auth: required`, or `fluent.accept_unauthenticated: true` |
