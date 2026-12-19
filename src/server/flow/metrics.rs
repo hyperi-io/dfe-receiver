@@ -26,7 +26,6 @@ pub struct FlowMetrics {
     pub template_cache_size: Arc<dyn FlowLabelledGauge>,
     pub template_evicted_total: Arc<dyn FlowCounter>,
     pub kernel_drops_total: Arc<dyn FlowCounter>,
-    pub send_duration_seconds: Arc<dyn FlowHistogram>,
     pub unknown_version_total: Arc<dyn FlowCounter>,
 }
 
@@ -54,8 +53,7 @@ pub trait FlowLabelledGauge: Send + Sync {
 // ---------------------------------------------------------------------------
 // Production adapters: route every trait call through the `metrics` crate
 // macros so the same `MetricsManager`-installed global recorder receives the
-// values. `transport_send_duration_seconds` is the one name shared with
-// `ServiceMetrics`, which describes it; the flow series are in `FLOW_SERIES`.
+// values. The flow series are in `FLOW_SERIES`.
 // ---------------------------------------------------------------------------
 
 /// Unlabelled counter routed through `metrics::counter!`.
@@ -149,9 +147,6 @@ impl FlowMetrics {
             }),
             kernel_drops_total: Arc::new(PromCounter {
                 name: "flow_kernel_drops_total",
-            }),
-            send_duration_seconds: Arc::new(PromHistogram {
-                name: "transport_send_duration_seconds",
             }),
             unknown_version_total: Arc::new(PromCounter {
                 name: "flow_unknown_version_total",
@@ -300,7 +295,6 @@ pub mod mock {
             template_cache_size: Arc::new(MockLabelledGauge),
             template_evicted_total: Arc::new(MockCounter(AtomicU64::new(0))),
             kernel_drops_total: Arc::new(MockCounter(AtomicU64::new(0))),
-            send_duration_seconds: Arc::new(MockHistogram(AtomicU64::new(0))),
             unknown_version_total: Arc::new(MockCounter(AtomicU64::new(0))),
         }
     }

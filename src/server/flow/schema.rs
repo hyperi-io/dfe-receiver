@@ -110,14 +110,6 @@ pub struct CanonicalCounterRecord {
     pub if_out_discards: Option<u64>,
 }
 
-/// Wire-protocol-agnostic record envelope (used in envelope rendering).
-#[derive(Debug, Clone, Serialize)]
-#[serde(untagged)]
-pub enum AnyRecord {
-    Flow(CanonicalRecord),
-    Counter(CanonicalCounterRecord),
-}
-
 impl CanonicalRecord {
     pub fn empty() -> Self {
         Self {
@@ -232,16 +224,5 @@ mod tests {
         assert!(json.contains(r#""record_kind":"counter""#));
         assert!(json.contains(r#""if_in_octets":1000000"#));
         assert!(json.contains(r#""if_index":5"#));
-    }
-
-    #[test]
-    fn any_record_serialises_untagged() {
-        let r = AnyRecord::Flow(CanonicalRecord::empty());
-        let json = serde_json::to_string(&r).unwrap();
-        assert!(json.contains(r#""record_kind":"flow""#));
-
-        let c = AnyRecord::Counter(CanonicalCounterRecord::empty());
-        let json = serde_json::to_string(&c).unwrap();
-        assert!(json.contains(r#""record_kind":"counter""#));
     }
 }

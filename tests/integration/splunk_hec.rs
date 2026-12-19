@@ -24,6 +24,7 @@
 
 use std::sync::Arc;
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{Config, SharedConfig};
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
@@ -36,11 +37,11 @@ fn test_config() -> Config {
     let mut config = Config::default();
     // HTTP server still needs a bind address (always enabled)
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     // Enable Splunk HEC
     config.splunk_hec.enabled = true;
     config.splunk_hec.bind_address = "127.0.0.1:0".to_string();
-    config.splunk_hec.auth.mode = "none".to_string();
+    config.splunk_hec.auth.mode = AuthMode::None;
     // The loader on its memory transport: accepted, sent nowhere, no broker.
     config.destinations.default = "loader".into();
     config.loader.transport = "memory".to_string();
@@ -50,7 +51,7 @@ fn test_config() -> Config {
 /// Create a config with bearer auth enabled.
 fn test_config_with_auth(token: &str) -> Config {
     let mut config = test_config();
-    config.splunk_hec.auth.mode = "bearer".to_string();
+    config.splunk_hec.auth.mode = AuthMode::Bearer;
     config.splunk_hec.auth.bearer.tokens = vec![token.into()];
     config
 }

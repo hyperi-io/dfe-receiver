@@ -32,6 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{
     BUS_DESTINATION, Config, DEFAULT_QUEUE_RECORDS, SharedConfig, WebhookAuthConfig,
     WebhookAuthMode, WebhookBody, WebhookCallerConfig,
@@ -79,7 +80,7 @@ const PRODUCER_HOLDS: u64 = 1;
 fn bus_config() -> Config {
     let mut config = Config::default();
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     config.destinations.default = BUS_DESTINATION.into();
     config.kafka.brokers = vec![UNROUTABLE_BROKER.to_string()];
     // librdkafka takes one record, then refuses the next with QueueFull.
@@ -142,7 +143,7 @@ async fn refusing_bus(config: &Config) -> Arc<PipelineState> {
 fn requiring_config() -> Config {
     let mut config = Config::default();
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     config.destinations.default = "loader".into();
     config.loader.transport = "memory".to_string();
     config.routing.dlq.enabled = false;
@@ -164,7 +165,7 @@ async fn pipeline_for(config: &Config) -> Arc<PipelineState> {
 fn delivering_config(endpoint: &str) -> Config {
     let mut config = Config::default();
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     config.destinations.default = "loader".into();
     config.loader.transport = "grpc".to_string();
     config.loader.grpc_endpoint = Some(endpoint.to_string());
@@ -280,7 +281,7 @@ async fn hec_answers_busy_when_part_of_a_batch_is_not_taken() {
     let mut config = bus_config();
     config.splunk_hec.enabled = true;
     config.splunk_hec.bind_address = "127.0.0.1:0".to_string();
-    config.splunk_hec.auth.mode = "none".to_string();
+    config.splunk_hec.auth.mode = AuthMode::None;
     let pipeline = refusing_bus(&config).await;
     let metrics = Arc::new(Metrics::default());
     let handler = SplunkHecHandler::new(
@@ -324,7 +325,7 @@ async fn hec_raw_refusal_carries_no_internal_detail() {
     config.routing.dlq.file_path = not_a_dir.path().join("dlq").display().to_string();
     config.splunk_hec.enabled = true;
     config.splunk_hec.bind_address = "127.0.0.1:0".to_string();
-    config.splunk_hec.auth.mode = "none".to_string();
+    config.splunk_hec.auth.mode = AuthMode::None;
     let pipeline = pipeline_for(&config).await;
     let metrics = Arc::new(Metrics::default());
     let handler = SplunkHecHandler::new(
@@ -359,7 +360,7 @@ async fn remote_write_answers_503_when_part_of_a_write_is_not_taken() {
     let mut config = bus_config();
     config.prometheus_rw.enabled = true;
     config.prometheus_rw.bind_address = "127.0.0.1:0".to_string();
-    config.prometheus_rw.auth.mode = "none".to_string();
+    config.prometheus_rw.auth.mode = AuthMode::None;
     let pipeline = refusing_bus(&config).await;
     let metrics = Arc::new(Metrics::default());
     let handler = PrometheusRwHandler::new(config.prometheus_rw.clone(), pipeline, metrics.clone());
@@ -483,7 +484,7 @@ mod otlp {
         config.otlp.enabled = true;
         config.otlp.grpc_bind_address = "127.0.0.1:0".to_string();
         config.otlp.http_bind_address = "127.0.0.1:0".to_string();
-        config.otlp.auth.mode = "none".to_string();
+        config.otlp.auth.mode = AuthMode::None;
         let pipeline = refusing_bus(&config).await;
         let metrics = Arc::new(Metrics::default());
         let handler = OtlpHandler::new(config.otlp.clone(), pipeline, metrics.clone());

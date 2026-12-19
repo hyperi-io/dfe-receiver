@@ -37,11 +37,11 @@ use tonic::transport::server::TcpIncoming;
 use tonic::{Request, Response, Status};
 use tracing::{debug, info};
 
-use crate::config::OtlpConfig;
+use crate::config::{AuthMode, OtlpConfig};
 use crate::error::{Error, Result, unavailable_response};
 use crate::metrics::Metrics;
 use crate::pipeline::{Acks, BatchOutcome, PipelineState};
-use crate::server::auth::{AuthMode, TokenAuth, grpc_auth_interceptor, principal_or_listener};
+use crate::server::auth::{TokenAuth, grpc_auth_interceptor, principal_or_listener};
 use crate::server::content_encoding;
 use crate::server::grpc::{
     count_connections, count_oversize, count_unsupported_encoding, handshake_connections,
@@ -152,19 +152,18 @@ impl OtlpService {
     /// refusals as a partial success.
     async fn process_payloads(
         &self,
-        payloads: Vec<convert::ConvertedPayload>,
+        payloads: Vec<bytes::Bytes>,
         deadline: Option<std::time::Duration>,
         ingest: &Ingest,
     ) -> std::result::Result<Option<Rejected>, Status> {
-        let total_bytes: u64 = payloads.iter().map(|p| p.json.len() as u64).sum();
+        let total_bytes: u64 = payloads.iter().map(|p| p.len() as u64).sum();
         self.metrics.add_bytes_received("otlp", total_bytes);
 
-        let jsons: Vec<bytes::Bytes> = payloads.into_iter().map(|p| p.json).collect();
         let outcome = self
             .pipeline
-            .process_batch_acked(&jsons, &self.acks, deadline, ingest)
+            .process_batch_acked(&payloads, &self.acks, deadline, ingest)
             .await;
-        let settled = settle(&self.metrics, jsons.len(), outcome);
+        let settled = settle(&self.metrics, payloads.len(), outcome);
         match settled {
             Settled::Taken(rejected) => Ok(rejected),
             Settled::Unavailable => Err(Status::unavailable(OVERLOADED)),
@@ -349,7 +348,7 @@ async fn run_grpc_server(
         .parse()
         .map_err(|e| Error::Config(format!("invalid OTLP gRPC bind address: {e}")))?;
 
-    let mode = OtlpMode::from_str(&config.mode);
+    let mode = config.mode;
     let pipeline_server = pipeline.config().server;
     let shared_config = pipeline.shared_config();
     let request_timeout =
@@ -364,7 +363,7 @@ async fn run_grpc_server(
     // the logs/traces/metrics services with no interceptor, so degrading would
     // serve three wide-open OTLP endpoints and report a successful start.
     let handshake = Handshake::of(&config.tls);
-    let auth_state = if AuthMode::parse(&config.auth.mode) != Some(AuthMode::None) {
+    let auth_state = if config.auth.mode != AuthMode::None {
         Some(create_auth_state(&config.auth, handshake).await?)
     } else {
         None
@@ -491,7 +490,7 @@ async fn run_http_server(
         .parse()
         .map_err(|e| Error::Config(format!("invalid OTLP HTTP bind address: {e}")))?;
 
-    let mode = OtlpMode::from_str(&config.mode);
+    let mode = config.mode;
 
     // `server.ip_filter` and `server.rate_limit` govern the ingest surface, not
     // one port of it. The gRPC endpoint on 4317 takes the filter in its accept
@@ -664,18 +663,17 @@ async fn export_over_http<R: prost::Message>(
     pipeline: &PipelineState,
     metrics: &Metrics,
     acks: &Acks,
-    payloads: Vec<convert::ConvertedPayload>,
+    payloads: Vec<bytes::Bytes>,
     ingest: &Ingest,
     response: fn(Option<Rejected>) -> R,
 ) -> axum::response::Response {
     use axum::http::{HeaderValue, StatusCode, header};
     use axum::response::IntoResponse;
 
-    let jsons: Vec<bytes::Bytes> = payloads.into_iter().map(|p| p.json).collect();
     let outcome = pipeline
-        .process_batch_acked(&jsons, acks, None, ingest)
+        .process_batch_acked(&payloads, acks, None, ingest)
         .await;
-    match settle(metrics, jsons.len(), outcome) {
+    match settle(metrics, payloads.len(), outcome) {
         Settled::Unavailable => unavailable_response(OVERLOADED),
         Settled::AllRejected(message) => (StatusCode::BAD_REQUEST, message).into_response(),
         Settled::Taken(rejected) => (

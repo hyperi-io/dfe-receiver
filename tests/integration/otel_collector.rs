@@ -22,6 +22,7 @@ use std::fmt::Write;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::Config;
 
 use crate::common::peers::{
@@ -66,9 +67,9 @@ fn http(addr: SocketAddr, scheme: &str, tls: &str) -> String {
 fn otlp_config(pki_listener_cfg: impl FnOnce(&mut Config)) -> Config {
     let mut config = Config::default();
     config.server.bind_address = free_addr().to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     config.otlp.enabled = true;
-    config.otlp.auth.mode = "none".to_string();
+    config.otlp.auth.mode = AuthMode::None;
     pki_listener_cfg(&mut config);
     config
 }

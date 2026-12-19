@@ -61,7 +61,7 @@ fn records(data: Data, mode: OtlpMode) -> Vec<Value> {
     convert_metrics(&request, mode)
         .expect("converts")
         .iter()
-        .map(|payload| serde_json::from_slice(&payload.json).expect("JSON"))
+        .map(|payload| serde_json::from_slice(payload).expect("JSON"))
         .collect()
 }
 

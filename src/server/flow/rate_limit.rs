@@ -53,10 +53,6 @@ impl PerSourceRateLimiter {
         }
     }
 
-    pub fn enabled(&self) -> bool {
-        self.cfg.enabled
-    }
-
     /// Returns true if the packet is allowed; false if rate-limited.
     pub fn try_acquire(&self, src: IpAddr) -> bool {
         if !self.cfg.enabled {
@@ -325,21 +321,5 @@ mod tests {
             2,
             "the default cache_size evicts the bucket it just created"
         );
-    }
-
-    #[test]
-    fn enabled_reports_flag() {
-        let off = PerSourceRateLimiter::new(RateLimitConfig {
-            enabled: false,
-            ..Default::default()
-        });
-        let on = PerSourceRateLimiter::new(RateLimitConfig {
-            enabled: true,
-            packets_per_second: 100,
-            burst: 10,
-            cache_size: 100,
-        });
-        assert!(!off.enabled());
-        assert!(on.enabled());
     }
 }

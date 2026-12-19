@@ -18,6 +18,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{AcceptedHeader, AuthConfig, Config, SharedConfig};
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
@@ -213,7 +214,7 @@ async fn otlp_grpc_admits(addr: SocketAddr, header: &str, value: &str) -> bool {
 
 /// The credential a reload revokes, the one it adds, and how each is sent.
 struct Credentials {
-    mode: &'static str,
+    mode: AuthMode,
     header: &'static str,
     old: &'static str,
     new: &'static str,
@@ -221,7 +222,7 @@ struct Credentials {
 }
 
 const BEARER: Credentials = Credentials {
-    mode: "bearer",
+    mode: AuthMode::Bearer,
     header: "authorization",
     old: "Bearer old-token",
     new: "Bearer new-token",
@@ -231,7 +232,7 @@ const BEARER: Credentials = Credentials {
 };
 
 const HEADER: Credentials = Credentials {
-    mode: "header",
+    mode: AuthMode::Header,
     header: "x-ingest-key",
     old: "old-key",
     new: "new-key",
@@ -249,7 +250,7 @@ async fn revocation(listener: Listener, credentials: &Credentials) {
     let mut config = Config::default();
     listener.enable(&mut config);
     let auth = listener.auth(&mut config);
-    auth.mode = credentials.mode.to_string();
+    auth.mode = credentials.mode;
     (credentials.set)(auth, credentials.old);
     let pipeline = Arc::new(
         PipelineState::new(SharedConfig::new(config.clone()), CancellationToken::new())
@@ -309,7 +310,7 @@ async fn a_reload_into_mtls_over_plaintext_keeps_the_current_auth() {
         let mut config = Config::default();
         listener.enable(&mut config);
         let auth = listener.auth(&mut config);
-        auth.mode = BEARER.mode.to_string();
+        auth.mode = BEARER.mode;
         (BEARER.set)(auth, BEARER.old);
         let pipeline = Arc::new(
             PipelineState::new(SharedConfig::new(config.clone()), CancellationToken::new())
@@ -320,7 +321,7 @@ async fn a_reload_into_mtls_over_plaintext_keeps_the_current_auth() {
 
         // A running listener ignores a reloaded tls block, so it is left as started.
         let mut reloaded = config.clone();
-        listener.auth(&mut reloaded).mode = "mtls".to_string();
+        listener.auth(&mut reloaded).mode = AuthMode::Mtls;
         pipeline.shared_config().update(reloaded);
 
         let deadline = tokio::time::Instant::now() + REFUSED_RELOAD_WINDOW;

@@ -16,21 +16,14 @@
 //! again until the pipeline takes it. A listener that holds its answers reads
 //! on only once every destination confirmed the records.
 
-use std::time::Duration;
-
 use bytes::Bytes;
+use scalo::backoff::Backoff;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::{Acks, Offer, PipelineState};
 use crate::tenancy::Ingest;
-
-/// Wait before the first re-offer.
-const FIRST_RETRY: Duration = Duration::from_millis(100);
-
-/// Longest wait between re-offers, so a pipeline that recovers is found within it.
-const LAST_RETRY: Duration = Duration::from_secs(2);
 
 /// How a hold ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +52,7 @@ pub(crate) async fn hold(
 ) -> Held {
     let mut pending = payloads;
     let mut rejected = 0;
-    let mut wait = FIRST_RETRY;
+    let mut failures = 0_u32;
     let mut offer = Offer::First;
     loop {
         let outcome = pipeline
@@ -72,6 +65,7 @@ pub(crate) async fn hold(
             break;
         };
         pending = &pending[settled..];
+        failures = failures.saturating_add(1);
         metrics.record_backpressure();
         debug!(
             transport,
@@ -86,9 +80,8 @@ pub(crate) async fn hold(
                 metrics.add_records_dropped(transport, DropReason::Shutdown, pending.len() as u64);
                 return Held::Shutdown;
             }
-            () = tokio::time::sleep(wait) => {}
+            () = tokio::time::sleep(Backoff::TRANSIENT.delay(failures)) => {}
         }
-        wait = (wait * 2).min(LAST_RETRY);
     }
 
     // Nothing in these protocols can carry a refusal back to the sender.
@@ -135,15 +128,15 @@ pub(crate) async fn until_ready(
     metrics: &Metrics,
     shutdown: &CancellationToken,
 ) -> bool {
-    let mut wait = FIRST_RETRY;
+    let mut failures = 0_u32;
     while !pipeline.is_ready() {
+        failures = failures.saturating_add(1);
         metrics.record_backpressure();
         tokio::select! {
             biased;
             () = shutdown.cancelled() => return false,
-            () = tokio::time::sleep(wait) => {}
+            () = tokio::time::sleep(Backoff::TRANSIENT.delay(failures)) => {}
         }
-        wait = (wait * 2).min(LAST_RETRY);
     }
     true
 }
@@ -152,6 +145,7 @@ pub(crate) async fn until_ready(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
 

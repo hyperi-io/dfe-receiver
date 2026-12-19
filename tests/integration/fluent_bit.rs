@@ -22,6 +22,7 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::Config;
 
 use crate::common::peers::{
@@ -129,7 +130,7 @@ async fn fluent_bit_ships_to_every_listener_over_tls() {
             let gelf = free_addr();
             let otlp_http = free_addr();
             tls_cfg.server.bind_address = http.to_string();
-            tls_cfg.server.auth.mode = "none".to_string();
+            tls_cfg.server.auth.mode = AuthMode::None;
             tls_cfg.server.tls = pki.server_tls("none");
             tls_cfg.fluent.enabled = true;
             tls_cfg.fluent.bind_address = forward.to_string();
@@ -142,11 +143,11 @@ async fn fluent_bit_ships_to_every_listener_over_tls() {
             tls_cfg.syslog.tls = pki.server_tls("required");
             tls_cfg.splunk_hec.enabled = true;
             tls_cfg.splunk_hec.bind_address = hec.to_string();
-            tls_cfg.splunk_hec.auth.mode = "none".to_string();
+            tls_cfg.splunk_hec.auth.mode = AuthMode::None;
             tls_cfg.splunk_hec.tls = pki.server_tls("none");
             tls_cfg.prometheus_rw.enabled = true;
             tls_cfg.prometheus_rw.bind_address = prom.to_string();
-            tls_cfg.prometheus_rw.auth.mode = "none".to_string();
+            tls_cfg.prometheus_rw.auth.mode = AuthMode::None;
             tls_cfg.prometheus_rw.tls = pki.server_tls("none");
             tls_cfg.gelf.enabled = true;
             tls_cfg.gelf.bind_address = gelf.to_string();
@@ -155,7 +156,7 @@ async fn fluent_bit_ships_to_every_listener_over_tls() {
             tls_cfg.otlp.enabled = true;
             tls_cfg.otlp.grpc_bind_address = free_addr().to_string();
             tls_cfg.otlp.http_bind_address = otlp_http.to_string();
-            tls_cfg.otlp.auth.mode = "none".to_string();
+            tls_cfg.otlp.auth.mode = AuthMode::None;
             tls_cfg.otlp.tls = pki.server_tls("none");
             let ready = vec![http, forward, syslog, hec, prom, gelf, otlp_http];
             (
@@ -174,7 +175,7 @@ async fn fluent_bit_ships_to_every_listener_over_tls() {
         let plain_forward = free_addr();
         let plain_gelf = free_addr();
         plain_cfg.server.bind_address = plain_http.to_string();
-        plain_cfg.server.auth.mode = "none".to_string();
+        plain_cfg.server.auth.mode = AuthMode::None;
         plain_cfg.fluent.enabled = true;
         plain_cfg.fluent.bind_address = plain_forward.to_string();
         plain_cfg.fluent.accept_unauthenticated = true;

@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{Config, SharedConfig};
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
@@ -29,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 fn test_config() -> Config {
     let mut config = Config::default();
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     config.fluent.enabled = true;
     config.fluent.bind_address = "127.0.0.1:0".to_string();
     config.fluent.accept_unauthenticated = true;

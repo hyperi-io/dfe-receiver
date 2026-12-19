@@ -41,7 +41,7 @@ use scalo::metrics::MetricType;
 use scalo::metrics::MetricsManager;
 use scalo::metrics::ServiceMetrics;
 use scalo::metrics::groups::{
-    AppMetrics, BackpressureMetrics, BufferMetrics, CircuitBreakerMetrics, SinkMetrics,
+    AppMetrics, BackpressureMetrics, BufferMetrics, CircuitBreakerMetrics,
 };
 use scalo::metrics::{
     AuthFailureReason as RlAuthReason, ValidationFailureReason as RlValidationReason,
@@ -207,7 +207,6 @@ pub struct Metrics {
     requests_success: AtomicU64,
     requests_error: AtomicU64,
     bytes_received: AtomicU64,
-    messages_batched: AtomicU64,
     messages_dlq: AtomicU64,
     messages_spilled: AtomicU64,
     messages_drained: AtomicU64,
@@ -241,9 +240,6 @@ pub struct Metrics {
 
     // Gauge atomics (for scaling read-back)
     batch_queue_size: AtomicU64,
-    batch_queue_bytes: AtomicU64,
-    spool_bytes: AtomicU64,
-    spool_messages: AtomicU64,
     active_connections: AtomicU64,
     memory_used_bytes: AtomicU64,
     memory_limit_bytes: AtomicU64,
@@ -267,7 +263,6 @@ pub struct Metrics {
     // scalo metric groups (None in tests without MetricsManager)
     app_group: Option<AppMetrics>,
     buffer_group: Option<BufferMetrics>,
-    sink_group: Option<SinkMetrics>,
     cb_group: Option<CircuitBreakerMetrics>,
     bp_group: Option<BackpressureMetrics>,
 }
@@ -301,7 +296,6 @@ impl Metrics {
             requests_success: AtomicU64::new(0),
             requests_error: AtomicU64::new(0),
             bytes_received: AtomicU64::new(0),
-            messages_batched: AtomicU64::new(0),
             messages_dlq: AtomicU64::new(0),
             messages_spilled: AtomicU64::new(0),
             messages_drained: AtomicU64::new(0),
@@ -327,9 +321,6 @@ impl Metrics {
             lossy_decodes_total: AtomicU64::new(0),
             tls_handshake_failures_total: AtomicU64::new(0),
             batch_queue_size: AtomicU64::new(0),
-            batch_queue_bytes: AtomicU64::new(0),
-            spool_bytes: AtomicU64::new(0),
-            spool_messages: AtomicU64::new(0),
             active_connections: AtomicU64::new(0),
             memory_used_bytes: AtomicU64::new(0),
             memory_limit_bytes: AtomicU64::new(0),
@@ -340,23 +331,9 @@ impl Metrics {
             dfe: None,
             app_group: None,
             buffer_group: None,
-            sink_group: None,
             cb_group: None,
             bp_group: None,
         }
-    }
-
-    /// Create a metrics collector with standard DFE metrics and metric groups.
-    ///
-    /// Creates a `MetricsManager` with namespace `dfe`, registers
-    /// all metric groups, and calls `ServiceMetrics::register()` for platform metrics.
-    /// Returns both the `Metrics` and the `MetricsManager` -- caller must use the
-    /// returned manager for `start_server()`. Creating a second `MetricsManager`
-    /// will panic (global Prometheus recorder can only be installed once).
-    pub fn with_dfe_metrics(scaling: Arc<ScalingPressure>) -> (Self, MetricsManager) {
-        let manager = MetricsManager::new("dfe");
-        let metrics = Self::register_on(scaling, &manager);
-        (metrics, manager)
     }
 
     /// Register receiver metric groups on an existing `MetricsManager`.
@@ -366,7 +343,6 @@ impl Metrics {
     pub fn register_on(scaling: Arc<ScalingPressure>, manager: &MetricsManager) -> Self {
         let app = AppMetrics::new(manager, env!("CARGO_PKG_VERSION"), "dev");
         let buffer = BufferMetrics::new(manager);
-        let sink = SinkMetrics::new(manager);
         let cb = CircuitBreakerMetrics::new(manager);
         let bp = BackpressureMetrics::new(manager);
         let dfe = ServiceMetrics::register(manager);
@@ -378,7 +354,6 @@ impl Metrics {
         metrics.dfe = Some(dfe);
         metrics.app_group = Some(app);
         metrics.buffer_group = Some(buffer);
-        metrics.sink_group = Some(sink);
         metrics.cb_group = Some(cb);
         metrics.bp_group = Some(bp);
         metrics
@@ -542,12 +517,6 @@ impl Metrics {
     // Pipeline counters (no transport label)
     // ======================================================================
 
-    /// Increment messages batched counter.
-    #[inline]
-    pub fn inc_messages_batched(&self) {
-        self.messages_batched.fetch_add(1, Ordering::Relaxed);
-    }
-
     /// Increment DLQ messages counter.
     #[inline]
     pub fn inc_messages_dlq(&self) {
@@ -584,33 +553,6 @@ impl Metrics {
         self.batch_queue_size.store(size, Ordering::Relaxed);
         if let Some(ref buf) = self.buffer_group {
             buf.buffer_records.set(size as f64);
-        }
-    }
-
-    /// Set batch queue bytes gauge.
-    #[inline]
-    pub fn set_batch_queue_bytes(&self, bytes: u64) {
-        self.batch_queue_bytes.store(bytes, Ordering::Relaxed);
-        if let Some(ref buf) = self.buffer_group {
-            buf.buffer_bytes.set(bytes as f64);
-        }
-    }
-
-    /// Set spool bytes gauge.
-    #[inline]
-    pub fn set_spool_bytes(&self, bytes: u64) {
-        self.spool_bytes.store(bytes, Ordering::Relaxed);
-        if let Some(ref dfe) = self.dfe {
-            dfe.spool_bytes(bytes as f64);
-        }
-    }
-
-    /// Set spool messages gauge.
-    #[inline]
-    pub fn set_spool_messages(&self, count: u64) {
-        self.spool_messages.store(count, Ordering::Relaxed);
-        if let Some(ref dfe) = self.dfe {
-            dfe.spool_messages(count as f64);
         }
     }
 
@@ -894,12 +836,6 @@ impl Metrics {
     #[inline]
     pub fn get_batch_queue_size(&self) -> u64 {
         self.batch_queue_size.load(Ordering::Relaxed)
-    }
-
-    /// Get batch queue bytes for backpressure calculation.
-    #[inline]
-    pub fn get_batch_queue_bytes(&self) -> u64 {
-        self.batch_queue_bytes.load(Ordering::Relaxed)
     }
 
     /// Get active connections count.
@@ -1815,10 +1751,8 @@ mod tests {
         let metrics = Metrics::default();
 
         metrics.set_batch_queue_size(100);
-        metrics.set_batch_queue_bytes(1024);
 
         assert_eq!(metrics.get_batch_queue_size(), 100);
-        assert_eq!(metrics.get_batch_queue_bytes(), 1024);
     }
 
     #[test]

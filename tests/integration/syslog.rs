@@ -28,6 +28,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{Config, SharedConfig};
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
@@ -51,7 +52,7 @@ fn test_config() -> Config {
     let mut config = Config::default();
     // HTTP server still needs a bind address (always enabled)
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     // Port 0, so each listener takes a free port at bind time
     config.syslog.enabled = true;
     config.syslog.udp_bind_address = "127.0.0.1:0".to_string();

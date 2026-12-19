@@ -11,10 +11,11 @@
 //! Every spec the receiver accepts -- bearer tokens, webhook caller secrets,
 //! TLS certificate material -- resolves through
 //! [`scalo::secrets::resolve`], which owns the spec grammar, the OpenBao
-//! connection and the cache policy. The receiver adds one check in front of it:
+//! connection and the cache policy. The receiver adds one rule in front of it:
 //! scalo returns a spec whose prefix it does not recognise as a literal value,
 //! so a token or a PEM body pasted into a spec field would otherwise be used as
-//! the secret itself rather than refused.
+//! the secret itself rather than refused. [`check_reference`] refuses it, and
+//! scalo's own `check_spec` refuses a malformed one.
 //!
 //! `aws:` resolves through scalo's AWS Secrets Manager provider, which the
 //! receiver builds with scalo's `secrets-aws` feature. The engine compiles each
@@ -22,45 +23,36 @@
 
 use crate::error::{Error, Result};
 
-/// The provider prefixes [`scalo::secrets::resolve`] recognises.
+/// Check that a spec is a `provider:path[:key]` reference, returning why it is not.
 ///
-/// Anything else is a literal to scalo, which is why [`check_spec`] refuses it.
-pub const PROVIDERS: [&str; 6] = ["file", "vault", "bao", "openbao", "env", "aws"];
-
-/// Check that a spec names a provider, returning why it does not.
-///
-/// The value is deliberately left out of the no-provider message. A spec with
-/// no `provider:` prefix is most often the secret itself pasted into the field,
+/// The value is deliberately left out of the message. A spec with no
+/// `provider:` prefix is most often the secret itself pasted into the field,
 /// and this message reaches the log.
 ///
 /// # Errors
 ///
-/// Returns the reason the spec is not a `provider:path[:key]` reference.
-pub fn check_spec(spec: &str) -> std::result::Result<(), String> {
-    match spec.split_once(':') {
-        Some((provider, _)) if PROVIDERS.contains(&provider) => Ok(()),
-        Some((provider, _)) => Err(format!(
-            "'{provider}' is not a secret provider -- use one of {}",
-            PROVIDERS.join(", ")
-        )),
-        None => Err(format!(
-            "not a 'provider:path[:key]' reference -- use one of {}. The value is \
-             not repeated here because a spec naming no provider is usually the \
-             secret itself",
-            PROVIDERS.join(", ")
-        )),
+/// Returns the reason the spec is not a reference scalo can resolve.
+pub fn check_reference(spec: &str) -> std::result::Result<(), String> {
+    if !scalo::secrets::is_reference(spec) {
+        return Err(
+            "not a 'provider:path[:key]' reference, such as file:/path or env:NAME. \
+             The value is not repeated here because a spec naming no provider is usually \
+             the secret itself"
+                .to_string(),
+        );
     }
+    scalo::secrets::check_spec(spec).map_err(|e| e.to_string())
 }
 
 /// Resolve a `provider:path[:key]` spec to its text.
 ///
 /// # Errors
 ///
-/// Returns an error when the spec names no provider, or when scalo cannot serve
+/// Returns an error when the spec is not a reference, or when scalo cannot serve
 /// it -- an unreachable OpenBao, an unreadable or empty file, a `vault:` spec
 /// with no key, an `aws:` secret Secrets Manager does not hold.
 pub async fn read(spec: &str) -> Result<String> {
-    check_spec(spec).map_err(|reason| Error::Config(format!("secret source: {reason}")))?;
+    check_reference(spec).map_err(|reason| Error::Config(format!("secret source: {reason}")))?;
     // Boxed: the AWS provider's future nests deep enough that holding it inline
     // overflows rustc's layout query depth in the HTTP listeners' async blocks.
     Box::pin(scalo::secrets::resolve(spec))
@@ -85,30 +77,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_provider_scalo_serves_is_accepted() {
-        for provider in PROVIDERS {
-            assert!(
-                check_spec(&format!("{provider}:some/path:key")).is_ok(),
-                "{provider}: must be accepted"
-            );
+    fn every_provider_shape_is_accepted() {
+        for spec in [
+            "file:/mnt/secrets/token",
+            "env:BEARER_TOKENS",
+            "vault:secret/data/auth:bearer",
+            "bao:secret/data/auth:bearer",
+            "openbao:secret/data/auth:bearer",
+            "aws:ingest/bearer-tokens/http",
+        ] {
+            assert!(check_reference(spec).is_ok(), "{spec}: must be accepted");
         }
-    }
-
-    #[test]
-    fn a_prefix_scalo_does_not_serve_is_refused() {
-        let reason = check_spec("gcp:projects/p/secrets/s").unwrap_err();
-        assert!(reason.contains("gcp"), "the refusal must name it: {reason}");
     }
 
     /// scalo returns a spec it does not recognise as a literal, so without this
     /// check a pasted token would be used as the secret.
     #[test]
-    fn a_value_with_no_provider_is_refused_without_being_echoed() {
-        let reason = check_spec("eyJhbGciOiJIUzI1NiJ9.pasted-token").unwrap_err();
-        assert!(
-            !reason.contains("pasted-token"),
-            "the refusal must not echo the value: {reason}"
-        );
+    fn a_value_that_is_not_a_reference_is_refused_without_being_echoed() {
+        for (spec, pasted) in [
+            ("eyJhbGciOiJIUzI1NiJ9.pasted-token", "pasted-token"),
+            ("gcp:projects/p/secrets/pasted-token", "pasted-token"),
+            ("Vault:secret/data/pasted-token:key", "pasted-token"),
+            (" env:PASTED_TOKEN", "PASTED_TOKEN"),
+        ] {
+            let reason = check_reference(spec).unwrap_err();
+            assert!(
+                !reason.contains(pasted),
+                "{spec}: the refusal must not echo the value: {reason}"
+            );
+        }
+        let reason = check_reference("eyJhbGciOiJIUzI1NiJ9.pasted-token").unwrap_err();
         assert!(
             reason.contains("provider:path"),
             "the refusal must say what the field takes: {reason}"

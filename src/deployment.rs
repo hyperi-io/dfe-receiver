@@ -39,26 +39,9 @@ pub fn contract() -> DeploymentContract {
         app_name: "dfe-receiver".into(),
         binary_name: "dfe-receiver".into(),
         native_deps: {
-            let mut deps = NativeDepsContract::for_scalo_features(
-                &[
-                    "config",
-                    "config-reload",
-                    "logger",
-                    "metrics",
-                    "http-server",
-                    "transport-kafka",
-                    "transport-grpc",
-                    "dlq-kafka",
-                    "spool",
-                    "tiered-sink",
-                    "runtime",
-                    "secrets",
-                    "scaling",
-                    "cli",
-                    "deployment",
-                ],
-                &base_image,
-            );
+            // The scalo features Cargo.toml declares, read where the binary was built.
+            let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+            let mut deps = NativeDepsContract::from_cargo_toml(&manifest, &base_image);
             // The wait-for-engine init container probes /readyz with curl from this image.
             deps.apt_packages.push("curl".into());
             deps
@@ -208,7 +191,7 @@ pub fn contract() -> DeploymentContract {
 
 /// The config keys the contract advertises as the deployment default. Each
 /// value is read from `Config::default()`, so the two cannot drift.
-const DEFAULT_CONFIG_KEYS: [&str; 46] = [
+const DEFAULT_CONFIG_KEYS: [&str; 44] = [
     "/server/bind_address",
     "/server/max_body_size",
     "/server/request_timeout_ms",
@@ -253,14 +236,13 @@ const DEFAULT_CONFIG_KEYS: [&str; 46] = [
     "/kafka/client_id",
     "/routing/default_source",
     "/routing/topic_suffix",
-    "/metrics/enabled",
-    "/metrics/address",
 ];
 
 /// The deployment default config: [`DEFAULT_CONFIG_KEYS`] from
-/// `Config::default()`, plus the two values a deployment decides. The app has
-/// no default broker, and it serves the webhook on the HTTP listener unless
-/// `webhook.bind_address` gives it its own, which the chart exposes on 8090.
+/// `Config::default()`, plus the values a deployment decides. The app has no
+/// default broker, it serves the webhook on the HTTP listener unless
+/// `webhook.bind_address` gives it its own, which the chart exposes on 8090,
+/// and scalo's runtime owns the metrics address.
 ///
 /// `None` when `Config::default()` does not serialise or a listed key is not in
 /// it, which the contract tests refuse.
@@ -279,6 +261,11 @@ fn default_config() -> Option<serde_json::Value> {
         &mut config,
         "/webhook/bind_address",
         serde_json::json!("0.0.0.0:8090"),
+    );
+    set_at(
+        &mut config,
+        "/metrics/address",
+        serde_json::json!(scalo::CommonArgs::DEFAULT_METRICS_ADDR),
     );
     Some(config)
 }
@@ -411,8 +398,9 @@ mod tests {
     }
 
     /// The advertised default is the app's own default plus the in-cluster
-    /// broker and the webhook's own listener, and it loads and validates as a config file. A key the contract
-    /// hand-wrote would differ from `Config::default()` here.
+    /// broker, the webhook's own listener and the metrics address scalo's
+    /// runtime reads from the cascade, and it loads and validates as a config
+    /// file. A key the contract hand-wrote would differ from `Config::default()` here.
     #[test]
     fn the_default_config_is_the_apps_default_and_loads() {
         let advertised = contract().default_config.expect("default_config");
@@ -430,7 +418,14 @@ mod tests {
             }
         }
         differing.sort();
-        assert_eq!(differing, ["/kafka/brokers", "/webhook/bind_address"]);
+        assert_eq!(
+            differing,
+            [
+                "/kafka/brokers",
+                "/metrics/address",
+                "/webhook/bind_address"
+            ]
+        );
 
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("config.yaml");

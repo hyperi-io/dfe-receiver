@@ -18,6 +18,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::Config;
 
 use crate::common::peers::{
@@ -72,7 +73,7 @@ async fn logstash_ships_over_tls_with_http_and_lumberjack_outputs() {
         let mtls_http = free_addr();
         let mut mtls_config = Config::default();
         mtls_config.server.bind_address = mtls_http.to_string();
-        mtls_config.server.auth.mode = "none".to_string();
+        mtls_config.server.auth.mode = AuthMode::None;
         mtls_config.server.tls = pki.server_tls("required");
         // cnsa2 takes no RSA client signature, and Logstash's HTTP client has only RSA keys.
         mtls_config.server.tls.exception = Some(
@@ -91,7 +92,7 @@ async fn logstash_ships_over_tls_with_http_and_lumberjack_outputs() {
         let (tls_http, tls_lumberjack) = (free_addr(), free_addr());
         let mut tls_config = Config::default();
         tls_config.server.bind_address = tls_http.to_string();
-        tls_config.server.auth.mode = "none".to_string();
+        tls_config.server.auth.mode = AuthMode::None;
         tls_config.server.tls = pki.server_tls("none");
         tls_config.lumberjack.enabled = true;
         tls_config.lumberjack.bind_address = tls_lumberjack.to_string();

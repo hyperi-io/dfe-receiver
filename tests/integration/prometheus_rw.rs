@@ -23,10 +23,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{Config, SharedConfig};
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
 use dfe_receiver::server::prometheus_rw::PrometheusRwHandler;
+use dfe_receiver::server::prometheus_rw::convert::PrometheusRwMode;
 use dfe_receiver::server::prometheus_rw::proto;
 use dfe_receiver::server::traits::ProtocolHandler;
 use prost::Message;
@@ -34,18 +36,18 @@ use tokio_util::sync::CancellationToken;
 
 /// Create a minimal config for testing with Prometheus RW enabled.
 fn test_config() -> Config {
-    test_config_with_mode("native")
+    test_config_with_mode(PrometheusRwMode::Native)
 }
 
 /// Create a config with a specific output mode.
-fn test_config_with_mode(mode: &str) -> Config {
+fn test_config_with_mode(mode: PrometheusRwMode) -> Config {
     let mut config = Config::default();
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     config.prometheus_rw.enabled = true;
     config.prometheus_rw.bind_address = "127.0.0.1:0".to_string();
-    config.prometheus_rw.mode = mode.to_string();
-    config.prometheus_rw.auth.mode = "none".to_string();
+    config.prometheus_rw.mode = mode;
+    config.prometheus_rw.auth.mode = AuthMode::None;
     // The loader on its memory transport: accepted, sent nowhere, no broker.
     config.destinations.default = "loader".into();
     config.loader.transport = "memory".to_string();
@@ -431,7 +433,7 @@ async fn test_empty_write_request() {
 
 #[tokio::test]
 async fn test_otel_mode_single_timeseries() {
-    let config = test_config_with_mode("otel");
+    let config = test_config_with_mode(PrometheusRwMode::OTel);
     let (shutdown, metrics, url) = start_rw_handler(config).await;
 
     let request = proto::WriteRequest {
@@ -467,7 +469,7 @@ async fn test_otel_mode_single_timeseries() {
 
 #[tokio::test]
 async fn test_hyperdx_mode_single_timeseries() {
-    let config = test_config_with_mode("hyperdx");
+    let config = test_config_with_mode(PrometheusRwMode::HyperDx);
     let (shutdown, metrics, url) = start_rw_handler(config).await;
 
     let request = proto::WriteRequest {

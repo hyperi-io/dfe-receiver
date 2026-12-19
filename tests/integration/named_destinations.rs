@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use bytes::Bytes;
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{
     Config, DestinationRef, DestinationSpec, GrpcDestination, SharedConfig,
 };
@@ -74,7 +75,7 @@ fn config_with(
     routes: Vec<(RuleConfig, String, DestinationRef)>,
 ) -> Config {
     let mut config = Config::default();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     config.routing.dlq.enabled = false;
     config.destinations.default = "loader".into();
     config.destinations.named = named;

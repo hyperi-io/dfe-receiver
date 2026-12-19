@@ -26,12 +26,13 @@ use dfe_receiver::config::Config;
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::Orchestrator;
 use dfe_receiver::tenancy::{Ingest, Principal};
+use scalo::metrics::MetricsManager;
 
 /// Full startup lifecycle: metrics init + pipeline build + process + shutdown.
 ///
 /// This is the exact path that panicked in production (issue #19) when
 /// `MetricsManager` was created twice. The test verifies that
-/// `Metrics::with_dfe_metrics()` returns a reusable manager and that
+/// `Metrics::register_on()` registers on one manager and that
 /// the full init sequence completes without panic.
 #[tokio::test]
 async fn test_full_startup_lifecycle() {
@@ -40,14 +41,15 @@ async fn test_full_startup_lifecycle() {
     config.destinations.default = "loader".into();
     config.loader.transport = "memory".to_string();
 
-    // Step 2: Create metrics with DFE groups -- this installs the global recorder.
-    // If this panics with SetRecorderError, the bug is back.
-    let (metrics_instance, metrics_manager) =
-        Metrics::with_dfe_metrics(Arc::new(config.scaling.build_pressure()));
-    let metrics = Arc::new(metrics_instance);
+    // Step 2: Create the manager and register the DFE groups on it -- the manager
+    // installs the global recorder. If this panics with SetRecorderError, the bug is back.
+    let mut manager = MetricsManager::new("dfe");
+    let metrics = Arc::new(Metrics::register_on(
+        Arc::new(config.scaling.build_pressure()),
+        &manager,
+    ));
 
     // Step 3: Verify the MetricsManager is usable (can set readiness check)
-    let mut manager = metrics_manager;
     manager.set_readiness_check(|| true);
 
     // Step 4: Create orchestrator (pipeline + sinks)

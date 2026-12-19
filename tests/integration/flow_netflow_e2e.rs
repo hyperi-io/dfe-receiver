@@ -35,6 +35,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{Config, SharedConfig};
 use dfe_receiver::pipeline::PipelineState;
 use dfe_receiver::server::flow::handler::FlowHandler;
@@ -90,7 +91,7 @@ fn flow_kafka_config(kf: &crate::common::KafkaTestConfig, topic_suffix: &str) ->
     let mut config = Config::default();
     // The HTTP server still needs a bind address, though this test never starts it.
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
 
     // Kafka destination
     config.kafka = kf.to_receiver_kafka_config();

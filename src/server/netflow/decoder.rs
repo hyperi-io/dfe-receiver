@@ -27,7 +27,9 @@ use crate::server::flow::dispatch::ProtocolKind;
 use crate::server::flow::metrics::FlowMetrics;
 use crate::server::flow::schema::CanonicalRecord;
 use bytes::BytesMut;
+use data_encoding::HEXLOWER;
 use jiff::{SignedDuration, Timestamp};
+use netgauze_flow_pkt::FlowInfo;
 use netgauze_flow_pkt::codec::{FlowInfoCodec, FlowInfoCodecDecoderError};
 use netgauze_flow_pkt::ie::Field;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -97,8 +99,6 @@ impl UptimeAnchor {
 
 #[derive(Debug, Error)]
 pub enum NetflowError {
-    #[error("template not yet received for exporter (observation_domain={observation_domain})")]
-    TemplateMiss { observation_domain: u32 },
     #[error("malformed packet: {0}")]
     Parse(String),
     #[error("io error: {0}")]
@@ -109,8 +109,7 @@ pub enum NetflowError {
 ///
 /// netgauze reports a data set for a template not yet seen as an inner parsing
 /// error whose variant differs between v9 and IPFIX. So anything but
-/// `Incomplete` is a parse error, a template miss included, and
-/// `dfe_flow_template_misses_total` stays at 0.
+/// `Incomplete` is a parse error, a template miss included.
 fn map_netgauze_error(err: &FlowInfoCodecDecoderError) -> NetflowError {
     match err {
         FlowInfoCodecDecoderError::IoError(s) => NetflowError::Parse(format!("io: {s}")),
@@ -471,13 +470,6 @@ impl FlowDecoder for NetflowDecoder {
     fn record_kind(record: &Self::Record) -> &'static str {
         record.fields.record_kind
     }
-
-    /// True only for `NetflowError::TemplateMiss`, which the netgauze decode
-    /// path never produces, so `dfe_transport_decode_err_total{reason=
-    /// "template_miss"}` stays at 0.
-    fn is_template_miss(err: &Self::DecodeError) -> bool {
-        matches!(err, NetflowError::TemplateMiss { .. })
-    }
 }
 
 /// The observation domain a v9 (`source_id`) or IPFIX header names, 0 for a
@@ -666,15 +658,13 @@ fn decode_v9_or_ipfix(
     let packet_seq = flow_info.sequence_number();
     // An IPFIX header has an export time and no uptime, so only v9 can anchor one.
     let anchor = match &flow_info {
-        NetgauzeFlowInfo::NetFlowV9(packet) => {
-            Timestamp::from_second(packet.unix_time().timestamp())
-                .ok()
-                .map(|export| UptimeAnchor {
-                    sys_up_ms: packet.sys_up_time(),
-                    export,
-                })
-        }
-        NetgauzeFlowInfo::IPFIX(_) => None,
+        FlowInfo::NetFlowV9(packet) => Timestamp::from_second(packet.unix_time().timestamp())
+            .ok()
+            .map(|export| UptimeAnchor {
+                sys_up_ms: packet.sys_up_time(),
+                export,
+            }),
+        FlowInfo::IPFIX(_) => None,
     };
 
     let mut records: Vec<NetflowRecord> = Vec::new();
@@ -902,36 +892,13 @@ fn map_cisco_unknown(id: u16, value: &[u8], out: &mut NetflowFields) {
         // Cisco's docs (ACL name hash + rule index). They contain non-UTF-8
         // bytes so we hex-encode for the canonical record.
         CISCO_IE_INGRESS_ACL_ID => {
-            out.acl_in_id = Some(hex_encode(value));
+            out.acl_in_id = Some(HEXLOWER.encode(value));
         }
         CISCO_IE_EGRESS_ACL_ID => {
-            out.acl_out_id = Some(hex_encode(value));
+            out.acl_out_id = Some(HEXLOWER.encode(value));
         }
         _ => {
             // Unmapped Cisco IE -- silently ignored. Add new arms as needed.
         }
     }
 }
-
-/// Lowercase hex encoding without separators. Small inline helper to avoid a
-/// new dep for this single use site.
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push(nybble_to_hex(b >> 4));
-        out.push(nybble_to_hex(b & 0x0F));
-    }
-    out
-}
-
-fn nybble_to_hex(n: u8) -> char {
-    match n {
-        0..=9 => (b'0' + n) as char,
-        10..=15 => (b'a' + (n - 10)) as char,
-        _ => '?',
-    }
-}
-
-/// Re-export of `netgauze_flow_pkt::FlowInfo` for downstream callers that want
-/// to inspect the typed netgauze object directly.
-pub use netgauze_flow_pkt::FlowInfo as NetgauzeFlowInfo;

@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::hmac;
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{
     Config, SharedConfig, WebhookAuthConfig, WebhookAuthMode, WebhookBody, WebhookCallerConfig,
 };
@@ -82,7 +83,7 @@ fn header_caller(name: &str, source: &str) -> WebhookCallerConfig {
 fn own_listener_config(callers: Vec<WebhookCallerConfig>) -> Config {
     let mut config = Config::default();
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     config.webhook.enabled = true;
     config.webhook.bind_address = Some("127.0.0.1:0".to_string());
     config.webhook.callers = callers;
@@ -97,7 +98,7 @@ fn own_listener_config(callers: Vec<WebhookCallerConfig>) -> Config {
 fn shared_listener_config(callers: Vec<WebhookCallerConfig>) -> Config {
     let mut config = Config::default();
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "bearer".to_string();
+    config.server.auth.mode = AuthMode::Bearer;
     config.server.auth.bearer.tokens = vec!["ingest-token".into()];
     config.webhook.enabled = true;
     config.webhook.bind_address = None;

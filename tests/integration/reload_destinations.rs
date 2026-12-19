@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{
     Config, DestinationSpec, DlqConfig, GrpcDestination, SharedConfig, SpilloverConfig,
 };
@@ -57,7 +58,7 @@ fn app_rule(value: &str) -> RuleConfig {
 fn loader_only(loader: &str) -> Config {
     let mut config = Config::default();
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     config.routing.dlq.enabled = false;
     config.destinations.default = "loader".into();
     config

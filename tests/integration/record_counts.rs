@@ -25,6 +25,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::Config;
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::{Orchestrator, PipelineState};
@@ -103,7 +104,7 @@ impl metrics::Recorder for CounterTotals {
 fn test_config() -> Config {
     let mut config = Config::default();
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     config.grpc.enabled = true;
     config.grpc.bind_address = "127.0.0.1:0".to_string();
     config.destinations.default = "loader".into();

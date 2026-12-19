@@ -26,6 +26,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{Config, WebhookAuthConfig, WebhookCallerConfig};
 
 use crate::common::peers::{
@@ -54,7 +55,7 @@ fn all_tls_config(pki: &Pki, client_auth: &str, secret: &str) -> (Config, Vec<Li
     let unauthenticated = client_auth != "required";
 
     config.server.bind_address = add("http");
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     config.server.tls = tls();
 
     config.grpc.enabled = true;
@@ -66,7 +67,7 @@ fn all_tls_config(pki: &Pki, client_auth: &str, secret: &str) -> (Config, Vec<Li
         config.otlp.enabled = true;
         config.otlp.grpc_bind_address = add("otlp-grpc");
         config.otlp.http_bind_address = add("otlp-http");
-        config.otlp.auth.mode = "none".to_string();
+        config.otlp.auth.mode = AuthMode::None;
         config.otlp.tls = tls();
     }
 
@@ -84,12 +85,12 @@ fn all_tls_config(pki: &Pki, client_auth: &str, secret: &str) -> (Config, Vec<Li
 
     config.splunk_hec.enabled = true;
     config.splunk_hec.bind_address = add("splunk-hec");
-    config.splunk_hec.auth.mode = "none".to_string();
+    config.splunk_hec.auth.mode = AuthMode::None;
     config.splunk_hec.tls = tls();
 
     config.prometheus_rw.enabled = true;
     config.prometheus_rw.bind_address = add("prometheus-rw");
-    config.prometheus_rw.auth.mode = "none".to_string();
+    config.prometheus_rw.auth.mode = AuthMode::None;
     config.prometheus_rw.tls = tls();
 
     // A webhook caller delivers to a Kafka topic, so the config needs a broker to be valid.
@@ -307,10 +308,10 @@ async fn client_certificates_are_required_on_every_mtls_listener() {
 
     let (mut receiver, listeners) = Receiver::start(&sink, || {
         let (mut config, listeners) = all_tls_config(&pki, "required", &secret);
-        config.grpc.auth.mode = "mtls".to_string();
+        config.grpc.auth.mode = AuthMode::Mtls;
         #[cfg(feature = "otlp")]
         {
-            config.otlp.auth.mode = "mtls".to_string();
+            config.otlp.auth.mode = AuthMode::Mtls;
         }
         let ready = listeners.iter().map(|l| l.addr).collect();
         (config, ready, listeners)

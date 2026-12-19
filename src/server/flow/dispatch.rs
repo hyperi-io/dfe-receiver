@@ -29,15 +29,6 @@ impl ProtocolKind {
         matches!(self, ProtocolKind::SflowV5)
     }
 
-    /// Drop-reason label for `dfe_flow_invalid_packet_total`.
-    pub fn drop_reason(self) -> &'static str {
-        match self {
-            ProtocolKind::TooShort => "too_short",
-            ProtocolKind::Unknown => "unknown_version",
-            _ => "ok",
-        }
-    }
-
     pub fn version_tag(self) -> &'static str {
         match self {
             ProtocolKind::NetflowV5 => "netflow_v5",
@@ -174,8 +165,6 @@ mod tests {
         assert!(!ProtocolKind::SflowV5.is_netflow_family());
         assert!(ProtocolKind::SflowV5.is_sflow());
         assert!(!ProtocolKind::NetflowV5.is_sflow());
-        assert_eq!(ProtocolKind::TooShort.drop_reason(), "too_short");
-        assert_eq!(ProtocolKind::Unknown.drop_reason(), "unknown_version");
         assert_eq!(ProtocolKind::NetflowV5.version_tag(), "netflow_v5");
     }
 }

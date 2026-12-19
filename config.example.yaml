@@ -640,7 +640,6 @@ file_sink:
   path: "/tmp/dfe-receiver-debug.ndjson"
 
 metrics:
-  enabled: true
   address: "0.0.0.0:9090"
 
 # --- Horizontal scaling pressure ---

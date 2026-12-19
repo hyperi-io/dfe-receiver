@@ -26,6 +26,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{BUS_DESTINATION, Config, SharedConfig};
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
@@ -39,11 +40,11 @@ use tokio_util::sync::CancellationToken;
 fn test_config() -> Config {
     let mut config = Config::default();
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     config.otlp.enabled = true;
     config.otlp.grpc_bind_address = "127.0.0.1:0".to_string();
     config.otlp.http_bind_address = "127.0.0.1:0".to_string();
-    config.otlp.auth.mode = "none".to_string();
+    config.otlp.auth.mode = AuthMode::None;
     // The loader on its memory transport: accepted, sent nowhere, no broker.
     config.destinations.default = "loader".into();
     config.loader.transport = "memory".to_string();
@@ -631,7 +632,7 @@ async fn test_otlp_bytes_received_tracked() {
 /// A config with OTLP bearer auth armed on both endpoints.
 fn bearer_config() -> Config {
     let mut config = test_config();
-    config.otlp.auth.mode = "bearer".to_string();
+    config.otlp.auth.mode = AuthMode::Bearer;
     config.otlp.auth.bearer.tokens = vec!["otlp-secret".into()];
     config
 }

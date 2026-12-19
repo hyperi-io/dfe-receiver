@@ -18,23 +18,58 @@
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 
 use crate::config::{IngestBindingsConfig, OrgBinding};
 
-/// The listeners a binding can name, by the transport label each records under.
-pub const LISTENERS: [&str; 11] = [
-    "http",
-    "grpc",
-    "otlp",
-    "splunk_hec",
-    "prometheus_rw",
-    "syslog",
-    "fluent",
-    "lumberjack",
-    "gelf",
-    "netflow",
-    "sflow",
-];
+/// A listener a binding can name.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Listener {
+    Http,
+    Grpc,
+    Otlp,
+    SplunkHec,
+    PrometheusRw,
+    Syslog,
+    Fluent,
+    Lumberjack,
+    Gelf,
+    Netflow,
+    Sflow,
+}
+
+impl Listener {
+    /// The transport label its records count under, the name a config binds it by.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Grpc => "grpc",
+            Self::Otlp => "otlp",
+            Self::SplunkHec => "splunk_hec",
+            Self::PrometheusRw => "prometheus_rw",
+            Self::Syslog => "syslog",
+            Self::Fluent => "fluent",
+            Self::Lumberjack => "lumberjack",
+            Self::Gelf => "gelf",
+            Self::Netflow => "netflow",
+            Self::Sflow => "sflow",
+        }
+    }
+}
 
 /// Longest credential id.
 const MAX_CREDENTIAL_ID_LEN: usize = 128;
@@ -151,7 +186,7 @@ impl Bindings {
         let listeners: FxHashMap<Box<str>, Binding> = config
             .listeners
             .iter()
-            .map(|(name, binding)| (Box::from(name.as_str()), build(binding)))
+            .map(|(listener, binding)| (Box::from(listener.label()), build(binding)))
             .collect();
         let unbound = Binding::new([], default_org_id.to_string());
         let names = credentials
@@ -204,8 +239,7 @@ pub fn is_credential_id(id: &str) -> bool {
 /// # Errors
 ///
 /// A message naming the first binding with no org, an empty org, a default
-/// outside its orgs, a malformed credential id, or a listener the receiver
-/// does not run.
+/// outside its orgs, or a malformed credential id.
 pub fn validate(config: &IngestBindingsConfig) -> Result<(), String> {
     for (id, binding) in &config.credentials {
         if !is_credential_id(id) {
@@ -217,14 +251,11 @@ pub fn validate(config: &IngestBindingsConfig) -> Result<(), String> {
         }
         validate_binding(&format!("ingest_bindings.credentials.{id}"), binding)?;
     }
-    for (name, binding) in &config.listeners {
-        if !LISTENERS.contains(&name.as_str()) {
-            return Err(format!(
-                "ingest_bindings.listeners.{name} names no listener; bind one of {}",
-                LISTENERS.join(", ")
-            ));
-        }
-        validate_binding(&format!("ingest_bindings.listeners.{name}"), binding)?;
+    for (listener, binding) in &config.listeners {
+        validate_binding(
+            &format!("ingest_bindings.listeners.{}", listener.label()),
+            binding,
+        )?;
     }
     Ok(())
 }
@@ -270,7 +301,7 @@ mod tests {
                 ),
                 ("beta".to_string(), binding(&["beta"], Some("beta"))),
             ]),
-            listeners: BTreeMap::from([("syslog".to_string(), binding(&["netops"], None))]),
+            listeners: BTreeMap::from([(Listener::Syslog, binding(&["netops"], None))]),
         }
     }
 
@@ -326,34 +357,43 @@ mod tests {
     #[test]
     fn a_binding_that_does_not_bind_is_refused() {
         let refused = [
-            ("credentials", "acme", binding(&[], None)),
-            ("credentials", "acme", binding(&["acme", ""], None)),
-            ("credentials", "acme", binding(&["acme"], Some("beta"))),
-            ("credentials", "acme:prod", binding(&["acme"], None)),
-            ("credentials", "-acme", binding(&["acme"], None)),
-            ("listeners", "syslogd", binding(&["acme"], None)),
+            ("acme", binding(&[], None)),
+            ("acme", binding(&["acme", ""], None)),
+            ("acme", binding(&["acme"], Some("beta"))),
+            ("acme:prod", binding(&["acme"], None)),
+            ("-acme", binding(&["acme"], None)),
         ];
-        for (kind, key, bad) in refused {
+        for (id, bad) in refused {
             let mut config = IngestBindingsConfig::default();
-            let map = if kind == "credentials" {
-                &mut config.credentials
-            } else {
-                &mut config.listeners
-            };
-            map.insert(key.to_string(), bad);
-            assert!(validate(&config).is_err(), "{kind}.{key} was accepted");
+            config.credentials.insert(id.to_string(), bad);
+            assert!(validate(&config).is_err(), "credentials.{id} was accepted");
         }
+        let mut config = IngestBindingsConfig::default();
+        config
+            .listeners
+            .insert(Listener::Syslog, binding(&[], None));
+        assert!(validate(&config).is_err(), "an empty listener binding");
         assert!(validate(&self::config()).is_ok());
     }
 
+    /// The name a config binds a listener by is the label its records count under.
     #[test]
-    fn every_listener_label_is_bindable() {
-        for listener in LISTENERS {
-            let config = IngestBindingsConfig {
-                listeners: BTreeMap::from([(listener.to_string(), binding(&["a"], None))]),
-                ..IngestBindingsConfig::default()
-            };
-            assert!(validate(&config).is_ok(), "{listener}");
+    fn every_listener_is_bound_by_its_label() {
+        for label in [
+            "http",
+            "grpc",
+            "otlp",
+            "splunk_hec",
+            "prometheus_rw",
+            "syslog",
+            "fluent",
+            "lumberjack",
+            "gelf",
+            "netflow",
+            "sflow",
+        ] {
+            let listener: Listener = serde_json::from_value(label.into()).expect(label);
+            assert_eq!(listener.label(), label);
         }
     }
 }
