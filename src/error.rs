@@ -31,14 +31,6 @@ pub enum Error {
     #[error("unsupported media: {0}")]
     UnsupportedMedia(String),
 
-    /// Routing error (no matching route, invalid field).
-    #[error("routing error: {0}")]
-    Routing(String),
-
-    /// Kafka producer error.
-    #[error("Kafka error: {0}")]
-    Kafka(String),
-
     /// I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -69,14 +61,6 @@ pub enum Error {
     /// Buffer/memory error.
     #[error("buffer error: {0}")]
     Buffer(String),
-
-    /// Shutdown requested.
-    #[error("shutdown requested")]
-    Shutdown,
-
-    /// Secrets management error.
-    #[error("secrets error: {0}")]
-    Secrets(#[from] scalo::SecretsError),
 }
 
 /// Result type alias for dfe-receiver operations.
@@ -97,18 +81,14 @@ impl Error {
         match self {
             Error::Validation(_)
             | Error::UnsupportedMedia(_)
-            | Error::Routing(_)
             | Error::Rejected(_)
             | Error::Auth(_) => false,
             Error::Config(_)
-            | Error::Kafka(_)
             | Error::Io(_)
             | Error::Tls(_)
             | Error::Server(_)
             | Error::Transport(_)
-            | Error::Buffer(_)
-            | Error::Shutdown
-            | Error::Secrets(_) => true,
+            | Error::Buffer(_) => true,
         }
     }
 
@@ -119,17 +99,13 @@ impl Error {
     pub fn public_message(&self) -> String {
         match self {
             Error::Validation(msg) | Error::UnsupportedMedia(msg) | Error::Auth(msg) => msg.clone(),
-            Error::Routing(_) => "routing error".to_string(),
             Error::Rejected(_) => "record rejected".to_string(),
             Error::Buffer(_) => "service under pressure".to_string(),
-            Error::Shutdown => "shutting down".to_string(),
             Error::Config(_)
-            | Error::Kafka(_)
             | Error::Io(_)
             | Error::Tls(_)
             | Error::Server(_)
-            | Error::Transport(_)
-            | Error::Secrets(_) => "service unavailable".to_string(),
+            | Error::Transport(_) => "service unavailable".to_string(),
         }
     }
 }
@@ -146,18 +122,6 @@ pub fn unavailable_response(message: &'static str) -> Response {
         message,
     )
         .into_response()
-}
-
-impl From<String> for Error {
-    fn from(s: String) -> Self {
-        Error::Config(s)
-    }
-}
-
-impl From<&str> for Error {
-    fn from(s: &str) -> Self {
-        Error::Config(s.to_string())
-    }
 }
 
 impl From<scalo::yaml::YamlError> for Error {
@@ -218,8 +182,6 @@ mod tests {
             (Error::Config("c".into()), "configuration error: c"),
             (Error::Validation("v".into()), "JSON validation failed: v"),
             (Error::UnsupportedMedia("m".into()), "unsupported media: m"),
-            (Error::Routing("r".into()), "routing error: r"),
-            (Error::Kafka("k".into()), "Kafka error: k"),
             (Error::Tls("t".into()), "TLS error: t"),
             (Error::Auth("a".into()), "authentication failed: a"),
             (Error::Server("s".into()), "server error: s"),
@@ -229,23 +191,10 @@ mod tests {
                 "record rejected by destination: rj",
             ),
             (Error::Buffer("b".into()), "buffer error: b"),
-            (Error::Shutdown, "shutdown requested"),
         ];
         for (err, expected) in cases {
             assert_eq!(err.to_string(), expected);
         }
-    }
-
-    #[test]
-    fn test_error_from_string() {
-        let err: Error = "test error".into();
-        assert!(matches!(err, Error::Config(_)));
-    }
-
-    #[test]
-    fn test_error_from_str() {
-        let err: Error = String::from("owned error").into();
-        assert!(matches!(err, Error::Config(_)));
     }
 
     #[test]
@@ -308,40 +257,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_response_routing_does_not_leak_details() {
-        // Routing errors should NOT leak internal details to clients
-        let (status, body) = response_status_and_body(Error::Routing(
-            "internal topic_not_found: secret_config_topic_42".into(),
-        ))
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        // Internal secrets must not appear in client response
-        assert!(
-            !body.contains("secret_config_topic"),
-            "internal routing details leaked: {body}"
-        );
-        assert!(body.contains("routing error"));
-    }
-
-    #[tokio::test]
-    async fn test_response_kafka_masked_as_service_unavailable() {
-        // Kafka errors should NOT leak broker addresses or topic names
-        let (status, body) = response_status_and_body(Error::Kafka(
-            "broker kafka-internal.svc.cluster.local:9092 timeout".into(),
-        ))
-        .await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(
-            !body.contains("kafka-internal"),
-            "internal broker address leaked: {body}"
-        );
-        assert!(
-            !body.contains("cluster.local"),
-            "cluster details leaked: {body}"
-        );
-    }
-
-    #[tokio::test]
     async fn test_response_transport_masked() {
         let (status, body) = response_status_and_body(Error::Transport(
             "connection refused to grpc://loader.internal:6000".into(),
@@ -359,13 +274,6 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         // Memory limits are sensitive infra info
         assert!(!body.contains("4GB"));
-    }
-
-    #[tokio::test]
-    async fn test_response_shutdown_returns_503() {
-        let (status, body) = response_status_and_body(Error::Shutdown).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(body.contains("shutting down"));
     }
 
     #[tokio::test]
@@ -414,8 +322,6 @@ mod tests {
             Error::Config("c".into()),
             Error::Validation("v".into()),
             Error::UnsupportedMedia("m".into()),
-            Error::Routing("r".into()),
-            Error::Kafka("k".into()),
             Error::Io(std::io::Error::other("io")),
             Error::Tls("t".into()),
             Error::Auth("a".into()),
@@ -423,8 +329,6 @@ mod tests {
             Error::Transport("tp".into()),
             Error::Rejected("rj".into()),
             Error::Buffer("b".into()),
-            Error::Shutdown,
-            Error::Secrets(scalo::SecretsError::NotFound("s".into())),
         ]
     }
 
@@ -437,7 +341,6 @@ mod tests {
                 err,
                 Error::Validation(_)
                     | Error::UnsupportedMedia(_)
-                    | Error::Routing(_)
                     | Error::Rejected(_)
                     | Error::Auth(_)
             );
@@ -475,15 +378,12 @@ mod tests {
         const SECRET: &str = "kafka-internal.svc:9092/etc/secrets";
         let every = [
             Error::Config(SECRET.into()),
-            Error::Routing(SECRET.into()),
-            Error::Kafka(SECRET.into()),
             Error::Io(std::io::Error::other(SECRET)),
             Error::Tls(SECRET.into()),
             Error::Server(SECRET.into()),
             Error::Transport(SECRET.into()),
             Error::Rejected(SECRET.into()),
             Error::Buffer(SECRET.into()),
-            Error::Secrets(scalo::SecretsError::NotFound(SECRET.into())),
         ];
         for err in every {
             let label = format!("{err:?}");

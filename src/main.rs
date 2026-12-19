@@ -124,13 +124,11 @@ impl ServiceApp for App {
         // Share the runtime's ScalingPressure engine (registered via
         // `scaling_components` above and served at `/scaling/pressure` to KEDA)
         // so the once-per-second `update_scaling` feed drives the gauge KEDA
-        // scales on. If the `scaling` feature/section is off the runtime hands
-        // back None; fall back to a standalone engine (byte-identical to the
-        // pre-share path).
+        // scales on. The `scaling` feature is on, so the runtime always builds it.
         let scaling = runtime
             .scaling
             .clone()
-            .unwrap_or_else(|| Arc::new(config.scaling.build_pressure()));
+            .ok_or_else(|| CliError::Service("the runtime built no scaling engine".into()))?;
         let metrics = Arc::new(Metrics::register_on(scaling, &runtime.metrics));
 
         // Use runtime's shutdown token (signal handler + K8s pre-stop delay)

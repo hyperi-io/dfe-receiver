@@ -24,6 +24,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{Config, SharedConfig, SpilloverConfig};
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
@@ -53,7 +54,7 @@ const READY_DEADLINE: Duration = Duration::from_secs(15);
 fn base_config() -> Config {
     let mut config = Config::default();
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     // The loader on its memory transport: accepted, sent nowhere, no broker.
     config.destinations.default = "loader".into();
     config.loader.transport = "memory".to_string();
@@ -240,7 +241,7 @@ async fn otlp_handler(grpc: &str, http: &str) -> OtlpHandler {
     config.otlp.enabled = true;
     config.otlp.grpc_bind_address = grpc.to_string();
     config.otlp.http_bind_address = http.to_string();
-    config.otlp.auth.mode = "none".to_string();
+    config.otlp.auth.mode = AuthMode::None;
     OtlpHandler::new(config.otlp.clone(), pipeline_for(&config).await, metrics())
 }
 
@@ -957,13 +958,13 @@ fn config_check(extra: &str) -> (bool, String) {
     (output.status.success(), printed)
 }
 
-/// Each config is refused with a message naming the key that fixes it.
+/// Each config is refused with a message naming the key or value that fixes it.
 #[test]
 fn a_config_that_reads_as_closed_and_is_not_refuses_to_start() {
     for (extra, names) in [
         (
             "server:\n  auth:\n    mode: bearrer\n",
-            "server.auth.mode is 'bearrer'",
+            "unknown variant `bearrer`, expected one of none, header, bearer, mtls, both",
         ),
         (
             "server:\n  ip_filter:\n    mode: allowlist\n    cidrs: []\n",

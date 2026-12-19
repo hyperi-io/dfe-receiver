@@ -758,7 +758,7 @@ mod tests {
 
     use super::*;
     use crate::config::{DlqConfig, IngestBindingsConfig, OrgBinding};
-    use crate::tenancy::Principal;
+    use crate::tenancy::{Listener, Principal};
 
     /// A fixed arrival time.
     const NOW: u128 = 1_760_000_000_000;
@@ -813,7 +813,7 @@ mod tests {
                 ("acme-agents".to_string(), bound(&["acme", "acme-dev"])),
                 ("beta-agents".to_string(), bound(&["beta"])),
             ]),
-            listeners: BTreeMap::from([("syslog".to_string(), bound(&["netops"]))]),
+            listeners: BTreeMap::from([(Listener::Syslog, bound(&["netops"]))]),
         };
         config
     }

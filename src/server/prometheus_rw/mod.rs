@@ -166,7 +166,7 @@ async fn run_prometheus_rw_server(
         TRANSPORT,
         shutdown.clone(),
     );
-    let mode = PrometheusRwMode::from_str(&config.mode);
+    let mode = config.mode;
 
     // `server.ip_filter` and `server.rate_limit` govern the ingest surface, not
     // one port of it.
@@ -448,7 +448,7 @@ mod tests {
         let config = PrometheusRwConfig::default();
         assert!(!config.enabled);
         assert_eq!(config.bind_address, "0.0.0.0:9091");
-        assert_eq!(config.mode, "native");
+        assert_eq!(config.mode, PrometheusRwMode::Native);
         assert_eq!(config.max_body_size, 10 * 1024 * 1024);
         assert_eq!(config.request_timeout_ms, 30_000);
     }

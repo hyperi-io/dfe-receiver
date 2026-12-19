@@ -25,6 +25,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{Config, SharedConfig};
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
@@ -46,7 +47,7 @@ use tokio_util::sync::CancellationToken;
 fn base_config() -> Config {
     let mut config = Config::default();
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     // The loader on its memory transport: accepted, sent nowhere, no broker.
     config.destinations.default = "loader".into();
     config.loader.transport = "memory".to_string();
@@ -306,7 +307,7 @@ const HEC: Endpoint = Endpoint {
 fn configure_hec(config: &mut Config) {
     config.splunk_hec.enabled = true;
     config.splunk_hec.bind_address = "127.0.0.1:0".to_string();
-    config.splunk_hec.auth.mode = "none".to_string();
+    config.splunk_hec.auth.mode = AuthMode::None;
 }
 
 fn build_hec(
@@ -347,7 +348,7 @@ const PROMETHEUS_RW: Endpoint = Endpoint {
 fn configure_rw(config: &mut Config) {
     config.prometheus_rw.enabled = true;
     config.prometheus_rw.bind_address = "127.0.0.1:0".to_string();
-    config.prometheus_rw.auth.mode = "none".to_string();
+    config.prometheus_rw.auth.mode = AuthMode::None;
 }
 
 fn build_rw(
@@ -390,7 +391,7 @@ fn configure_otlp(config: &mut Config) {
     config.otlp.enabled = true;
     config.otlp.grpc_bind_address = "127.0.0.1:0".to_string();
     config.otlp.http_bind_address = "127.0.0.1:0".to_string();
-    config.otlp.auth.mode = "none".to_string();
+    config.otlp.auth.mode = AuthMode::None;
 }
 
 #[cfg(feature = "otlp")]
@@ -561,7 +562,7 @@ impl GrpcPort {
             Self::Vector => {
                 config.grpc.enabled = true;
                 config.grpc.bind_address = "127.0.0.1:0".to_string();
-                config.grpc.auth.mode = "none".to_string();
+                config.grpc.auth.mode = AuthMode::None;
             }
             #[cfg(feature = "otlp")]
             Self::Otlp => configure_otlp(config),

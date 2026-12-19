@@ -602,14 +602,6 @@
         }
       }
     },
-    "metrics": {
-      "description": "Metrics configuration.",
-      "$ref": "#/$defs/MetricsConfig",
-      "default": {
-        "enabled": true,
-        "address": "0.0.0.0:9090"
-      }
-    },
     "scaling": {
       "description": "Scaling pressure configuration for KEDA autoscaling.",
       "$ref": "#/$defs/ScalingConfig",
@@ -1139,8 +1131,8 @@
       "type": "object",
       "properties": {
         "mode": {
-          "description": "Auth mode (none, header, bearer, mtls, both).",
-          "type": "string",
+          "description": "Auth mode: `none`, `header`, `bearer`, `mtls` or `both`.",
+          "$ref": "#/$defs/AuthMode",
           "default": "none"
         },
         "accepted_headers": {
@@ -1176,6 +1168,36 @@
           "default": []
         }
       }
+    },
+    "AuthMode": {
+      "description": "How a listener authenticates a request.",
+      "oneOf": [
+        {
+          "description": "No authentication required.",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "Header-based authentication (static values).",
+          "type": "string",
+          "const": "header"
+        },
+        {
+          "description": "Bearer token authentication (supports secret manager).",
+          "type": "string",
+          "const": "bearer"
+        },
+        {
+          "description": "mTLS client certificate authentication.",
+          "type": "string",
+          "const": "mtls"
+        },
+        {
+          "description": "Both header/bearer and mTLS required.",
+          "type": "string",
+          "const": "both"
+        }
+      ]
     },
     "AcceptedHeader": {
       "description": "Defines an accepted authentication header.",
@@ -1666,8 +1688,8 @@
           "default": "0.0.0.0:4318"
         },
         "mode": {
-          "description": "Conversion mode: \"hyperdx\" (default) or \"generic\".\n\n- `hyperdx`: JSON matching the OTel ClickHouse exporter schema\n  for direct dfe-hyperdx compatibility.\n- `generic`: Normalised JSON envelope with routing fields.",
-          "type": "string",
+          "description": "Conversion mode: `hyperdx` (default) or `generic`.\n\n- `hyperdx`: JSON matching the OTel ClickHouse exporter schema\n  for direct dfe-hyperdx compatibility.\n- `generic`: Normalised JSON envelope with routing fields.",
+          "$ref": "#/$defs/OtlpMode",
           "default": "hyperdx"
         },
         "tls": {
@@ -1724,6 +1746,21 @@
           "default": 9000
         }
       }
+    },
+    "OtlpMode": {
+      "description": "OTLP conversion output mode.",
+      "oneOf": [
+        {
+          "description": "HyperDX-compatible: JSON matching ClickHouse OTel schema.",
+          "type": "string",
+          "const": "hyperdx"
+        },
+        {
+          "description": "Generic: normalised JSON envelope with routing fields.",
+          "type": "string",
+          "const": "generic"
+        }
+      ]
     },
     "LumberjackConfig": {
       "description": "Lumberjack v2 (Beats) protocol configuration.\n\nAccepts data from Elastic Beats agents (Filebeat, Winlogbeat, etc.)\nover the Lumberjack v2 wire protocol on TCP/TLS.",
@@ -2073,8 +2110,8 @@
           "default": "0.0.0.0:9091"
         },
         "mode": {
-          "description": "Output mode: \"native\" (default), \"otel\", or \"hyperdx\".\n- `native`: Flat JSON with labels as top-level fields.\n- `otel`: Generic OTel JSON envelope (snake_case, RFC 3339).\n- `hyperdx`: dfe-hyperdx ClickHouse-compatible JSON (PascalCase, DateTime64).",
-          "type": "string",
+          "description": "Output mode: `native` (default), `otel` or `hyperdx`.\n- `native`: Flat JSON with labels as top-level fields.\n- `otel`: Generic OTel JSON envelope (snake_case, RFC 3339).\n- `hyperdx`: dfe-hyperdx ClickHouse-compatible JSON (PascalCase, DateTime64).",
+          "$ref": "#/$defs/PrometheusRwMode",
           "default": "native"
         },
         "max_body_size": {
@@ -2131,6 +2168,26 @@
           }
         }
       }
+    },
+    "PrometheusRwMode": {
+      "description": "Prometheus Remote Write output mode.",
+      "oneOf": [
+        {
+          "description": "Flat JSON with labels as top-level fields (default).",
+          "type": "string",
+          "const": "native"
+        },
+        {
+          "description": "Generic OTel JSON envelope (matches OTLP generic mode).",
+          "type": "string",
+          "const": "otel"
+        },
+        {
+          "description": "HyperDX ClickHouse-compatible JSON (matches OTLP HyperDX mode).",
+          "type": "string",
+          "const": "hyperdx"
+        }
+      ]
     },
     "FluentConfig": {
       "description": "Fluent Forward protocol configuration.\n\nAccepts data from Fluentd and Fluent Bit agents over the Forward\nprotocol (msgpack over TCP) on the standard port 24224.\n\nThere is no `auth` block: the Forward frames this handler reads carry no\ncredential. Close the port at the handshake with `tls.client_auth:\nrequired`, or set `accept_unauthenticated` and restrict the senders with a\n`server.ip_filter` allowlist.",
@@ -3066,9 +3123,42 @@
         "listeners": {
           "description": "By listener, for a request that carries no credential the receiver can\nname: `http`, `grpc`, `otlp`, `splunk_hec`, `prometheus_rw`, `syslog`,\n`fluent`, `lumberjack`, `gelf`, `netflow`, `sflow`.",
           "type": "object",
-          "additionalProperties": {
-            "$ref": "#/$defs/OrgBinding"
+          "properties": {
+            "fluent": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "gelf": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "grpc": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "http": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "lumberjack": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "netflow": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "otlp": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "prometheus_rw": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "sflow": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "splunk_hec": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "syslog": {
+              "$ref": "#/$defs/OrgBinding"
+            }
           },
+          "additionalProperties": false,
           "default": {}
         }
       },
@@ -3616,22 +3706,6 @@
           "format": "uint64",
           "minimum": 0,
           "default": null
-        }
-      }
-    },
-    "MetricsConfig": {
-      "description": "Metrics configuration.",
-      "type": "object",
-      "properties": {
-        "enabled": {
-          "description": "Enable metrics.",
-          "type": "boolean",
-          "default": true
-        },
-        "address": {
-          "description": "Metrics server address.",
-          "type": "string",
-          "default": "0.0.0.0:9090"
         }
       }
     },

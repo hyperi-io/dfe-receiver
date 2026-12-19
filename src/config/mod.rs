@@ -42,7 +42,11 @@ use serde::{Deserialize, Serialize};
 use scalo::scaling::{ScalingComponent, ScalingPressure, ScalingPressureConfig};
 
 use crate::error::{Error, Result};
+#[cfg(feature = "otlp")]
+use crate::server::otlp::convert::OtlpMode;
+use crate::server::prometheus_rw::convert::PrometheusRwMode;
 use crate::server::tls::{Handshake, parse_client_auth};
+use crate::tenancy::Listener;
 use scalo::tls::{ClientAuth, KeyShare, ProfileSettings};
 
 /// Environment variable prefix for configuration.
@@ -124,9 +128,6 @@ pub struct Config {
     /// Buffer and memory configuration.
     pub buffer: BufferConfig,
 
-    /// Metrics configuration.
-    pub metrics: MetricsConfig,
-
     /// Scaling pressure configuration for KEDA autoscaling.
     pub scaling: ScalingConfig,
 
@@ -167,7 +168,6 @@ impl Default for Config {
             kafka: KafkaConfig::default(),
             loader: LoaderConfig::default(),
             buffer: BufferConfig::default(),
-            metrics: MetricsConfig::default(),
             scaling: ScalingConfig::default(),
             config_reload_secs: 0,
             config_path: None,
@@ -588,16 +588,6 @@ impl Config {
             exception_resolves(scope, tls)?;
         }
 
-        // A mode the parser does not recognise is refused on every listener,
-        // running or not: it is a typo whichever block it sits in.
-        known_mode("server", &self.server.auth)?;
-        known_mode("grpc", &self.grpc.auth)?;
-        #[cfg(feature = "otlp")]
-        known_mode("otlp", &self.otlp.auth)?;
-        known_mode("lumberjack", &self.lumberjack.auth)?;
-        known_mode("splunk_hec", &self.splunk_hec.auth)?;
-        known_mode("syslog", &self.syslog.auth)?;
-        known_mode("prometheus_rw", &self.prometheus_rw.auth)?;
         bearer_entries_parse("server", &self.server.auth)?;
         bearer_entries_parse("grpc", &self.grpc.auth)?;
         #[cfg(feature = "otlp")]
@@ -737,25 +727,6 @@ fn ip_filter_parses(scope: &str, filter: &IpFilterConfig) -> Result<()> {
         .map_err(|e| Error::Config(format!("{scope}: {e}")))
 }
 
-/// The five modes `AuthMode::parse` recognises.
-const AUTH_MODES: [&str; 5] = ["none", "header", "bearer", "mtls", "both"];
-
-/// Refuse a mode string outside [`AUTH_MODES`], an empty one included.
-///
-/// The request path refuses every request under a mode it cannot parse, so
-/// a typo ("bearrer", "Bearer Token") would otherwise start a listener that
-/// answers nobody.
-fn known_mode(scope: &str, auth: &AuthConfig) -> Result<()> {
-    if crate::server::auth::AuthMode::parse(&auth.mode).is_some() {
-        return Ok(());
-    }
-    Err(Error::Config(format!(
-        "{scope}.auth.mode is '{}', which is not one of {}",
-        auth.mode,
-        AUTH_MODES.join(", ")
-    )))
-}
-
 /// Refuse a static bearer token entry whose credential id is malformed.
 ///
 /// The message names the listener and never the entry, which holds the token.
@@ -770,8 +741,8 @@ fn bearer_entries_parse(scope: &str, auth: &AuthConfig) -> Result<()> {
 /// No header is accepted implicitly, so without `accepted_headers`, the
 /// legacy `header_name` or a bearer token, every request is answered 500.
 fn header_credentials_configured(scope: &str, auth: &AuthConfig) -> Result<()> {
-    let mode = auth.mode.to_ascii_lowercase();
-    if mode != "header" && mode != "both" {
+    let mode = auth.mode;
+    if !matches!(mode, AuthMode::Header | AuthMode::Both) {
         return Ok(());
     }
     let headers = auth.effective_headers();
@@ -892,8 +863,8 @@ fn syslog_is_accepted(accept_unauthenticated: bool) -> Result<()> {
 /// while reading as though it does. `optional` is not enough -- it validates a
 /// certificate when one is offered and admits clients that offer none.
 fn cert_half_is_enforced(scope: &str, auth: &AuthConfig, tls: &TlsConfig) -> Result<()> {
-    let mode = auth.mode.to_ascii_lowercase();
-    if mode != "mtls" && mode != "both" {
+    let mode = auth.mode;
+    if !mode.requires_client_certificate() {
         return Ok(());
     }
     if !tls.enabled {
@@ -921,8 +892,8 @@ fn cert_half_is_enforced(scope: &str, auth: &AuthConfig, tls: &TlsConfig) -> Res
 /// calls `validate_header_auth`, so an `accepted_headers` list configured
 /// against those ports is never consulted.
 fn bearer_only(scope: &str, auth: &AuthConfig) -> Result<()> {
-    let mode = auth.mode.to_ascii_lowercase();
-    if mode != "header" && mode != "both" {
+    let mode = auth.mode;
+    if !matches!(mode, AuthMode::Header | AuthMode::Both) {
         return Ok(());
     }
     Err(Error::Config(format!(
@@ -938,8 +909,8 @@ fn bearer_only(scope: &str, auth: &AuthConfig) -> Result<()> {
 /// block: neither wire protocol carries a credential to check. A mode written
 /// there changed nothing and reported nothing.
 fn no_application_auth(scope: &str, auth: &AuthConfig) -> Result<()> {
-    let mode = auth.mode.to_ascii_lowercase();
-    if mode == "none" {
+    let mode = auth.mode;
+    if mode == AuthMode::None {
         return Ok(());
     }
     Err(Error::Config(format!(
@@ -1465,12 +1436,58 @@ fn removed_kafka_key_file<'de, D: serde::Deserializer<'de>>(
     Err(removed("key_file", "client_key_path"))
 }
 
+/// How a listener authenticates a request.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthMode {
+    /// No authentication required.
+    #[default]
+    None,
+    /// Header-based authentication (static values).
+    Header,
+    /// Bearer token authentication (supports secret manager).
+    Bearer,
+    /// mTLS client certificate authentication.
+    Mtls,
+    /// Both header/bearer and mTLS required.
+    Both,
+}
+
+impl AuthMode {
+    /// The name the config spells this mode with.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Header => "header",
+            Self::Bearer => "bearer",
+            Self::Mtls => "mtls",
+            Self::Both => "both",
+        }
+    }
+
+    /// Whether this mode's certificate half is checked, which only the TLS
+    /// handshake does.
+    #[must_use]
+    pub const fn requires_client_certificate(self) -> bool {
+        matches!(self, Self::Mtls | Self::Both)
+    }
+}
+
+impl std::fmt::Display for AuthMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 /// Authentication configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct AuthConfig {
-    /// Auth mode (none, header, bearer, mtls, both).
-    pub mode: String,
+    /// Auth mode: `none`, `header`, `bearer`, `mtls` or `both`.
+    pub mode: AuthMode,
 
     /// List of accepted headers (any one must match).
     /// Each entry defines a header name and its allowed values.
@@ -1554,7 +1571,7 @@ pub struct AcceptedHeader {
 impl Default for AuthConfig {
     fn default() -> Self {
         Self {
-            mode: "none".to_string(),
+            mode: AuthMode::None,
             accepted_headers: vec![],
             bearer: BearerConfig::default(),
             // Legacy fields for backwards compatibility
@@ -1619,7 +1636,7 @@ impl Default for GrpcConfig {
             bind_address: "0.0.0.0:6000".to_string(),
             tls: TlsConfig::default(),
             auth: AuthConfig {
-                mode: "none".to_string(),
+                mode: AuthMode::None,
                 ..AuthConfig::default()
             },
             max_message_size: DEFAULT_GRPC_MAX_MESSAGE_SIZE,
@@ -1642,12 +1659,12 @@ pub struct OtlpConfig {
     /// Bind address for OTLP HTTP (standard port 4318).
     pub http_bind_address: String,
 
-    /// Conversion mode: "hyperdx" (default) or "generic".
+    /// Conversion mode: `hyperdx` (default) or `generic`.
     ///
     /// - `hyperdx`: JSON matching the OTel ClickHouse exporter schema
     ///   for direct dfe-hyperdx compatibility.
     /// - `generic`: Normalised JSON envelope with routing fields.
-    pub mode: String,
+    pub mode: OtlpMode,
 
     /// TLS configuration for OTLP endpoints.
     pub tls: TlsConfig,
@@ -1681,10 +1698,10 @@ impl Default for OtlpConfig {
             enabled: false,
             grpc_bind_address: "0.0.0.0:4317".to_string(),
             http_bind_address: "0.0.0.0:4318".to_string(),
-            mode: "hyperdx".to_string(),
+            mode: OtlpMode::HyperDx,
             tls: TlsConfig::default(),
             auth: AuthConfig {
-                mode: "none".to_string(),
+                mode: AuthMode::None,
                 ..AuthConfig::default()
             },
             max_message_size: DEFAULT_GRPC_MAX_MESSAGE_SIZE,
@@ -1730,7 +1747,7 @@ impl Default for LumberjackConfig {
             bind_address: "0.0.0.0:5044".to_string(),
             tls: TlsConfig::default(),
             auth: AuthConfig {
-                mode: "none".to_string(),
+                mode: AuthMode::None,
                 ..AuthConfig::default()
             },
             accept_unauthenticated: false,
@@ -1793,7 +1810,7 @@ impl Default for SplunkHecConfig {
             raw_capture: RawCaptureConfig::default(),
             tls: TlsConfig::default(),
             auth: AuthConfig {
-                mode: "none".to_string(),
+                mode: AuthMode::None,
                 ..AuthConfig::default()
             },
             acknowledgements: AcknowledgementsConfig::default(),
@@ -1901,7 +1918,7 @@ impl Default for SyslogConfig {
             raw_capture: RawCaptureConfig::default(),
             tls: TlsConfig::default(),
             auth: AuthConfig {
-                mode: "none".to_string(),
+                mode: AuthMode::None,
                 ..AuthConfig::default()
             },
             accept_unauthenticated: false,
@@ -1921,11 +1938,11 @@ pub struct PrometheusRwConfig {
     /// Bind address for HTTP listener.
     pub bind_address: String,
 
-    /// Output mode: "native" (default), "otel", or "hyperdx".
+    /// Output mode: `native` (default), `otel` or `hyperdx`.
     /// - `native`: Flat JSON with labels as top-level fields.
     /// - `otel`: Generic OTel JSON envelope (snake_case, RFC 3339).
     /// - `hyperdx`: dfe-hyperdx ClickHouse-compatible JSON (PascalCase, DateTime64).
-    pub mode: String,
+    pub mode: PrometheusRwMode,
 
     /// Maximum request body size in bytes.
     pub max_body_size: usize,
@@ -1949,12 +1966,12 @@ impl Default for PrometheusRwConfig {
         Self {
             enabled: false,
             bind_address: "0.0.0.0:9091".to_string(),
-            mode: "native".to_string(),
+            mode: PrometheusRwMode::Native,
             max_body_size: 10 * 1024 * 1024,
             request_timeout_ms: 30_000,
             tls: TlsConfig::default(),
             auth: AuthConfig {
-                mode: "none".to_string(),
+                mode: AuthMode::None,
                 ..AuthConfig::default()
             },
             acknowledgements: AcknowledgementsConfig::default(),
@@ -2407,7 +2424,7 @@ pub struct IngestBindingsConfig {
     /// By listener, for a request that carries no credential the receiver can
     /// name: `http`, `grpc`, `otlp`, `splunk_hec`, `prometheus_rw`, `syslog`,
     /// `fluent`, `lumberjack`, `gelf`, `netflow`, `sflow`.
-    pub listeners: std::collections::BTreeMap<String, OrgBinding>,
+    pub listeners: std::collections::BTreeMap<Listener, OrgBinding>,
 }
 
 /// The orgs one principal's records may land in.
@@ -3172,26 +3189,6 @@ impl Default for SpilloverConfig {
     }
 }
 
-/// Metrics configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(default)]
-pub struct MetricsConfig {
-    /// Enable metrics.
-    pub enabled: bool,
-
-    /// Metrics server address.
-    pub address: String,
-}
-
-impl Default for MetricsConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            address: "0.0.0.0:9090".to_string(),
-        }
-    }
-}
-
 /// Scaling pressure configuration for KEDA autoscaling.
 ///
 /// Configures the weighted composite metric that KEDA uses to scale the receiver.
@@ -3439,7 +3436,7 @@ mod tests {
         // and each test below fails only on the auth rule it is about.
         config.destinations.default = "loader".into();
         config.loader.transport = "grpc".to_string();
-        config.server.auth.mode = "mtls".to_string();
+        config.server.auth.mode = AuthMode::Mtls;
 
         let err = config.validate().expect_err("must not start");
         assert!(
@@ -3457,7 +3454,7 @@ mod tests {
         // and each test below fails only on the auth rule it is about.
         config.destinations.default = "loader".into();
         config.loader.transport = "grpc".to_string();
-        config.server.auth.mode = "mtls".to_string();
+        config.server.auth.mode = AuthMode::Mtls;
         config.server.tls.enabled = true;
         config.server.tls.client_auth = "optional".to_string();
 
@@ -3475,7 +3472,7 @@ mod tests {
         // and each test below fails only on the auth rule it is about.
         config.destinations.default = "loader".into();
         config.loader.transport = "grpc".to_string();
-        config.server.auth.mode = "mtls".to_string();
+        config.server.auth.mode = AuthMode::Mtls;
         config.server.tls.enabled = true;
         config.server.tls.client_auth = "required".to_string();
 
@@ -3503,7 +3500,7 @@ mod tests {
         // token half runs in the request path, so with TLS off the deployment
         // gets one of the two things it asked for and no word about the other.
         let mut config = auth_base();
-        config.server.auth.mode = "both".to_string();
+        config.server.auth.mode = AuthMode::Both;
         config.server.auth.accepted_headers = vec![AcceptedHeader {
             name: "x-api-key".to_string(),
             values: vec!["k".into()],
@@ -3519,7 +3516,7 @@ mod tests {
     #[test]
     fn both_mode_with_required_client_auth_is_accepted() {
         let mut config = auth_base();
-        config.server.auth.mode = "both".to_string();
+        config.server.auth.mode = AuthMode::Both;
         config.server.auth.accepted_headers = vec![AcceptedHeader {
             name: "x-api-key".to_string(),
             values: vec!["k".into()],
@@ -3535,7 +3532,7 @@ mod tests {
     #[test]
     fn an_aws_bearer_secret_source_is_accepted() {
         let mut config = auth_base();
-        config.server.auth.mode = "bearer".to_string();
+        config.server.auth.mode = AuthMode::Bearer;
         config.server.auth.bearer.secret_source =
             Some("aws:dfe/ingest/bearer-tokens/http".to_string());
 
@@ -3548,7 +3545,7 @@ mod tests {
         // for mtls -- so this admitted every HEC post on 8088.
         let mut config = auth_base();
         config.splunk_hec.enabled = true;
-        config.splunk_hec.auth.mode = "mtls".to_string();
+        config.splunk_hec.auth.mode = AuthMode::Mtls;
 
         let err = config.validate().expect_err("must not start");
         assert!(
@@ -3561,7 +3558,7 @@ mod tests {
     fn mtls_on_an_enabled_prometheus_rw_listener_is_refused() {
         let mut config = auth_base();
         config.prometheus_rw.enabled = true;
-        config.prometheus_rw.auth.mode = "mtls".to_string();
+        config.prometheus_rw.auth.mode = AuthMode::Mtls;
 
         let err = config.validate().expect_err("must not start");
         assert!(
@@ -3577,9 +3574,9 @@ mod tests {
         // one case where inert is honest. Refusing here would be noise.
         let mut config = auth_base();
         config.splunk_hec.enabled = false;
-        config.splunk_hec.auth.mode = "mtls".to_string();
+        config.splunk_hec.auth.mode = AuthMode::Mtls;
         config.syslog.enabled = false;
-        config.syslog.auth.mode = "bearer".to_string();
+        config.syslog.auth.mode = AuthMode::Bearer;
 
         assert!(config.validate().is_ok());
     }
@@ -3591,7 +3588,7 @@ mod tests {
         // list configured here is never read.
         let mut config = auth_base();
         config.grpc.enabled = true;
-        config.grpc.auth.mode = "header".to_string();
+        config.grpc.auth.mode = AuthMode::Header;
         config.grpc.auth.accepted_headers = vec![AcceptedHeader {
             name: "x-api-key".to_string(),
             values: vec!["k".into()],
@@ -3608,7 +3605,7 @@ mod tests {
     fn bearer_mode_on_grpc_is_accepted() {
         let mut config = auth_base();
         config.grpc.enabled = true;
-        config.grpc.auth.mode = "bearer".to_string();
+        config.grpc.auth.mode = AuthMode::Bearer;
         config.grpc.auth.bearer.tokens = vec!["t".into()];
 
         assert!(config.validate().is_ok());
@@ -3621,7 +3618,7 @@ mod tests {
         // wide-open 514 that read as authenticated.
         let mut config = auth_base();
         config.syslog.enabled = true;
-        config.syslog.auth.mode = "bearer".to_string();
+        config.syslog.auth.mode = AuthMode::Bearer;
         config.syslog.auth.bearer.tokens = vec!["t".into()];
 
         let err = config.validate().expect_err("must not start");
@@ -3639,7 +3636,7 @@ mod tests {
     fn an_auth_mode_on_lumberjack_is_refused() {
         let mut config = auth_base();
         config.lumberjack.enabled = true;
-        config.lumberjack.auth.mode = "bearer".to_string();
+        config.lumberjack.auth.mode = AuthMode::Bearer;
 
         let err = config.validate().expect_err("must not start");
         assert!(
@@ -3885,20 +3882,45 @@ mod tests {
         assert!(config.validate().is_ok());
     }
 
-    #[test]
-    fn a_misspelled_auth_mode_is_refused() {
-        let mut config = auth_base();
-        config.server.auth.mode = "bearrer".to_string();
+    /// Load each `(yaml, fragment)` as `--config` does and assert the load fails
+    /// with a message holding `fragment`.
+    fn assert_refused_at_load(cases: &[(&str, &str)]) {
+        for (yaml, fragment) in cases {
+            let err = load_with_transport_env(yaml, None)
+                .expect_err(yaml)
+                .to_string();
+            assert!(err.contains(fragment), "{yaml}: got {err}");
+        }
+    }
 
-        let err = config.validate().expect_err("must not start").to_string();
-        assert!(
-            err.contains("'bearrer'"),
-            "the error must name the value, got: {err}"
-        );
-        assert!(
-            err.contains("none, header, bearer, mtls, both"),
-            "the error must name the valid set, got: {err}"
-        );
+    /// A mode, or a listener binding, outside the documented set fails the
+    /// load and names the value, on every listener's block and whether or not
+    /// the listener runs: enabling it later must not be what surfaces a typo.
+    #[test]
+    fn a_value_outside_the_documented_set_is_refused_at_load() {
+        assert_refused_at_load(&[
+            ("server:\n  auth:\n    mode: bearrer\n", "bearrer"),
+            ("server:\n  auth:\n    mode: \"\"\n", "unknown variant"),
+            ("grpc:\n  auth:\n    mode: Bearer Token\n", "Bearer Token"),
+            ("lumberjack:\n  auth:\n    mode: bearrer\n", "bearrer"),
+            ("splunk_hec:\n  auth:\n    mode: bearrer\n", "bearrer"),
+            ("syslog:\n  auth:\n    mode: bearrer\n", "bearrer"),
+            ("prometheus_rw:\n  auth:\n    mode: bearrer\n", "bearrer"),
+            ("prometheus_rw:\n  mode: native2\n", "native2"),
+            (
+                "ingest_bindings:\n  listeners:\n    syslogd:\n      orgs: [acme]\n",
+                "syslogd",
+            ),
+        ]);
+    }
+
+    #[cfg(feature = "otlp")]
+    #[test]
+    fn an_otlp_value_outside_the_documented_set_is_refused_at_load() {
+        assert_refused_at_load(&[
+            ("otlp:\n  auth:\n    mode: bearrer\n", "bearrer"),
+            ("otlp:\n  mode: hyperdx2\n", "hyperdx2"),
+        ]);
     }
 
     /// A client certificate mode the TLS builders do not know starts a
@@ -4001,53 +4023,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_empty_auth_mode_is_refused() {
-        let mut config = auth_base();
-        config.server.auth.mode = String::new();
-        let err = config.validate().expect_err("must not start").to_string();
-        assert!(err.contains("server.auth.mode is ''"), "{err}");
-    }
-
-    /// A typo is refused in the block of a listener that is not running too:
-    /// enabling the listener later must not be what surfaces it.
-    #[test]
-    fn a_misspelled_auth_mode_on_a_disabled_listener_is_refused() {
-        for scope in [
-            "grpc",
-            "lumberjack",
-            "splunk_hec",
-            "syslog",
-            "prometheus_rw",
-        ] {
-            let mut config = auth_base();
-            let auth = match scope {
-                "grpc" => &mut config.grpc.auth,
-                "lumberjack" => &mut config.lumberjack.auth,
-                "splunk_hec" => &mut config.splunk_hec.auth,
-                "syslog" => &mut config.syslog.auth,
-                _ => &mut config.prometheus_rw.auth,
-            };
-            auth.mode = "Bearer Token".to_string();
-            let err = config.validate().expect_err(scope).to_string();
-            assert!(err.contains(&format!("{scope}.auth.mode")), "{err}");
-        }
-    }
-
-    #[cfg(feature = "otlp")]
-    #[test]
-    fn a_misspelled_auth_mode_on_a_disabled_otlp_listener_is_refused() {
-        let mut config = auth_base();
-        config.otlp.auth.mode = "Bearer Token".to_string();
-        let err = config.validate().expect_err("must not start").to_string();
-        assert!(err.contains("otlp.auth.mode"), "{err}");
-    }
-
     /// With no implicit header, `header` mode needs one written down.
     #[test]
     fn header_mode_with_nothing_to_accept_is_refused() {
         let mut config = auth_base();
-        config.server.auth.mode = "header".to_string();
+        config.server.auth.mode = AuthMode::Header;
         let err = config.validate().expect_err("must not start").to_string();
         assert!(err.contains("server.auth.accepted_headers"), "{err}");
 
@@ -4080,33 +4060,31 @@ mod tests {
     fn header_mode_with_nothing_to_accept_is_refused_on_hec_and_remote_write() {
         let mut config = auth_base();
         config.splunk_hec.enabled = true;
-        config.splunk_hec.auth.mode = "header".to_string();
+        config.splunk_hec.auth.mode = AuthMode::Header;
         let err = config.validate().expect_err("must not start").to_string();
         assert!(err.contains("splunk_hec.auth.accepted_headers"), "{err}");
 
         let mut config = auth_base();
         config.prometheus_rw.enabled = true;
-        config.prometheus_rw.auth.mode = "header".to_string();
+        config.prometheus_rw.auth.mode = AuthMode::Header;
         let err = config.validate().expect_err("must not start").to_string();
         assert!(err.contains("prometheus_rw.auth.accepted_headers"), "{err}");
     }
 
     #[test]
     fn every_documented_auth_mode_is_accepted_on_the_server_listener() {
-        // The five AuthMode::parse recognises, so known_mode can never
-        // drift away from the parser it guards.
-        for mode in ["none", "header", "bearer"] {
+        for mode in [AuthMode::None, AuthMode::Header, AuthMode::Bearer] {
             let mut config = auth_base();
-            config.server.auth.mode = mode.to_string();
+            config.server.auth.mode = mode;
             config.server.auth.accepted_headers = vec![AcceptedHeader {
                 name: "x-api-key".to_string(),
                 values: vec!["k".into()],
             }];
             assert!(config.validate().is_ok(), "{mode} must be accepted");
         }
-        for mode in ["mtls", "both"] {
+        for mode in [AuthMode::Mtls, AuthMode::Both] {
             let mut config = auth_base();
-            config.server.auth.mode = mode.to_string();
+            config.server.auth.mode = mode;
             config.server.auth.accepted_headers = vec![AcceptedHeader {
                 name: "x-api-key".to_string(),
                 values: vec!["k".into()],
@@ -5117,13 +5095,12 @@ webhook:
         });
     }
 
-    /// scalo's runtime reads the metrics address and the scaling gate from the
-    /// cascade, never from the receiver's typed config, so a flat name for them
-    /// would set a field nothing reads. Left unread, scalo warns about it.
+    /// scalo's runtime reads the scaling gate from the cascade, never from the
+    /// receiver's typed config, so a flat name for it would set a field nothing
+    /// reads. Left unread, scalo warns about it.
     #[test]
     fn flat_env_names_for_cascade_sections_set_nothing() {
         let env = [
-            ("DFE_RECEIVER_METRICS_ADDRESS", "0.0.0.0:8888"),
             ("DFE_RECEIVER_SCALING_ENABLED", "false"),
             ("DFE_RECEIVER_SCALING_MEMORY_GATE_THRESHOLD", "0.5"),
         ];
@@ -5131,7 +5108,6 @@ webhook:
             let mut config = Config::default();
             config.apply_flat_env(ENV_PREFIX);
             let default = Config::default();
-            assert_eq!(config.metrics.address, default.metrics.address);
             assert_eq!(config.scaling.enabled, default.scaling.enabled);
             assert!(
                 (config.scaling.memory_gate_threshold - default.scaling.memory_gate_threshold)
@@ -5968,7 +5944,10 @@ ingest_bindings:
             config.ingest_bindings.credentials["acme-ingest"].orgs,
             ["acme", "acme-lab"]
         );
-        assert_eq!(config.ingest_bindings.listeners["syslog"].orgs, ["acme"]);
+        assert_eq!(
+            config.ingest_bindings.listeners[&Listener::Syslog].orgs,
+            ["acme"]
+        );
         crate::routing::compile_rules(&config).unwrap();
         crate::tenancy::validate(&config.ingest_bindings).unwrap();
     }

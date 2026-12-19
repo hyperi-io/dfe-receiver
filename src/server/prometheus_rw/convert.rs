@@ -43,7 +43,18 @@ pub const SOURCE: &str = "prometheus";
 // ---------------------------------------------------------------------------
 
 /// Prometheus Remote Write output mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum PrometheusRwMode {
     /// Flat JSON with labels as top-level fields (default).
     #[default]
@@ -52,16 +63,6 @@ pub enum PrometheusRwMode {
     OTel,
     /// HyperDX ClickHouse-compatible JSON (matches OTLP HyperDX mode).
     HyperDx,
-}
-
-impl PrometheusRwMode {
-    pub fn from_str(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "otel" | "generic" => Self::OTel,
-            "hyperdx" => Self::HyperDx,
-            _ => Self::Native,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -686,35 +687,6 @@ mod tests {
             exemplars: vec![],
             histograms: vec![],
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // Mode parsing
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_mode_from_str() {
-        assert_eq!(
-            PrometheusRwMode::from_str("native"),
-            PrometheusRwMode::Native
-        );
-        assert_eq!(PrometheusRwMode::from_str("otel"), PrometheusRwMode::OTel);
-        assert_eq!(
-            PrometheusRwMode::from_str("generic"),
-            PrometheusRwMode::OTel
-        );
-        assert_eq!(
-            PrometheusRwMode::from_str("hyperdx"),
-            PrometheusRwMode::HyperDx
-        );
-        assert_eq!(
-            PrometheusRwMode::from_str("HYPERDX"),
-            PrometheusRwMode::HyperDx
-        );
-        assert_eq!(
-            PrometheusRwMode::from_str("unknown"),
-            PrometheusRwMode::Native
-        );
     }
 
     // -----------------------------------------------------------------------

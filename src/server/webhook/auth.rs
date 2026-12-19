@@ -30,6 +30,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::hmac;
 use axum::http::{HeaderMap, HeaderName};
+use data_encoding::HEXLOWER_PERMISSIVE;
 use parking_lot::RwLock;
 use tracing::{debug, error, info};
 
@@ -293,7 +294,9 @@ impl HmacVerifier {
             .strip_prefix("sha256=")
             .or_else(|| signature.strip_prefix("SHA256="))
             .unwrap_or(signature);
-        let expected = decode_hex(hex).ok_or(AuthFailure::InvalidSignature)?;
+        let expected = HEXLOWER_PERMISSIVE
+            .decode(hex.as_bytes())
+            .map_err(|_| AuthFailure::InvalidSignature)?;
         if expected.len() != hmac::HMAC_SHA256.digest_algorithm().output_len() {
             return Err(AuthFailure::InvalidSignature);
         }
@@ -362,24 +365,11 @@ fn strip_bearer(value: &str) -> &str {
     }
 }
 
-/// Decode a hex string; `None` when it is not hex or has odd length.
-fn decode_hex(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    hex.as_bytes()
-        .chunks(2)
-        .map(|pair| {
-            let high = (pair[0] as char).to_digit(16)?;
-            let low = (pair[1] as char).to_digit(16)?;
-            Some((high * 16 + low) as u8)
-        })
-        .collect()
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use data_encoding::HEXLOWER;
+
     use super::*;
 
     const SECRET: &[u8] = b"correct-horse-battery-staple";
@@ -397,21 +387,13 @@ mod tests {
         HmacVerifier::new("test", &hmac_config(), SECRET).unwrap()
     }
 
-    fn encode_hex(bytes: &[u8]) -> String {
-        use std::fmt::Write;
-        bytes.iter().fold(String::new(), |mut out, b| {
-            let _ = write!(out, "{b:02x}");
-            out
-        })
-    }
-
     /// Sign the way a product would: HMAC-SHA256 over `"{ts}.{body}"`.
     fn sign(secret: &[u8], timestamp: u64, body: &[u8]) -> String {
         let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
         let mut message = timestamp.to_string().into_bytes();
         message.push(b'.');
         message.extend_from_slice(body);
-        encode_hex(hmac::sign(&key, &message).as_ref())
+        HEXLOWER.encode(hmac::sign(&key, &message).as_ref())
     }
 
     fn signed_headers(timestamp: u64, signature: &str) -> HeaderMap {
@@ -623,13 +605,5 @@ mod tests {
             assert!(label.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
         }
         assert_eq!(AuthFailure::StaleSignature.label(), "stale_signature");
-    }
-
-    #[test]
-    fn hex_decoding_rejects_odd_length_and_non_hex() {
-        assert_eq!(decode_hex("00ff"), Some(vec![0, 255]));
-        assert_eq!(decode_hex("00F"), None);
-        assert_eq!(decode_hex("0g"), None);
-        assert_eq!(decode_hex(""), Some(Vec::new()));
     }
 }

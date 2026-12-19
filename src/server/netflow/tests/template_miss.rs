@@ -1,16 +1,14 @@
 //  Project:      dfe-receiver
 //  File:         src/server/netflow/tests/template_miss.rs
-//  Purpose:      Test template_miss error handling in NetflowDecoder
+//  Purpose:      Test a data record with no template in NetflowDecoder
 //  Language:     Rust
 //
 //  License:      BUSL-1.1
 //  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-//! template_miss test for NetflowDecoder.
-//!
 //! A data record referencing a never-declared template ID produces a
-//! `NetflowError::Parse(...)`. The decoder does not tell "template not yet
-//! received" from a hard parse error, so `is_template_miss` is false for it.
+//! `NetflowError::Parse(...)`: the decoder does not tell "template not yet
+//! received" from a hard parse error.
 
 use crate::server::flow::decoder::FlowDecoder;
 use crate::server::flow::dispatch::ProtocolKind;
@@ -51,33 +49,9 @@ fn data_record_without_template_returns_error() {
         "expected decode error for missing-template data record"
     );
 
-    // Current limitation: error type is Parse, not TemplateMiss.
-    // When netgauze adds the discriminator (or we add a custom classifier),
-    // flip the assertion below.
     let err = result.unwrap_err();
     assert!(
         matches!(err, NetflowError::Parse(_) | NetflowError::Io(_)),
-        "expected Parse error (template_miss not yet differentiable); got {err:?}"
-    );
-}
-
-#[test]
-fn is_template_miss_returns_false_for_current_errors() {
-    // Documents current behaviour: every error path returns is_template_miss=false.
-    // When netgauze gains the discriminator, flip the expected value for the
-    // genuine missing-template case.
-    let pkt = build_v9_data_record_without_template();
-    let mut decoder = NetflowDecoder::new(
-        1000,
-        10000,
-        crate::server::flow::metrics::mock::flow_metrics_for_test(),
-    );
-    let exporter: IpAddr = "127.0.0.1".parse().unwrap();
-    let err = decoder
-        .decode(&pkt, exporter, ProtocolKind::NetflowV9)
-        .unwrap_err();
-    assert!(
-        !NetflowDecoder::is_template_miss(&err),
-        "a template miss reads as a parse error"
+        "expected a Parse error; got {err:?}"
     );
 }

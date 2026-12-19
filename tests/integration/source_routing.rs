@@ -28,12 +28,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{Config, OrgBinding, SharedConfig};
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
 use dfe_receiver::server::grpc::GrpcVectorHandler;
 use dfe_receiver::server::http::HttpHandler;
 use dfe_receiver::server::traits::ProtocolHandler;
+use dfe_receiver::tenancy::Listener;
 use scalo::rules::{MatchConfig, RuleConfig, SetAction};
 use scalo::transport::grpc::GrpcTransport;
 use scalo::transport::{TransportReceiver, VectorCompatClient};
@@ -102,7 +104,7 @@ async fn start_receiver_http(config: Config) -> (SocketAddr, CancellationToken) 
 fn kvproof_config(loader_endpoint: String) -> Config {
     let mut config = Config::default();
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     config.destinations.default = "loader".into();
     config.loader.transport = "grpc".to_string();
     config.loader.grpc_endpoint = Some(loader_endpoint);
@@ -381,7 +383,7 @@ fn allowing(loader_endpoint: String, orgs: &[&str]) -> Config {
     config.routing.source_org_id = dfe_receiver::config::SourceOrgId::Allow;
     if !orgs.is_empty() {
         config.ingest_bindings.listeners.insert(
-            "http".to_string(),
+            Listener::Http,
             OrgBinding {
                 orgs: orgs.iter().map(ToString::to_string).collect(),
                 default_org: None,
@@ -432,7 +434,7 @@ const TOKENS: [&str; 2] = ["acme-ingest:token-acme-1", "token-unnamed-1"];
 /// `acme`, and rows that try to land records in `globex` and `acme`.
 fn bearer_tenancy(loader_endpoint: String) -> Config {
     let mut config = kvproof_config(loader_endpoint);
-    config.server.auth.mode = "bearer".to_string();
+    config.server.auth.mode = AuthMode::Bearer;
     config.server.auth.bearer.tokens = TOKENS.map(scalo::SensitiveString::new).to_vec();
     config.server.auth.bearer.refresh_interval_secs = 0;
     config.ingest_bindings.credentials.insert(
@@ -628,7 +630,7 @@ async fn a_rule_on_an_autoparsed_field_routes_a_hit_and_not_a_miss() {
     )];
     config.splunk_hec.enabled = true;
     config.splunk_hec.bind_address = "127.0.0.1:0".to_string();
-    config.splunk_hec.auth.mode = "none".to_string();
+    config.splunk_hec.auth.mode = AuthMode::None;
     config.splunk_hec.autoparse.enabled = true;
     let pipeline = Arc::new(
         PipelineState::new(SharedConfig::new(config.clone()), CancellationToken::new())

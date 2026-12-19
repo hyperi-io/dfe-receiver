@@ -334,12 +334,6 @@ impl UdpFlowListener {
     ) {
         let packet = match decoder.decode(data, src.ip(), kind) {
             Ok(d) => d,
-            Err(e) if D::is_template_miss(&e) => {
-                metrics
-                    .decode_err_total
-                    .inc(&[("transport", D::PROTOCOL), ("reason", "template_miss")]);
-                return;
-            }
             Err(_e) => {
                 metrics
                     .decode_err_total

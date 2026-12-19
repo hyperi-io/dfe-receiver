@@ -112,7 +112,7 @@ pub async fn load_server_tls(
         .into_iter()
         .flatten()
     {
-        secrets::check_spec(spec)
+        secrets::check_reference(spec)
             .map_err(|reason| Error::Config(format!("secret source: {reason}")))?;
     }
     let client_auth = parse_client_auth(&tls.client_auth).ok_or_else(|| {
@@ -167,17 +167,6 @@ where
             None
         }
     }
-}
-
-/// Information extracted from a validated client certificate.
-#[derive(Debug, Clone)]
-pub struct ClientCertInfo {
-    /// Subject common name.
-    pub common_name: Option<String>,
-    /// Full subject DN.
-    pub subject: String,
-    /// Certificate serial number (hex).
-    pub serial: String,
 }
 
 #[cfg(test)]

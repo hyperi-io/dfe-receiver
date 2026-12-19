@@ -24,7 +24,7 @@ use dfe_receiver::config::{Config, DISCARD_TRANSPORT, OrgBinding};
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::{Acks, BatchOutcome, Orchestrator, PipelineState};
 use dfe_receiver::routing::{self, Router};
-use dfe_receiver::tenancy::Ingest;
+use dfe_receiver::tenancy::{Ingest, Listener};
 use dfe_receiver::validation::depth::{self, MAX_PARSE_DEPTH};
 use dfe_receiver::validation::{ValidationResult, Validator};
 use scalo::metrics::{MetricsConfig, MetricsManager};
@@ -65,7 +65,7 @@ pub fn config() -> Config {
             .matching(MatchConfig::equals("_source", "cisco_ios")),
     ];
     config.ingest_bindings.listeners.insert(
-        "http".to_string(),
+        Listener::Http,
         OrgBinding {
             orgs: vec![ORG.to_string()],
             default_org: None,

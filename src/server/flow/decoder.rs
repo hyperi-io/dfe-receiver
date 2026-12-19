@@ -49,12 +49,6 @@ pub trait FlowDecoder: Send + 'static {
         let _ = record;
         "flow"
     }
-
-    /// Distinguish "template not yet received" from a real parse error.
-    /// Default false; NetflowDecoder overrides.
-    fn is_template_miss(_err: &Self::DecodeError) -> bool {
-        false
-    }
 }
 
 #[cfg(test)]

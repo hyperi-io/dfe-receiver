@@ -27,6 +27,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{AcceptedHeader, BearerConfig, Config, SharedConfig};
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
@@ -36,12 +37,12 @@ use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
 use tokio_util::sync::CancellationToken;
 
 /// Create a test config with specified settings.
-fn test_config(max_body_size: usize, timeout_ms: u64, auth_mode: &str) -> Config {
+fn test_config(max_body_size: usize, timeout_ms: u64, auth_mode: AuthMode) -> Config {
     let mut config = Config::default();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.max_body_size = max_body_size;
     config.server.request_timeout_ms = timeout_ms;
-    config.server.auth.mode = auth_mode.to_string();
+    config.server.auth.mode = auth_mode;
 
     // The loader on its memory transport: accepted, sent nowhere, no broker.
     config.destinations.default = "loader".into();
@@ -114,7 +115,7 @@ async fn start_test_server_with_pipeline(
 #[tokio::test]
 async fn test_body_size_within_limit() {
     let max_body = 1024; // 1KB limit
-    let config = test_config(max_body, 30_000, "none");
+    let config = test_config(max_body, 30_000, AuthMode::None);
 
     let (url, shutdown) = start_test_server(config).await;
     let client = reqwest::Client::new();
@@ -142,7 +143,7 @@ async fn test_body_size_within_limit() {
 #[tokio::test]
 async fn test_body_size_exceeds_limit() {
     let max_body = 100; // Very small limit (100 bytes)
-    let config = test_config(max_body, 30_000, "none");
+    let config = test_config(max_body, 30_000, AuthMode::None);
 
     let (url, shutdown) = start_test_server(config).await;
     let client = reqwest::Client::new();
@@ -174,7 +175,7 @@ async fn test_body_size_exceeds_limit() {
 #[tokio::test]
 async fn test_body_size_at_limit() {
     let max_body = 100;
-    let config = test_config(max_body, 30_000, "none");
+    let config = test_config(max_body, 30_000, AuthMode::None);
 
     let (url, shutdown) = start_test_server(config).await;
     let client = reqwest::Client::new();
@@ -209,7 +210,7 @@ async fn test_body_size_at_limit() {
 /// Test that unauthenticated requests are rejected when auth is required.
 #[tokio::test]
 async fn test_auth_required_no_header() {
-    let mut config = test_config(10_000, 30_000, "header");
+    let mut config = test_config(10_000, 30_000, AuthMode::Header);
     config.server.auth.accepted_headers = vec![AcceptedHeader {
         name: "x-api-key".to_string(),
         values: vec!["secret-key".into()],
@@ -240,7 +241,7 @@ async fn test_auth_required_no_header() {
 /// Test that requests with wrong auth are rejected.
 #[tokio::test]
 async fn test_auth_wrong_header_value() {
-    let mut config = test_config(10_000, 30_000, "header");
+    let mut config = test_config(10_000, 30_000, AuthMode::Header);
     config.server.auth.accepted_headers = vec![AcceptedHeader {
         name: "x-api-key".to_string(),
         values: vec!["secret-key".into()],
@@ -272,7 +273,7 @@ async fn test_auth_wrong_header_value() {
 /// Test that requests with correct auth are accepted.
 #[tokio::test]
 async fn test_auth_correct_header() {
-    let mut config = test_config(10_000, 30_000, "header");
+    let mut config = test_config(10_000, 30_000, AuthMode::Header);
     config.server.auth.accepted_headers = vec![AcceptedHeader {
         name: "x-api-key".to_string(),
         values: vec!["secret-key".into()],
@@ -303,7 +304,7 @@ async fn test_auth_correct_header() {
 /// Test bearer token authentication.
 #[tokio::test]
 async fn test_bearer_auth_valid_token() {
-    let mut config = test_config(10_000, 30_000, "bearer");
+    let mut config = test_config(10_000, 30_000, AuthMode::Bearer);
     config.server.auth.bearer = BearerConfig {
         tokens: vec!["valid-token-123".into()],
         secret_source: None,
@@ -338,7 +339,7 @@ async fn test_bearer_auth_valid_token() {
 /// Test bearer token authentication with invalid token.
 #[tokio::test]
 async fn test_bearer_auth_invalid_token() {
-    let mut config = test_config(10_000, 30_000, "bearer");
+    let mut config = test_config(10_000, 30_000, AuthMode::Bearer);
     config.server.auth.bearer = BearerConfig {
         tokens: vec!["valid-token-123".into()],
         secret_source: None,
@@ -378,7 +379,7 @@ async fn test_bearer_auth_invalid_token() {
 /// probes were only ever exercised where auth was off.
 #[tokio::test]
 async fn test_probe_paths_answer_with_bearer_auth_enabled() {
-    let mut config = test_config(10_000, 30_000, "bearer");
+    let mut config = test_config(10_000, 30_000, AuthMode::Bearer);
     config.server.auth.bearer = BearerConfig {
         tokens: vec!["valid-token-123".into()],
         secret_source: None,
@@ -433,7 +434,7 @@ async fn test_probe_paths_answer_with_bearer_auth_enabled() {
 /// that the request is not accepted, not which rejection is chosen.
 #[tokio::test]
 async fn test_bearer_mode_without_tokens_rejects_unauthenticated() {
-    let mut config = test_config(10_000, 30_000, "bearer");
+    let mut config = test_config(10_000, 30_000, AuthMode::Bearer);
     // The misconfiguration: bearer mode asked for, no token source supplied.
     config.server.auth.bearer = BearerConfig {
         tokens: vec![],
@@ -467,7 +468,7 @@ async fn test_bearer_mode_without_tokens_rejects_unauthenticated() {
 /// server has no tokens to compare it against.
 #[tokio::test]
 async fn test_bearer_mode_without_tokens_rejects_arbitrary_token() {
-    let mut config = test_config(10_000, 30_000, "bearer");
+    let mut config = test_config(10_000, 30_000, AuthMode::Bearer);
     config.server.auth.bearer = BearerConfig {
         tokens: vec![],
         secret_source: None,
@@ -511,10 +512,10 @@ async fn test_bearer_mode_without_tokens_rejects_arbitrary_token() {
 async fn test_grpc_auth_setup_failure_aborts_instead_of_serving_open() {
     use dfe_receiver::server::traits::ProtocolHandler;
 
-    let mut config = test_config(10_000, 30_000, "none");
+    let mut config = test_config(10_000, 30_000, AuthMode::None);
     config.grpc.enabled = true;
     config.grpc.bind_address = "127.0.0.1:0".to_string();
-    config.grpc.auth.mode = "bearer".to_string();
+    config.grpc.auth.mode = AuthMode::Bearer;
     config.grpc.auth.bearer = BearerConfig {
         tokens: vec![],
         secret_source: Some("file:/nonexistent/path/grpc-tokens".to_string()),
@@ -554,7 +555,7 @@ async fn test_grpc_auth_setup_failure_aborts_instead_of_serving_open() {
 /// Test that health endpoints are accessible.
 #[tokio::test]
 async fn test_health_endpoints() {
-    let config = test_config(10_000, 30_000, "none");
+    let config = test_config(10_000, 30_000, AuthMode::None);
 
     let (url, shutdown) = start_test_server(config).await;
     let client = reqwest::Client::new();
@@ -587,7 +588,7 @@ async fn test_health_endpoints() {
 /// makes a re-added alias fail a test instead of hiding for six days.
 #[tokio::test]
 async fn test_retired_health_paths_are_gone() {
-    let config = test_config(10_000, 30_000, "none");
+    let config = test_config(10_000, 30_000, AuthMode::None);
 
     let (url, shutdown) = start_test_server(config).await;
     let client = reqwest::Client::new();
@@ -621,7 +622,7 @@ async fn test_retired_health_paths_are_gone() {
 /// Test that binary garbage is rejected.
 #[tokio::test]
 async fn test_reject_binary_garbage() {
-    let config = test_config(10_000, 30_000, "none");
+    let config = test_config(10_000, 30_000, AuthMode::None);
 
     let (url, shutdown) = start_test_server(config).await;
     let client = reqwest::Client::new();
@@ -649,7 +650,7 @@ async fn test_reject_binary_garbage() {
 /// Test that empty requests are handled.
 #[tokio::test]
 async fn test_handle_empty_request() {
-    let config = test_config(10_000, 30_000, "none");
+    let config = test_config(10_000, 30_000, AuthMode::None);
 
     let (url, shutdown) = start_test_server(config).await;
     let client = reqwest::Client::new();
@@ -676,7 +677,7 @@ async fn test_handle_empty_request() {
 /// Test that non-JSON content types are handled.
 #[tokio::test]
 async fn test_wrong_content_type() {
-    let config = test_config(10_000, 30_000, "none");
+    let config = test_config(10_000, 30_000, AuthMode::None);
 
     let (url, shutdown) = start_test_server(config).await;
     let client = reqwest::Client::new();
@@ -700,7 +701,7 @@ async fn test_wrong_content_type() {
 /// Test concurrent requests don't cause issues.
 #[tokio::test]
 async fn test_concurrent_requests() {
-    let config = test_config(10_000, 30_000, "none");
+    let config = test_config(10_000, 30_000, AuthMode::None);
 
     let (url, shutdown) = start_test_server(config).await;
     let client = reqwest::Client::new();
@@ -740,7 +741,7 @@ async fn test_concurrent_requests() {
 async fn test_bearer_auth_from_file() {
     use std::io::Write;
 
-    let mut config = test_config(10_000, 30_000, "bearer");
+    let mut config = test_config(10_000, 30_000, AuthMode::Bearer);
 
     // Write tokens to a temp file
     let mut token_file = tempfile::NamedTempFile::new().expect("Failed to create temp file");
@@ -824,7 +825,7 @@ async fn test_bearer_auth_from_file() {
 /// with a new token and waits for refresh.
 #[tokio::test]
 async fn test_bearer_auth_file_refresh() {
-    let mut config = test_config(10_000, 30_000, "bearer");
+    let mut config = test_config(10_000, 30_000, AuthMode::Bearer);
 
     // Write initial token
     let token_file = tempfile::NamedTempFile::new().expect("Failed to create temp file");
@@ -913,7 +914,7 @@ async fn test_bearer_auth_file_refresh() {
 async fn test_bearer_auth_file_comma_is_part_of_the_token() {
     use std::io::Write;
 
-    let mut config = test_config(10_000, 30_000, "bearer");
+    let mut config = test_config(10_000, 30_000, AuthMode::Bearer);
 
     let mut token_file = tempfile::NamedTempFile::new().expect("Failed to create temp file");
     writeln!(token_file, "token-alpha,token-beta").expect("Failed to write tokens");
@@ -985,7 +986,7 @@ async fn test_bearer_auth_file_comma_is_part_of_the_token() {
 /// Test that requests within burst are accepted when rate limiting is enabled.
 #[tokio::test]
 async fn test_rate_limit_allows_within_burst() {
-    let mut config = test_config(10_000, 30_000, "none");
+    let mut config = test_config(10_000, 30_000, AuthMode::None);
     config.server.rate_limit.enabled = true;
     config.server.rate_limit.requests_per_second = 10;
     config.server.rate_limit.burst = 5;
@@ -1022,7 +1023,7 @@ async fn test_rate_limit_allows_within_burst() {
 /// 20 concurrent requests overrun a budget of one.
 #[tokio::test]
 async fn test_rate_limit_rejects_over_burst() {
-    let mut config = test_config(10_000, 30_000, "none");
+    let mut config = test_config(10_000, 30_000, AuthMode::None);
     config.server.rate_limit.enabled = true;
     config.server.rate_limit.requests_per_second = 1;
     config.server.rate_limit.burst = 1;
@@ -1076,7 +1077,7 @@ async fn test_rate_limit_rejects_over_burst() {
 /// would demand.
 #[tokio::test]
 async fn test_rate_limit_replenishes_at_the_configured_rate() {
-    let mut config = test_config(10_000, 30_000, "none");
+    let mut config = test_config(10_000, 30_000, AuthMode::None);
     config.server.rate_limit.enabled = true;
     config.server.rate_limit.requests_per_second = 5;
     config.server.rate_limit.burst = 1;
@@ -1148,7 +1149,7 @@ async fn post_forwarded(
 /// peer, and spends that peer's budget.
 #[tokio::test]
 async fn test_rate_limit_ignores_a_forged_forwarding_header() {
-    let mut config = test_config(10_000, 30_000, "none");
+    let mut config = test_config(10_000, 30_000, AuthMode::None);
     config.server.rate_limit.enabled = true;
     config.server.rate_limit.requests_per_second = 1;
     config.server.rate_limit.burst = 1;
@@ -1176,7 +1177,7 @@ async fn test_rate_limit_ignores_a_forged_forwarding_header() {
 /// Behind a trusted proxy each client it names has a budget of its own.
 #[tokio::test]
 async fn test_rate_limit_keys_on_the_client_a_trusted_proxy_names() {
-    let mut config = test_config(10_000, 30_000, "none");
+    let mut config = test_config(10_000, 30_000, AuthMode::None);
     config.server.rate_limit.enabled = true;
     config.server.rate_limit.requests_per_second = 1;
     config.server.rate_limit.burst = 1;
@@ -1210,7 +1211,7 @@ async fn test_rate_limit_keys_on_the_client_a_trusted_proxy_names() {
 /// Test that rate limiting disabled allows all requests.
 #[tokio::test]
 async fn test_rate_limit_disabled_allows_all() {
-    let mut config = test_config(10_000, 30_000, "none");
+    let mut config = test_config(10_000, 30_000, AuthMode::None);
     config.server.rate_limit.enabled = false;
 
     let (url, shutdown) = start_test_server(config).await;
@@ -1249,7 +1250,7 @@ async fn test_rate_limit_disabled_allows_all() {
 /// so we expect a connection error, not an HTTP response.
 #[tokio::test]
 async fn test_ip_denylist_rejects() {
-    let mut config = test_config(10_000, 30_000, "none");
+    let mut config = test_config(10_000, 30_000, AuthMode::None);
     config.server.ip_filter.mode = "denylist".to_string();
     config.server.ip_filter.cidrs = vec!["127.0.0.0/8".to_string()];
 
@@ -1281,7 +1282,7 @@ async fn test_ip_denylist_rejects() {
 /// Test that allowlist rejects non-matching IPs.
 #[tokio::test]
 async fn test_ip_allowlist_rejects_non_matching() {
-    let mut config = test_config(10_000, 30_000, "none");
+    let mut config = test_config(10_000, 30_000, AuthMode::None);
     config.server.ip_filter.mode = "allowlist".to_string();
     config.server.ip_filter.cidrs = vec!["10.0.0.0/8".to_string()]; // Localhost not in allowlist
 
@@ -1312,7 +1313,7 @@ async fn test_ip_allowlist_rejects_non_matching() {
 /// Test that allowlist accepts matching IPs.
 #[tokio::test]
 async fn test_ip_allowlist_accepts_matching() {
-    let mut config = test_config(10_000, 30_000, "none");
+    let mut config = test_config(10_000, 30_000, AuthMode::None);
     config.server.ip_filter.mode = "allowlist".to_string();
     config.server.ip_filter.cidrs = vec!["127.0.0.0/8".to_string()]; // Localhost IS in allowlist
 
@@ -1343,7 +1344,7 @@ async fn test_ip_allowlist_accepts_matching() {
 /// Test that disabled IP filter allows all connections.
 #[tokio::test]
 async fn test_ip_filter_disabled() {
-    let mut config = test_config(10_000, 30_000, "none");
+    let mut config = test_config(10_000, 30_000, AuthMode::None);
     config.server.ip_filter.mode = "disabled".to_string();
 
     let (url, shutdown) = start_test_server(config).await;
@@ -1381,7 +1382,7 @@ async fn test_ip_filter_disabled() {
 /// causing the ingest handler to respond with 503 + `retry-after: 5`.
 #[tokio::test]
 async fn test_503_when_pipeline_not_ready() {
-    let mut config = test_config(10_000, 30_000, "none");
+    let mut config = test_config(10_000, 30_000, AuthMode::None);
     // Tiny memory limit so we can trigger pressure by adding bytes
     config.buffer.memory_limit = 100;
     config.buffer.pressure_threshold = 0.8;
@@ -1492,7 +1493,7 @@ async fn test_503_when_pipeline_not_ready() {
 async fn test_slowloris_protection() {
     use tokio::io::AsyncWriteExt;
 
-    let config = test_config(10_000, 30_000, "none");
+    let config = test_config(10_000, 30_000, AuthMode::None);
 
     let (url, shutdown) = start_test_server(config).await;
     let authority = url
@@ -1559,7 +1560,7 @@ async fn test_slowloris_protection() {
 /// requests. All should complete (no hangs).
 #[tokio::test]
 async fn test_concurrency_limit() {
-    let mut config = test_config(10_000, 30_000, "none");
+    let mut config = test_config(10_000, 30_000, AuthMode::None);
     config.server.max_concurrent_requests = 2;
 
     let (url, shutdown) = start_test_server(config).await;
@@ -1616,7 +1617,7 @@ async fn test_concurrency_limit() {
 async fn a_request_past_the_concurrency_limit_is_shed() {
     use tokio::io::AsyncWriteExt;
 
-    let mut config = test_config(10_000, 30_000, "none");
+    let mut config = test_config(10_000, 30_000, AuthMode::None);
     config.server.max_concurrent_requests = 2;
     let (url, shutdown) = start_test_server(config).await;
     let addr: std::net::SocketAddr = url.trim_start_matches("http://").parse().unwrap();
@@ -1786,7 +1787,7 @@ const COUNTER_WAIT: Duration = Duration::from_secs(5);
 /// A refused credential counts on the auth-failure counter.
 #[tokio::test]
 async fn a_refused_credential_is_counted() {
-    let mut config = test_config(10_000, 30_000, "header");
+    let mut config = test_config(10_000, 30_000, AuthMode::Header);
     config.server.auth.accepted_headers = vec![AcceptedHeader {
         name: "x-api-key".to_string(),
         values: vec!["secret-key".into()],
@@ -1809,7 +1810,8 @@ async fn a_refused_credential_is_counted() {
 /// A body past `server.max_body_size` is refused with 413 and counted.
 #[tokio::test]
 async fn an_oversized_body_is_counted() {
-    let (addr, shutdown, metrics) = start_counted_server(test_config(100, 30_000, "none")).await;
+    let (addr, shutdown, metrics) =
+        start_counted_server(test_config(100, 30_000, AuthMode::None)).await;
 
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/ingest"))
@@ -1827,7 +1829,7 @@ async fn an_oversized_body_is_counted() {
 /// is taken: the configured limit is the one that applies.
 #[tokio::test]
 async fn a_body_up_to_the_configured_limit_is_taken() {
-    let config = test_config(10 * 1024 * 1024, 30_000, "none");
+    let config = test_config(10 * 1024 * 1024, 30_000, AuthMode::None);
     let (addr, shutdown, metrics) = start_counted_server(config).await;
 
     let body = format!(r#"{{"data":"{}"}}"#, "x".repeat(3 * 1024 * 1024));
@@ -1852,7 +1854,8 @@ async fn a_body_up_to_the_configured_limit_is_taken() {
 /// passes, and counted.
 #[tokio::test]
 async fn a_stalled_request_is_timed_out_and_counted() {
-    let (addr, shutdown, metrics) = start_counted_server(test_config(10_000, 200, "none")).await;
+    let (addr, shutdown, metrics) =
+        start_counted_server(test_config(10_000, 200, AuthMode::None)).await;
 
     let status = crate::common::post_stalled_body(addr, "/ingest", COUNTER_WAIT).await;
     shutdown.cancel();
@@ -1864,7 +1867,8 @@ async fn a_stalled_request_is_timed_out_and_counted() {
 /// An open connection counts in the active-connection gauge until it closes.
 #[tokio::test]
 async fn an_open_connection_is_counted_until_it_closes() {
-    let (addr, shutdown, metrics) = start_counted_server(test_config(10_000, 30_000, "none")).await;
+    let (addr, shutdown, metrics) =
+        start_counted_server(test_config(10_000, 30_000, AuthMode::None)).await;
 
     let first = tokio::net::TcpStream::connect(addr).await.unwrap();
     let second = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1889,7 +1893,7 @@ async fn an_open_connection_is_counted_until_it_closes() {
 async fn an_ip_filter_refusal_is_counted() {
     use tokio::io::AsyncReadExt;
 
-    let mut config = test_config(10_000, 30_000, "none");
+    let mut config = test_config(10_000, 30_000, AuthMode::None);
     config.server.ip_filter.mode = "denylist".to_string();
     config.server.ip_filter.cidrs = vec!["127.0.0.0/8".to_string()];
     let (addr, shutdown, metrics) = start_counted_server(config).await;

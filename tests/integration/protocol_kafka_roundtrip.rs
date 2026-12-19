@@ -24,10 +24,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{Config, SharedConfig};
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
 use dfe_receiver::server::prometheus_rw::PrometheusRwHandler;
+use dfe_receiver::server::prometheus_rw::convert::PrometheusRwMode;
 use dfe_receiver::server::prometheus_rw::proto;
 use dfe_receiver::server::splunk_hec::SplunkHecHandler;
 use dfe_receiver::server::traits::ProtocolHandler;
@@ -41,7 +43,7 @@ use crate::common::{create_topic, kafka_backend, kafka_consume_next, kafka_consu
 fn kafka_config(kf: &crate::common::KafkaTestConfig, topic: &str) -> Config {
     let mut config = Config::default();
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
 
     config.kafka = kf.to_receiver_kafka_config();
     config.destinations.default = "kafka".into();
@@ -73,8 +75,8 @@ async fn test_prometheus_rw_to_kafka_roundtrip() {
     let mut config = kafka_config(&kf, &topic);
     config.prometheus_rw.enabled = true;
     config.prometheus_rw.bind_address = "127.0.0.1:0".to_string();
-    config.prometheus_rw.mode = "native".to_string();
-    config.prometheus_rw.auth.mode = "none".to_string();
+    config.prometheus_rw.mode = PrometheusRwMode::Native;
+    config.prometheus_rw.auth.mode = AuthMode::None;
 
     // Subscribe BEFORE sending
     let consumer = kafka_consumer(&kf, &topic).expect("consumer setup");
@@ -171,7 +173,7 @@ async fn test_splunk_hec_to_kafka_roundtrip() {
     let mut config = kafka_config(&kf, &topic);
     config.splunk_hec.enabled = true;
     config.splunk_hec.bind_address = "127.0.0.1:0".to_string();
-    config.splunk_hec.auth.mode = "none".to_string();
+    config.splunk_hec.auth.mode = AuthMode::None;
 
     // Subscribe to Kafka
     let consumer = kafka_consumer(&kf, &topic).expect("consumer setup");

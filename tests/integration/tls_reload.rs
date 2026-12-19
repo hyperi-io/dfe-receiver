@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::{
     Config, SharedConfig, TlsConfig, WebhookAuthConfig, WebhookAuthMode, WebhookCallerConfig,
 };
@@ -208,7 +209,7 @@ fn base_config() -> Config {
     config.destinations.default = "loader".into();
     config.loader.transport = "memory".to_string();
     config.server.bind_address = "127.0.0.1:0".to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     config
 }
 
@@ -243,13 +244,13 @@ impl Listener {
             Self::SplunkHec => {
                 config.splunk_hec.enabled = true;
                 config.splunk_hec.bind_address = any();
-                config.splunk_hec.auth.mode = "none".to_string();
+                config.splunk_hec.auth.mode = AuthMode::None;
                 config.splunk_hec.tls = tls;
             }
             Self::PrometheusRw => {
                 config.prometheus_rw.enabled = true;
                 config.prometheus_rw.bind_address = any();
-                config.prometheus_rw.auth.mode = "none".to_string();
+                config.prometheus_rw.auth.mode = AuthMode::None;
                 config.prometheus_rw.tls = tls;
             }
             Self::Syslog => {
@@ -288,7 +289,7 @@ impl Listener {
                 config.otlp.enabled = true;
                 config.otlp.grpc_bind_address = any();
                 config.otlp.http_bind_address = any();
-                config.otlp.auth.mode = "none".to_string();
+                config.otlp.auth.mode = AuthMode::None;
                 config.otlp.tls = tls;
             }
         }

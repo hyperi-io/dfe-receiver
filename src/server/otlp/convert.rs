@@ -18,6 +18,7 @@
 //!   known paths. For users who want OTLP data routed through custom pipelines.
 
 use bytes::Bytes;
+use data_encoding::HEXLOWER;
 
 use super::pb;
 use crate::error::{Error, Result};
@@ -26,66 +27,24 @@ use crate::server::metric_record::{
 };
 
 /// OTLP conversion output mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum OtlpMode {
     /// HyperDX-compatible: JSON matching ClickHouse OTel schema.
     #[default]
     HyperDx,
     /// Generic: normalised JSON envelope with routing fields.
     Generic,
-}
-
-impl OtlpMode {
-    pub fn from_str(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "generic" => Self::Generic,
-            _ => Self::HyperDx,
-        }
-    }
-}
-
-/// OTLP signal type for routing.
-#[derive(Debug, Clone, Copy)]
-pub enum OtlpSignal {
-    Logs,
-    Traces,
-    Metrics,
-}
-
-impl OtlpSignal {
-    /// Default Kafka topic suffix for this signal type.
-    pub fn topic_suffix(&self) -> &'static str {
-        match self {
-            Self::Logs => "otel_logs_land",
-            Self::Traces => "otel_traces_land",
-            Self::Metrics => "otel_metrics_land",
-        }
-    }
-}
-
-/// Result of converting an OTLP request to JSON.
-pub struct ConvertedPayload {
-    /// JSON bytes for the pipeline.
-    pub json: Bytes,
-    /// Signal type for routing.
-    pub signal: OtlpSignal,
-}
-
-// ---------------------------------------------------------------------------
-// Timestamp helpers
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Hex encoding helpers (trace_id, span_id)
-// ---------------------------------------------------------------------------
-
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
 }
 
 // ---------------------------------------------------------------------------
@@ -124,7 +83,7 @@ fn any_value_to_string_value(av: &pb::common::v1::AnyValue) -> serde_json::Value
             serde_json::Value::String(d.to_string())
         }
         Some(pb::common::v1::any_value::Value::BytesValue(b)) => {
-            serde_json::Value::String(bytes_to_hex(b))
+            serde_json::Value::String(HEXLOWER.encode(b))
         }
         // Native JSON stringified once: a child stringified first would be
         // escaped again by each level above it.
@@ -149,7 +108,7 @@ fn any_value_to_json(av: &pb::common::v1::AnyValue) -> serde_json::Value {
         Some(pb::common::v1::any_value::Value::DoubleValue(d)) => serde_json::Number::from_f64(*d)
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
         Some(pb::common::v1::any_value::Value::BytesValue(b)) => {
-            serde_json::Value::String(bytes_to_hex(b))
+            serde_json::Value::String(HEXLOWER.encode(b))
         }
         Some(pb::common::v1::any_value::Value::ArrayValue(arr)) => {
             serde_json::Value::Array(arr.values.iter().map(any_value_to_json).collect())
@@ -206,7 +165,7 @@ fn resource_attributes_map(
 pub fn convert_logs(
     request: &pb::collector::logs::v1::ExportLogsServiceRequest,
     mode: OtlpMode,
-) -> Result<Vec<ConvertedPayload>> {
+) -> Result<Vec<Bytes>> {
     let mut payloads = Vec::new();
 
     for resource_logs in &request.resource_logs {
@@ -235,10 +194,7 @@ pub fn convert_logs(
                     Error::Validation(format!("OTLP log serialisation failed: {e}"))
                 })?;
 
-                payloads.push(ConvertedPayload {
-                    json: Bytes::from(bytes),
-                    signal: OtlpSignal::Logs,
-                });
+                payloads.push(Bytes::from(bytes));
             }
         }
     }
@@ -284,8 +240,8 @@ fn log_to_hyperdx_json(
     serde_json::json!({
         "Timestamp": nanos_to_ch_datetime(event_nanos),
         "ObservedTimestamp": nanos_to_ch_datetime(log.observed_time_unix_nano),
-        "TraceId": bytes_to_hex(&log.trace_id),
-        "SpanId": bytes_to_hex(&log.span_id),
+        "TraceId": HEXLOWER.encode(&log.trace_id),
+        "SpanId": HEXLOWER.encode(&log.span_id),
         "SeverityText": severity_text,
         "SeverityNumber": log.severity_number,
         "Body": body,
@@ -313,8 +269,8 @@ fn log_to_generic_json(
         "_signal": "log",
         "_timestamp": nanos_to_rfc3339(log.time_unix_nano),
         "_observed_timestamp": nanos_to_rfc3339(log.observed_time_unix_nano),
-        "trace_id": bytes_to_hex(&log.trace_id),
-        "span_id": bytes_to_hex(&log.span_id),
+        "trace_id": HEXLOWER.encode(&log.trace_id),
+        "span_id": HEXLOWER.encode(&log.span_id),
         "severity_text": log.severity_text,
         "severity_number": log.severity_number,
         "body": body,
@@ -349,7 +305,7 @@ fn severity_number_to_text(n: i32) -> String {
 pub fn convert_traces(
     request: &pb::collector::trace::v1::ExportTraceServiceRequest,
     mode: OtlpMode,
-) -> Result<Vec<ConvertedPayload>> {
+) -> Result<Vec<Bytes>> {
     let mut payloads = Vec::new();
 
     for resource_spans in &request.resource_spans {
@@ -381,10 +337,7 @@ pub fn convert_traces(
                     Error::Validation(format!("OTLP span serialisation failed: {e}"))
                 })?;
 
-                payloads.push(ConvertedPayload {
-                    json: Bytes::from(bytes),
-                    signal: OtlpSignal::Traces,
-                });
+                payloads.push(Bytes::from(bytes));
             }
         }
     }
@@ -447,8 +400,8 @@ fn span_to_hyperdx_json(
         .iter()
         .map(|l| {
             serde_json::json!({
-                "TraceId": bytes_to_hex(&l.trace_id),
-                "SpanId": bytes_to_hex(&l.span_id),
+                "TraceId": HEXLOWER.encode(&l.trace_id),
+                "SpanId": HEXLOWER.encode(&l.span_id),
                 "TraceState": l.trace_state,
                 "Attributes": attributes_to_map(&l.attributes),
             })
@@ -457,9 +410,9 @@ fn span_to_hyperdx_json(
 
     serde_json::json!({
         "Timestamp": nanos_to_ch_datetime(span.start_time_unix_nano),
-        "TraceId": bytes_to_hex(&span.trace_id),
-        "SpanId": bytes_to_hex(&span.span_id),
-        "ParentSpanId": bytes_to_hex(&span.parent_span_id),
+        "TraceId": HEXLOWER.encode(&span.trace_id),
+        "SpanId": HEXLOWER.encode(&span.span_id),
+        "ParentSpanId": HEXLOWER.encode(&span.parent_span_id),
         "SpanName": span.name,
         "SpanKind": span_kind,
         "ServiceName": service_name,
@@ -508,8 +461,8 @@ fn span_to_generic_json(
         .iter()
         .map(|l| {
             serde_json::json!({
-                "trace_id": bytes_to_hex(&l.trace_id),
-                "span_id": bytes_to_hex(&l.span_id),
+                "trace_id": HEXLOWER.encode(&l.trace_id),
+                "span_id": HEXLOWER.encode(&l.span_id),
                 "trace_state": l.trace_state,
                 "attributes": attributes_to_map(&l.attributes),
             })
@@ -519,9 +472,9 @@ fn span_to_generic_json(
     serde_json::json!({
         "_signal": "trace",
         "_timestamp": nanos_to_rfc3339(span.start_time_unix_nano),
-        "trace_id": bytes_to_hex(&span.trace_id),
-        "span_id": bytes_to_hex(&span.span_id),
-        "parent_span_id": bytes_to_hex(&span.parent_span_id),
+        "trace_id": HEXLOWER.encode(&span.trace_id),
+        "span_id": HEXLOWER.encode(&span.span_id),
+        "parent_span_id": HEXLOWER.encode(&span.parent_span_id),
         "name": span.name,
         "kind": span.kind,
         "duration_ns": duration_nano,
@@ -546,7 +499,7 @@ fn span_to_generic_json(
 pub fn convert_metrics(
     request: &pb::collector::metrics::v1::ExportMetricsServiceRequest,
     mode: OtlpMode,
-) -> Result<Vec<ConvertedPayload>> {
+) -> Result<Vec<Bytes>> {
     let mut payloads = Vec::new();
 
     for resource_metrics in &request.resource_metrics {
@@ -563,10 +516,7 @@ pub fn convert_metrics(
                         let bytes = serde_json::to_vec(&json).map_err(|e| {
                             Error::Validation(format!("OTLP metric serialisation failed: {e}"))
                         })?;
-                        payloads.push(ConvertedPayload {
-                            json: Bytes::from(bytes),
-                            signal: OtlpSignal::Metrics,
-                        });
+                        payloads.push(Bytes::from(bytes));
                     }
                 }
             }
@@ -849,8 +799,8 @@ fn exemplars(exemplars: &[pb::metrics::v1::Exemplar]) -> Vec<Exemplar> {
                 Some(pb::metrics::v1::exemplar::Value::AsInt(i)) => i as f64,
                 None => 0.0,
             },
-            trace_id: bytes_to_hex(&exemplar.trace_id),
-            span_id: bytes_to_hex(&exemplar.span_id),
+            trace_id: HEXLOWER.encode(&exemplar.trace_id),
+            span_id: HEXLOWER.encode(&exemplar.span_id),
             attributes: attributes_to_map(&exemplar.filtered_attributes),
         })
         .collect()
@@ -911,23 +861,10 @@ mod tests {
     }
 
     #[test]
-    fn test_bytes_to_hex() {
-        assert_eq!(bytes_to_hex(&[0xab, 0xcd, 0xef]), "abcdef");
-        assert_eq!(bytes_to_hex(&[]), "");
-    }
-
-    #[test]
     fn test_severity_number_to_text() {
         assert_eq!(severity_number_to_text(9), "INFO");
         assert_eq!(severity_number_to_text(17), "ERROR");
         assert_eq!(severity_number_to_text(0), "");
-    }
-
-    #[test]
-    fn test_otlp_mode_from_str() {
-        assert_eq!(OtlpMode::from_str("hyperdx"), OtlpMode::HyperDx);
-        assert_eq!(OtlpMode::from_str("generic"), OtlpMode::Generic);
-        assert_eq!(OtlpMode::from_str("anything"), OtlpMode::HyperDx);
     }
 
     #[test]
@@ -1040,7 +977,7 @@ mod tests {
         let payloads = convert_logs(&request, OtlpMode::HyperDx).unwrap();
         assert_eq!(payloads.len(), 1);
 
-        let json: serde_json::Value = serde_json::from_slice(&payloads[0].json).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&payloads[0]).unwrap();
         assert_eq!(json["ServiceName"], "test-service");
         assert_eq!(json["SeverityText"], "INFO");
         assert_eq!(json["ScopeName"], "my-lib");
@@ -1086,7 +1023,7 @@ mod tests {
         let payloads = convert_logs(&request, OtlpMode::Generic).unwrap();
         assert_eq!(payloads.len(), 1);
 
-        let json: serde_json::Value = serde_json::from_slice(&payloads[0].json).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&payloads[0]).unwrap();
         assert_eq!(json["_signal"], "log");
         assert_eq!(json["body"], "error occurred");
     }
@@ -1244,7 +1181,7 @@ mod tests {
 
         let payloads = convert_logs(&request, OtlpMode::HyperDx).unwrap();
         assert_eq!(payloads.len(), 1);
-        let json: serde_json::Value = serde_json::from_slice(&payloads[0].json).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&payloads[0]).unwrap();
 
         // Trace correlation fields should be hex-encoded
         let tid = json["TraceId"].as_str().unwrap();
@@ -1283,7 +1220,7 @@ mod tests {
                 }],
             };
             let payloads = convert_logs(&request, OtlpMode::HyperDx).unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&payloads[0].json).unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&payloads[0]).unwrap();
             assert_eq!(
                 json["Timestamp"],
                 nanos_to_ch_datetime(expected),
@@ -1336,7 +1273,7 @@ mod tests {
             resource_logs: vec![],
         };
         let payloads = convert_logs(&request, OtlpMode::HyperDx).unwrap();
-        assert!(payloads.is_empty());
+        assert_eq!(payloads, Vec::<Bytes>::new());
     }
 
     // ---- Traces ----
@@ -1387,7 +1324,7 @@ mod tests {
 
         let payloads = convert_traces(&request, OtlpMode::HyperDx).unwrap();
         assert_eq!(payloads.len(), 1);
-        let json: serde_json::Value = serde_json::from_slice(&payloads[0].json).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&payloads[0]).unwrap();
 
         // HyperDX schema uses PascalCase
         assert_eq!(json["SpanName"], "GET /api/v1/users");
@@ -1430,7 +1367,7 @@ mod tests {
 
         let payloads = convert_traces(&request, OtlpMode::Generic).unwrap();
         assert_eq!(payloads.len(), 1);
-        let json: serde_json::Value = serde_json::from_slice(&payloads[0].json).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&payloads[0]).unwrap();
         assert_eq!(json["_signal"], "trace");
     }
 
@@ -1470,7 +1407,7 @@ mod tests {
         };
 
         let payloads = convert_metrics(&request, OtlpMode::HyperDx).unwrap();
-        assert!(!payloads.is_empty());
+        assert_ne!(payloads, Vec::<Bytes>::new());
     }
 
     #[test]
@@ -1479,7 +1416,7 @@ mod tests {
             resource_metrics: vec![],
         };
         let payloads = convert_metrics(&request, OtlpMode::HyperDx).unwrap();
-        assert!(payloads.is_empty());
+        assert_eq!(payloads, Vec::<Bytes>::new());
     }
 
     // ---- nanos_to_rfc3339 edge cases ----
@@ -1497,19 +1434,6 @@ mod tests {
     }
 
     #[test]
-    fn test_bytes_to_hex_various_lengths() {
-        assert_eq!(bytes_to_hex(&[]), "");
-        assert_eq!(bytes_to_hex(&[0x00]), "00");
-        assert_eq!(bytes_to_hex(&[0xff]), "ff");
-        assert_eq!(bytes_to_hex(&[0x01, 0x23, 0x45, 0x67, 0x89]), "0123456789");
-        // 16-byte trace ID
-        let trace = [0x42u8; 16];
-        let hex = bytes_to_hex(&trace);
-        assert_eq!(hex.len(), 32);
-        assert!(hex.chars().all(|c| c == '4' || c == '2'));
-    }
-
-    #[test]
     fn test_severity_number_range() {
         // Known mappings
         assert_eq!(severity_number_to_text(1), "TRACE");
@@ -1523,16 +1447,6 @@ mod tests {
         assert_eq!(severity_number_to_text(0), "");
         // Out-of-range (OTLP defines 1..=24) should not panic
         let _ = severity_number_to_text(255);
-    }
-
-    #[test]
-    fn test_otlp_mode_case_insensitive() {
-        // mode parsing should accept various forms
-        assert_eq!(OtlpMode::from_str("hyperdx"), OtlpMode::HyperDx);
-        assert_eq!(OtlpMode::from_str("generic"), OtlpMode::Generic);
-        // Unknown defaults to HyperDx (matches existing test)
-        assert_eq!(OtlpMode::from_str(""), OtlpMode::HyperDx);
-        assert_eq!(OtlpMode::from_str("invalid-mode"), OtlpMode::HyperDx);
     }
 
     // =========================================================================
@@ -1576,7 +1490,7 @@ mod tests {
     fn converted_events_carry_no_raw_field() {
         for mode in [OtlpMode::HyperDx, OtlpMode::Generic] {
             let payloads = convert_logs(&one_log_request(), mode).unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&payloads[0].json).unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&payloads[0]).unwrap();
             assert!(json.get("_raw").is_none(), "{mode:?}: {json}");
         }
     }

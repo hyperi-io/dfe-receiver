@@ -18,6 +18,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, Bytes};
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::Config;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -31,7 +32,7 @@ const PEAK_RSS_KIB: u64 = 256 * 1024;
 fn base_config() -> Config {
     let mut config = Config::default();
     config.server.bind_address = free_addr().to_string();
-    config.server.auth.mode = "none".to_string();
+    config.server.auth.mode = AuthMode::None;
     config
 }
 

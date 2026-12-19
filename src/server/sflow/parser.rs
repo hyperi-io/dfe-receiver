@@ -43,7 +43,7 @@ pub struct SflowDatagram {
 pub enum Sample {
     Flow(FlowSample),
     Counter(CounterSample),
-    Opaque { format: u32, data: Vec<u8> },
+    Opaque { format: u32 },
 }
 
 /// sFlow flow sample (format 1).
@@ -71,7 +71,6 @@ pub enum FlowRecord {
     },
     Opaque {
         format: u32,
-        data: Vec<u8>,
     },
 }
 
@@ -85,7 +84,7 @@ pub struct CounterSample {
 
 /// Counter record. Format 1 = generic_interface (full IF-MIB counters).
 /// Other formats (ethernet, token ring, vlan, processor, host CPU, etc.)
-/// are captured opaquely.
+/// keep their format number only.
 #[derive(Debug, Clone)]
 pub enum CounterRecord {
     Generic {
@@ -111,7 +110,6 @@ pub enum CounterRecord {
     },
     Opaque {
         format: u32,
-        data: Vec<u8>,
     },
 }
 
@@ -183,13 +181,7 @@ fn parse_sample(input: &[u8]) -> IResult<&[u8], Sample> {
             let (_, cs) = parse_counter_sample(body)?;
             Ok((input, Sample::Counter(cs)))
         }
-        _ => Ok((
-            input,
-            Sample::Opaque {
-                format,
-                data: body.to_vec(),
-            },
-        )),
+        _ => Ok((input, Sample::Opaque { format })),
     }
 }
 
@@ -240,13 +232,7 @@ fn parse_flow_record(input: &[u8]) -> IResult<&[u8], FlowRecord> {
                 },
             ))
         }
-        _ => Ok((
-            input,
-            FlowRecord::Opaque {
-                format,
-                data: body.to_vec(),
-            },
-        )),
+        _ => Ok((input, FlowRecord::Opaque { format })),
     }
 }
 
@@ -316,13 +302,7 @@ fn parse_counter_record(input: &[u8]) -> IResult<&[u8], CounterRecord> {
                 },
             ))
         }
-        _ => Ok((
-            input,
-            CounterRecord::Opaque {
-                format,
-                data: body.to_vec(),
-            },
-        )),
+        _ => Ok((input, CounterRecord::Opaque { format })),
     }
 }
 
@@ -592,10 +572,7 @@ mod tests {
         assert_eq!(rest, [] as [u8; 0]);
         assert_eq!(dg.samples.len(), 1);
         match &dg.samples[0] {
-            Sample::Opaque { format, data } => {
-                assert_eq!(*format, 99);
-                assert_eq!(data.len(), 12);
-            }
+            Sample::Opaque { format } => assert_eq!(*format, 99),
             other => panic!("expected Opaque, got {other:?}"),
         }
     }

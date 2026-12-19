@@ -43,7 +43,7 @@ use scalo::logger::security::{self, SecurityEvent, SecurityOutcome};
 use tokio::sync::broadcast;
 use tracing::{debug, error, info, warn};
 
-use crate::config::{AuthConfig, BearerConfig};
+use crate::config::{AuthConfig, AuthMode, BearerConfig};
 use crate::error::Result;
 use crate::metrics::{AuthFailureReason, Metrics};
 use crate::server::client_ip::ClientIp;
@@ -54,49 +54,6 @@ const AUTH_LOG_INTERVAL_MS: u64 = 5_000;
 
 /// When a request last found the auth configuration unusable.
 static AUTH_MISCONFIGURED_LOGGED: AtomicU64 = AtomicU64::new(0);
-
-/// Authentication mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuthMode {
-    /// No authentication required.
-    None,
-    /// Header-based authentication (static values).
-    Header,
-    /// Bearer token authentication (supports secret manager).
-    Bearer,
-    /// mTLS client certificate authentication.
-    Mtls,
-    /// Both header/bearer and mTLS required.
-    Both,
-}
-
-impl AuthMode {
-    /// Parse a mode, ignoring ASCII case. `None` for anything else, the empty
-    /// string included, which every caller treats as a misconfiguration.
-    #[must_use]
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "none" => Some(Self::None),
-            "header" => Some(Self::Header),
-            "bearer" => Some(Self::Bearer),
-            "mtls" => Some(Self::Mtls),
-            "both" => Some(Self::Both),
-            _ => None,
-        }
-    }
-
-    /// Check if this mode requires header or bearer validation.
-    pub fn requires_token_auth(self) -> bool {
-        matches!(self, Self::Header | Self::Bearer | Self::Both)
-    }
-
-    /// Whether this mode's certificate half is checked, which only the TLS
-    /// handshake does.
-    #[must_use]
-    pub fn requires_client_certificate(self) -> bool {
-        matches!(self, Self::Mtls | Self::Both)
-    }
-}
 
 /// One listener's authentication as one config version describes it.
 pub struct Auth {
@@ -117,12 +74,7 @@ impl AuthState {
         Self::of(config, None)
     }
 
-    /// Create auth state with bearer token provider.
-    pub fn with_bearer_provider(config: AuthConfig, provider: BearerTokenProvider) -> Self {
-        Self::of(config, Some(Arc::new(provider)))
-    }
-
-    /// Create auth state with an Arc-wrapped bearer token provider.
+    /// Create auth state with a bearer token provider.
     pub fn with_bearer_provider_arc(
         config: AuthConfig,
         provider: Arc<BearerTokenProvider>,
@@ -458,23 +410,6 @@ impl BearerTokenProvider {
             })
     }
 
-    /// Update tokens (for rotation callbacks). Entries that do not parse
-    /// leave the current tokens in place.
-    pub fn update_tokens(&self, tokens: &[SensitiveString]) {
-        let table = match token_table(tokens.iter().map(SensitiveString::expose), self.entries) {
-            Ok(table) => table,
-            Err(e) => {
-                error!(error = %e, "Bearer token entries do not parse; keeping the current tokens");
-                return;
-            }
-        };
-        let count = table.len();
-        info!(count, "Bearer tokens updated");
-        *self.token_hashes.write() = table;
-
-        security::token_rotated("bearer_update", &format!("{count} tokens loaded"));
-    }
-
     /// Get current token count.
     pub fn token_count(&self) -> usize {
         self.token_hashes.read().len()
@@ -608,8 +543,8 @@ pub fn grpc_auth_interceptor(
         }
 
         let current = auth.current();
-        let verdict = match AuthMode::parse(&current.config.mode) {
-            Some(AuthMode::Mtls | AuthMode::None) => Ok(Principal::Listener(transport)),
+        let verdict = match current.config.mode {
+            AuthMode::Mtls | AuthMode::None => Ok(Principal::Listener(transport)),
             _ => validate_bearer_auth(&current, &headers),
         };
         match verdict {
@@ -664,14 +599,8 @@ pub async fn token_auth_middleware(
         return next.run(request).await;
     }
 
-    // A mode that does not parse refuses every request rather than none.
-    let Some(mode) = AuthMode::parse(&auth.config.mode) else {
-        log_misconfigured("the auth mode is not one this listener recognises");
-        return AuthError::misconfigured().into_response();
-    };
-
     // Check authentication based on mode
-    let auth_result = match mode {
+    let auth_result = match auth.config.mode {
         AuthMode::Bearer => validate_bearer_auth(auth, request.headers()),
         AuthMode::Header | AuthMode::Both => {
             // Try bearer first if provider is configured, then fall back to
@@ -703,7 +632,7 @@ pub async fn token_auth_middleware(
             debug!(
                 transport = gate.transport,
                 client_ip = ?client,
-                auth_mode = ?mode,
+                auth_mode = ?auth.config.mode,
                 failure_reason = %err.message,
                 status_code = err.status.as_u16(),
                 "auth_failure"
@@ -828,13 +757,8 @@ pub fn validate_header_auth(
     config: &AuthConfig,
     headers: &axum::http::HeaderMap,
 ) -> Option<AuthError> {
-    let Some(mode) = AuthMode::parse(&config.mode) else {
-        log_misconfigured("the auth mode is not one this listener recognises");
-        return Some(AuthError::misconfigured());
-    };
-
     // Skip if auth mode doesn't require headers
-    if mode == AuthMode::None || mode == AuthMode::Mtls {
+    if matches!(config.mode, AuthMode::None | AuthMode::Mtls) {
         return None;
     }
 
@@ -885,7 +809,7 @@ mod tests {
 
     fn test_config() -> AuthConfig {
         AuthConfig {
-            mode: "header".to_string(),
+            mode: AuthMode::Header,
             accepted_headers: vec![AcceptedHeader {
                 name: "x-api-key".to_string(),
                 values: vec!["valid-key".into(), "another-key".into()],
@@ -898,7 +822,7 @@ mod tests {
 
     fn multi_header_config() -> AuthConfig {
         AuthConfig {
-            mode: "header".to_string(),
+            mode: AuthMode::Header,
             accepted_headers: vec![
                 AcceptedHeader {
                     name: "x-api-key".to_string(),
@@ -921,7 +845,7 @@ mod tests {
 
     fn bearer_config() -> AuthConfig {
         AuthConfig {
-            mode: "bearer".to_string(),
+            mode: AuthMode::Bearer,
             accepted_headers: vec![],
             bearer: BearerConfig {
                 tokens: vec!["secret-token-1".into(), "secret-token-2".into()],
@@ -934,45 +858,9 @@ mod tests {
     }
 
     #[test]
-    fn test_auth_mode_parsing() {
-        assert_eq!(AuthMode::parse("none"), Some(AuthMode::None));
-        assert_eq!(AuthMode::parse("header"), Some(AuthMode::Header));
-        assert_eq!(AuthMode::parse("mtls"), Some(AuthMode::Mtls));
-        assert_eq!(AuthMode::parse("both"), Some(AuthMode::Both));
-        assert_eq!(AuthMode::parse("HEADER"), Some(AuthMode::Header));
-    }
-
-    /// No string outside the five parses, so none can read as `none`.
-    #[test]
-    fn an_unrecognised_mode_parses_as_nothing() {
-        for mode in ["unknown", "bearrer", "Bearer Token", ""] {
-            assert_eq!(AuthMode::parse(mode), None, "{mode:?}");
-        }
-    }
-
-    /// Under a mode that does not parse, every request is refused as a
-    /// misconfiguration and none is served.
-    #[tokio::test]
-    async fn a_listener_whose_mode_does_not_parse_refuses_every_request() {
-        let config = AuthConfig {
-            mode: "bearrer".to_string(),
-            ..AuthConfig::default()
-        };
-        let app = axum::Router::new()
-            .route("/ingest", axum::routing::post(|| async { "ok" }))
-            .layer(axum::middleware::from_fn_with_state(
-                TokenAuth::new(AuthState::new(config), Arc::new(Metrics::default()), "http"),
-                token_auth_middleware,
-            ));
-        let request = Request::post("/ingest").body(Body::empty()).unwrap();
-        let response = tower::ServiceExt::oneshot(app, request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    #[test]
     fn test_validate_header_auth_none_mode() {
         let mut config = test_config();
-        config.mode = "none".to_string();
+        config.mode = AuthMode::None;
 
         let headers = HeaderMap::new();
         assert!(validate_header_auth(&config, &headers).is_none());
@@ -1013,7 +901,7 @@ mod tests {
     #[test]
     fn test_validate_header_auth_mtls_mode() {
         let mut config = test_config();
-        config.mode = "mtls".to_string();
+        config.mode = AuthMode::Mtls;
 
         // Should skip header check for mtls-only mode
         let headers = HeaderMap::new();
@@ -1023,7 +911,7 @@ mod tests {
     #[test]
     fn test_validate_header_auth_both_mode() {
         let mut config = test_config();
-        config.mode = "both".to_string();
+        config.mode = AuthMode::Both;
 
         // Should require header for both mode
         let headers = HeaderMap::new();
@@ -1088,7 +976,7 @@ mod tests {
     fn test_legacy_header_config() {
         // Test backwards compatibility with legacy single header config
         let config = AuthConfig {
-            mode: "header".to_string(),
+            mode: AuthMode::Header,
             accepted_headers: vec![],
             bearer: BearerConfig::default(),
             header_name: "x-legacy-header".to_string(),
@@ -1104,7 +992,7 @@ mod tests {
     #[test]
     fn test_effective_headers_merges_legacy() {
         let config = AuthConfig {
-            mode: "header".to_string(),
+            mode: AuthMode::Header,
             accepted_headers: vec![AcceptedHeader {
                 name: "x-new-header".to_string(),
                 values: vec!["new-value".into()],
@@ -1123,12 +1011,6 @@ mod tests {
     // Bearer token tests
 
     #[test]
-    fn test_auth_mode_bearer() {
-        assert_eq!(AuthMode::parse("bearer"), Some(AuthMode::Bearer));
-        assert!(AuthMode::Bearer.requires_token_auth());
-    }
-
-    #[test]
     fn test_bearer_provider_new() {
         let tokens: Vec<SensitiveString> = vec!["token1".into(), "token2".into()];
         let provider = BearerTokenProvider::new(&tokens);
@@ -1137,17 +1019,6 @@ mod tests {
         assert!(provider.principal("token1").is_some());
         assert!(provider.principal("token2").is_some());
         assert!(provider.principal("invalid").is_none());
-    }
-
-    #[test]
-    fn test_bearer_provider_update_tokens() {
-        let provider = BearerTokenProvider::new(&["old-token".into()]);
-        assert!(provider.principal("old-token").is_some());
-        assert!(provider.principal("new-token").is_none());
-
-        provider.update_tokens(&["new-token".into()]);
-        assert!(provider.principal("old-token").is_none());
-        assert!(provider.principal("new-token").is_some());
     }
 
     /// A token listed with an id authenticates as that credential, and a bare
@@ -1223,7 +1094,7 @@ mod tests {
     fn test_validate_bearer_auth_valid() {
         let config = bearer_config();
         let provider = BearerTokenProvider::new(&config.bearer.tokens);
-        let auth = AuthState::with_bearer_provider(config, provider);
+        let auth = AuthState::with_bearer_provider_arc(config, Arc::new(provider));
 
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer secret-token-1".parse().unwrap());
@@ -1235,7 +1106,7 @@ mod tests {
     fn test_validate_bearer_auth_lowercase_bearer() {
         let config = bearer_config();
         let provider = BearerTokenProvider::new(&config.bearer.tokens);
-        let auth = AuthState::with_bearer_provider(config, provider);
+        let auth = AuthState::with_bearer_provider_arc(config, Arc::new(provider));
 
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "bearer secret-token-2".parse().unwrap());
@@ -1247,7 +1118,7 @@ mod tests {
     fn test_validate_bearer_auth_invalid_token() {
         let config = bearer_config();
         let provider = BearerTokenProvider::new(&config.bearer.tokens);
-        let auth = AuthState::with_bearer_provider(config, provider);
+        let auth = AuthState::with_bearer_provider_arc(config, Arc::new(provider));
 
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer wrong-token".parse().unwrap());
@@ -1260,7 +1131,7 @@ mod tests {
     fn test_validate_bearer_auth_missing_header() {
         let config = bearer_config();
         let provider = BearerTokenProvider::new(&config.bearer.tokens);
-        let auth = AuthState::with_bearer_provider(config, provider);
+        let auth = AuthState::with_bearer_provider_arc(config, Arc::new(provider));
 
         let headers = HeaderMap::new();
 
@@ -1272,7 +1143,7 @@ mod tests {
     fn test_validate_bearer_auth_wrong_format() {
         let config = bearer_config();
         let provider = BearerTokenProvider::new(&config.bearer.tokens);
-        let auth = AuthState::with_bearer_provider(config, provider);
+        let auth = AuthState::with_bearer_provider_arc(config, Arc::new(provider));
 
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Basic dXNlcjpwYXNz".parse().unwrap());
@@ -1318,7 +1189,7 @@ mod tests {
         assert_eq!(config1, config2);
 
         let config3 = AuthConfig {
-            mode: "bearer".to_string(),
+            mode: AuthMode::Bearer,
             ..AuthConfig::default()
         };
         assert_ne!(config1, config3);
@@ -1329,39 +1200,6 @@ mod tests {
         fn is_valid(&self, token: &str) -> bool {
             self.principal(token).is_some()
         }
-    }
-
-    #[tokio::test]
-    async fn test_bearer_token_update() {
-        let provider = BearerTokenProvider::new(&["old_token".into()]);
-        assert!(provider.is_valid("old_token"));
-        assert!(!provider.is_valid("new_token"));
-
-        provider.update_tokens(&["new_token".into()]);
-        assert!(provider.is_valid("new_token"));
-        assert!(!provider.is_valid("old_token"));
-    }
-
-    #[tokio::test]
-    async fn test_auth_reload_updates_tokens() {
-        use crate::config::{Config, SharedConfig};
-
-        let config = Config::default();
-        let shared = SharedConfig::new(config);
-
-        // Simulate initial token load
-        let provider = BearerTokenProvider::new(&["initial".into()]);
-        assert!(provider.is_valid("initial"));
-
-        // Simulate what the reload watcher does on config change
-        let new_config = shared.get();
-        let new_tokens: Vec<SensitiveString> = vec!["rotated".into()];
-        provider.update_tokens(&new_tokens);
-        assert!(provider.is_valid("rotated"));
-        assert!(!provider.is_valid("initial"));
-
-        // Verify shared config exposes auth section
-        assert_eq!(new_config.server.auth.mode, "none");
     }
 
     /// `x-hyperi-agent: 1.0` is a published constant, so it authenticates no
@@ -1380,13 +1218,13 @@ mod tests {
     #[tokio::test]
     async fn the_common_header_does_not_pass_a_failed_bearer_check() {
         let mut config = bearer_config();
-        config.mode = "both".to_string();
+        config.mode = AuthMode::Both;
         let provider = BearerTokenProvider::new(&config.bearer.tokens);
         let app = axum::Router::new()
             .route("/ingest", axum::routing::post(|| async { "ok" }))
             .layer(axum::middleware::from_fn_with_state(
                 TokenAuth::new(
-                    AuthState::with_bearer_provider(config, provider),
+                    AuthState::with_bearer_provider_arc(config, Arc::new(provider)),
                     Arc::new(Metrics::default()),
                     "http",
                 ),
@@ -1513,23 +1351,26 @@ mod tests {
         assert!(!provider.is_valid(""));
     }
 
-    #[test]
-    fn test_bearer_provider_update_clears_old_tokens() {
-        // Rotation must fully replace prior set (no leakage of old tokens)
+    /// A refresh from the secret source replaces the whole set, so no rotated-out
+    /// token stays valid.
+    #[tokio::test]
+    async fn a_refresh_replaces_the_whole_token_set() {
         let provider = BearerTokenProvider::new(&["a".into(), "b".into(), "c".into()]);
         assert_eq!(provider.token_count(), 3);
 
-        provider.update_tokens(&["d".into()]);
-        assert_eq!(provider.token_count(), 1);
-        assert!(!provider.is_valid("a"));
-        assert!(!provider.is_valid("b"));
-        assert!(!provider.is_valid("c"));
-        assert!(provider.is_valid("d"));
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("tokens");
+        std::fs::write(&source, "d\n").unwrap();
+        provider
+            .load_tokens(&format!("file:{}", source.display()))
+            .await
+            .unwrap();
 
-        // Update to empty set revokes all
-        provider.update_tokens(&[]);
-        assert_eq!(provider.token_count(), 0);
-        assert!(!provider.is_valid("d"));
+        assert_eq!(provider.token_count(), 1);
+        for old in ["a", "b", "c"] {
+            assert!(!provider.is_valid(old), "{old} must be revoked");
+        }
+        assert!(provider.is_valid("d"));
     }
 
     /// A spray of refused requests writes one log line and counts every refusal.
@@ -1575,7 +1416,7 @@ mod tests {
             )
             .layer(axum::middleware::from_fn_with_state(
                 TokenAuth::new(
-                    AuthState::with_bearer_provider(config, provider),
+                    AuthState::with_bearer_provider_arc(config, Arc::new(provider)),
                     Arc::new(Metrics::default()),
                     "http",
                 ),
@@ -1627,25 +1468,25 @@ mod tests {
     #[test]
     fn the_grpc_interceptor_checks_what_the_mode_names() {
         let mtls = AuthConfig {
-            mode: "mtls".to_string(),
+            mode: AuthMode::Mtls,
             ..AuthConfig::default()
         };
         let bearer = bearer_config();
         let provider = || BearerTokenProvider::new(&bearer.bearer.tokens);
-        let reloaded = AuthState::with_bearer_provider(bearer.clone(), provider());
+        let reloaded = AuthState::with_bearer_provider_arc(bearer.clone(), Arc::new(provider()));
         reloaded.replace(&AuthState::new(AuthConfig::default()));
         let cases = [
             ("mtls, no token", AuthState::new(mtls), None, true),
             ("reloaded to none, no token", reloaded, None, true),
             (
                 "bearer, no token",
-                AuthState::with_bearer_provider(bearer.clone(), provider()),
+                AuthState::with_bearer_provider_arc(bearer.clone(), Arc::new(provider())),
                 None,
                 false,
             ),
             (
                 "bearer, its token",
-                AuthState::with_bearer_provider(bearer.clone(), provider()),
+                AuthState::with_bearer_provider_arc(bearer.clone(), Arc::new(provider())),
                 Some("Bearer secret-token-1"),
                 true,
             ),

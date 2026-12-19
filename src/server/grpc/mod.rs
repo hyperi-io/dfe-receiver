@@ -38,11 +38,11 @@ use tonic::transport::server::{Connected, TcpConnectInfo, TcpIncoming};
 use tonic::{Code, Request, Response, Status};
 use tracing::{debug, info, trace};
 
-use crate::config::Config;
+use crate::config::{AuthMode, Config};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::pipeline::{Acks, BatchOutcome, PipelineState};
-use crate::server::auth::{AuthMode, AuthState, grpc_auth_interceptor, principal_or_listener};
+use crate::server::auth::{AuthState, grpc_auth_interceptor, principal_or_listener};
 use crate::server::http::{Accept, Admitted, ConnectionLimits, create_auth_state};
 use crate::server::tls::{Handshake, grpc_options, handshake, load_server_tls};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
@@ -477,7 +477,7 @@ impl ProtocolHandler for GrpcVectorHandler {
         // degrading would serve a wide-open gRPC port and report a successful
         // start.
         let handshake = Handshake::of(&self.config.grpc.tls);
-        let auth_state = if AuthMode::parse(&self.config.grpc.auth.mode) != Some(AuthMode::None) {
+        let auth_state = if self.config.grpc.auth.mode != AuthMode::None {
             Some(create_auth_state(&self.config.grpc.auth, handshake).await?)
         } else {
             None

@@ -48,13 +48,12 @@ use scalo::grippo::xml::XmlConfig;
 use scalo::logger::{log_debounced, security};
 use scalo::tls::{ServerTls, ServerTlsOptions};
 
-use crate::config::{AuthConfig, SharedConfig, autoparse};
+use crate::config::{AuthConfig, AuthMode, SharedConfig, autoparse};
 use crate::error::{Error, Result, unavailable_response};
 use crate::metrics::{ConnectionGuard, Metrics};
 use crate::pipeline::{Acks, PipelineState};
 use crate::server::auth::{
-    AuthMode, AuthState, BearerTokenProvider, TokenAuth, principal_or_listener,
-    token_auth_middleware,
+    AuthState, BearerTokenProvider, TokenAuth, principal_or_listener, token_auth_middleware,
 };
 use crate::server::autoparse::{Autoparser, Place, opens_json};
 use crate::server::client_ip::{ClientIpKey, TrustedProxies, attribute_client};
@@ -179,9 +178,7 @@ impl ProtocolHandler for HttpHandler {
 /// A mode with a certificate half (`mtls`, `both`) over a handshake that admits
 /// any client is refused: nothing else would check the certificate.
 pub async fn create_auth_state(config: &AuthConfig, handshake: Handshake) -> Result<AuthState> {
-    if AuthMode::parse(&config.mode).is_some_and(AuthMode::requires_client_certificate)
-        && handshake == Handshake::AdmitsAnyClient
-    {
+    if config.mode.requires_client_certificate() && handshake == Handshake::AdmitsAnyClient {
         return Err(Error::Config(format!(
             "auth.mode '{}' checks a client certificate, which only the TLS handshake \
              does, and this listener's TLS does not require one (tls.enabled, \
@@ -194,9 +191,13 @@ pub async fn create_auth_state(config: &AuthConfig, handshake: Handshake) -> Res
     // Check if bearer auth is configured
     let has_bearer_tokens =
         !config.bearer.tokens.is_empty() || config.bearer.secret_source.is_some();
-    let mode = config.mode.to_lowercase();
 
-    if has_bearer_tokens && (mode == "bearer" || mode == "both" || mode == "header") {
+    if has_bearer_tokens
+        && matches!(
+            config.mode,
+            AuthMode::Bearer | AuthMode::Both | AuthMode::Header
+        )
+    {
         let provider = BearerTokenProvider::from_config(&config.bearer).await?;
         let provider = Arc::new(provider);
 
@@ -1587,7 +1588,7 @@ mod tests {
 
     fn test_auth_config() -> AuthConfig {
         AuthConfig {
-            mode: "none".to_string(),
+            mode: AuthMode::None,
             accepted_headers: vec![AcceptedHeader {
                 name: "x-api-key".to_string(),
                 values: vec!["test".into()],
@@ -1869,17 +1870,16 @@ mod tests {
     async fn a_certificate_mode_needs_a_handshake_that_requires_one() {
         use Handshake::{AdmitsAnyClient, RequiresClientCertificate};
         let cases = [
-            ("mtls", AdmitsAnyClient, false),
-            ("both", AdmitsAnyClient, false),
-            ("MTLS", AdmitsAnyClient, false),
-            ("mtls", RequiresClientCertificate, true),
-            ("both", RequiresClientCertificate, true),
-            ("bearer", AdmitsAnyClient, true),
-            ("none", AdmitsAnyClient, true),
+            (AuthMode::Mtls, AdmitsAnyClient, false),
+            (AuthMode::Both, AdmitsAnyClient, false),
+            (AuthMode::Mtls, RequiresClientCertificate, true),
+            (AuthMode::Both, RequiresClientCertificate, true),
+            (AuthMode::Bearer, AdmitsAnyClient, true),
+            (AuthMode::None, AdmitsAnyClient, true),
         ];
         for (mode, handshake, builds) in cases {
             let config = AuthConfig {
-                mode: mode.to_string(),
+                mode,
                 bearer: BearerConfig {
                     tokens: vec!["tok".into()],
                     ..BearerConfig::default()

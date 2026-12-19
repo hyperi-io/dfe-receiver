@@ -21,6 +21,7 @@
 
 use std::time::{Duration, Instant};
 
+use dfe_receiver::config::AuthMode;
 use dfe_receiver::config::Config;
 
 use crate::common::peers::{
@@ -73,7 +74,7 @@ async fn fluentd_forwards_every_event_exactly_once() {
         let forward = free_addr();
         let mut config = Config::default();
         config.server.bind_address = http.to_string();
-        config.server.auth.mode = "none".to_string();
+        config.server.auth.mode = AuthMode::None;
         config.fluent.enabled = true;
         config.fluent.bind_address = forward.to_string();
         config.fluent.accept_unauthenticated = true;
