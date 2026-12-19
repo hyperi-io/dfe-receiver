@@ -24,6 +24,7 @@ The receiver serves Prometheus metrics on its metrics listener (`metrics.address
 | `receiver_ip_filter_rejected_total` | Counter | `transport` | Connections and datagrams the IP filter refused |
 | `receiver_unsupported_encoding_total` | Counter | `transport` | 415s for a `Content-Encoding` or media type the receiver does not read |
 | `receiver_tls_handshake_failures_total` | Counter | | Handshakes that failed or timed out |
+| `receiver_header_replaced_total` | Counter | `path` | Records whose `_timestamp_received`, `_source` or `_org_id` a sender wrote and the receiver replaced: `swap` for the byte swap, `parse` for the parse fallback |
 | `receiver_records_dropped_total` | Counter | `transport`, `reason` | Records dropped with no way to tell the sender: `unavailable`, `rejected`, `shutdown`, `oversize`, `kernel` |
 | `records_received_total` | Counter | | Records, counted once when a listener first offers each to the pipeline |
 | `records_processed_total` / `records_delivered_total` | Counter | | Records the pipeline took |

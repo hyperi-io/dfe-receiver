@@ -774,7 +774,7 @@ dependencies = [
 [[package]]
 name = "bench-harness"
 version = "0.1.0"
-source = "git+https://github.com/hyperi-io/bench-harness-rs?rev=ae9001d8d898c4831ba697e2e6f2ecf3556c0035#ae9001d8d898c4831ba697e2e6f2ecf3556c0035"
+source = "git+https://github.com/hyperi-io/bench-harness-rs?rev=8dcd5f63d67975a5aae079e63bf6a4d4c174199c#8dcd5f63d67975a5aae079e63bf6a4d4c174199c"
 dependencies = [
  "gungraun",
  "perf-event",

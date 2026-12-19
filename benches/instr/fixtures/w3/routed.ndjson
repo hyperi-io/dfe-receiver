@@ -1,0 +1,4 @@
+{"crate":"serde","downloads":42,"_timestamp_fetcher":1757000000000,"_timestamp_received":1760000000000,"_source":"main","_source_fetcher":"crates_io.crates","_timestamp_received_original":1757000000000,"_source_original":"crates_audit","_org_id":"acme"}
+{"crate":"tokio","downloads":97,"_timestamp_fetcher":1757000000001,"_timestamp_received":1760000000000,"_source":"main","_source_fetcher":"crates_io.crates","_org_id":"acme","_timestamp_received_original":1757000000001,"_source_original":"crates_audit"}
+{"crate":"bytes","downloads":7,"_source":"main","_source_fetcher":"crates_io.crates","_timestamp_received":1760000000000,"_source_original":"crates_audit","_org_id":"acme"}
+{"crate":"memchr","downloads":13,"_timestamp_fetcher":1757000000003,"_timestamp_received":1760000000000,"_source_fetcher":"crates_io.crates","_timestamp_received_original":1757000000003,"_source":"main","_org_id":"acme"}

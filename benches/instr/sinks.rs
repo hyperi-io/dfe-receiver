@@ -259,3 +259,29 @@ pub fn check(arm: &str, out: &[Bytes], expected: &[Vec<u8>]) {
         expected.len()
     );
 }
+
+/// Check the warm-up step of `arm` made `expected`, record for record, each equal as JSON whatever
+/// the order of its keys, because the receiver's byte swap and its parse fallback write members
+/// in different places.
+///
+/// # Panics
+///
+/// When it made other records, so the run never counts a wrong result.
+pub fn check_json(arm: &str, out: &[Bytes], expected: &[Vec<u8>]) {
+    let same = out.len() == expected.len()
+        && out.iter().zip(expected).all(|(made, want)| {
+            match (
+                serde_json::from_slice::<serde_json::Value>(made),
+                serde_json::from_slice::<serde_json::Value>(want),
+            ) {
+                (Ok(made), Ok(want)) => made == want,
+                _ => false,
+            }
+        });
+    assert!(
+        same,
+        "{arm}: the warm-up made {} records that differ from the {} expected",
+        out.len(),
+        expected.len()
+    );
+}

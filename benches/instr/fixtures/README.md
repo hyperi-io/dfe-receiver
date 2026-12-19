@@ -9,6 +9,8 @@ The records the `instr` bench feeds the receiver, and the records each arm must 
 | `w2/lines.txt` | 8 syslog lines: each W1 record's device log line as RFC 3164 with PRI 189, then the same line as the MSG of an RFC 5424 header. |
 | `w2/converted.ndjson` | Each W2 line as the syslog converter writes it. |
 | `w2/routed.ndjson` | Each converted line as the router writes it, with `_org_id` `default`. |
+| `w3/events.ndjson` | 4 records dfe-fetcher relayed, each clashing with a header field the receiver writes: a sender `_timestamp_received`, a sender `_source`, a sender `_org_id`, or two of them. Names and counts are invented. |
+| `w3/routed.ndjson` | Each W3 record as the receiver writes it: `_timestamp_received` the fixed arrival time with the sender's kept as `_timestamp_received_original`, `_source` `main` with the sender's kept as `_source_original`, and `_org_id` `acme`. Key order isn't checked, because the parse fallback and the byte swap write members in different places. |
 
 The RFC 3164 lines carry a year (`Nov 30 2018`, `Feb  8 2026`) where the W1 originals have none, because the converter fills a missing year from the clock and the expected output would change with the date.
 

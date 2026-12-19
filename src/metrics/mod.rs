@@ -31,6 +31,7 @@
 //! - `receiver_rate_limited_total` - Requests the per-IP rate limit refused with 429, by transport
 //! - `receiver_connections_closed_total` - Connections closed for a connection limit, by transport and reason
 //! - `receiver_tls_handshake_failures_total` - TLS failures
+//! - `receiver_header_replaced_total` - Records whose `_timestamp_received`, `_source` or `_org_id` a sender wrote and the receiver replaced, by `path` (`swap` for the byte swap, `parse` for the parse fallback)
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -47,6 +48,12 @@ use scalo::metrics::{
     AuthFailureReason as RlAuthReason, ValidationFailureReason as RlValidationReason,
 };
 use scalo::scaling::{RateWindow, ScalingPressure};
+
+/// Count a record whose sender-written header field the receiver replaced, by the `path` that
+/// wrote it.
+pub fn count_header_replaced(path: &'static str) {
+    metrics::counter!("receiver_header_replaced_total", "path" => path).increment(1);
+}
 
 /// Count a message on `transport` kept after a lossy UTF-8 decode, for a
 /// converter that holds no [`Metrics`].
@@ -1152,6 +1159,12 @@ const RECEIVER_SERIES: &[SeriesSpec] = &[
         MetricType::Counter,
         &["transport", "reason"],
         "Connections closed for a connection limit (server.connections), by transport and reason: over_limit, no_first_byte, frame_timeout, idle",
+    ),
+    (
+        "receiver_header_replaced_total",
+        MetricType::Counter,
+        &["path"],
+        "Records whose _timestamp_received, _source or _org_id a sender wrote and the receiver replaced, by path: swap for the byte swap, parse for the parse fallback",
     ),
     (
         "receiver_lossy_decodes_total",

@@ -20,6 +20,7 @@ use sonic_rs::get_from_slice;
 
 use super::{ORG_FIELD, RECEIVED_FIELD, SOURCE_FIELD};
 use crate::error::{Error, Result};
+use crate::metrics::count_header_replaced;
 use crate::validation::NOT_AN_OBJECT;
 
 /// Room for the keys and punctuation an append adds, beside the values.
@@ -139,9 +140,11 @@ impl Header<'_> {
             || replaces(self.org)
             || matches!(self.received, Received::Replace(_))
         {
+            count_header_replaced("parse");
             return rewrite(&payload, self);
         }
         if let Received::Swap { ms, at } = self.received {
+            count_header_replaced("swap");
             return swap(&payload, self, ms, at);
         }
         Ok(append(payload, self))

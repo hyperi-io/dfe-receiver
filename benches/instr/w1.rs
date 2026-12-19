@@ -37,25 +37,27 @@ const TRANSPORT: &str = "http";
 const EVENTS: &str = "w1/events.ndjson";
 
 /// One step through an arm's work, returning the bytes and the records it made.
-type Step = fn(&mut Http) -> (u64, u64);
+pub type Step = fn(&mut Http) -> (u64, u64);
 
 /// What each step's records are checked against.
 #[derive(Clone, Copy)]
-enum Expect {
+pub enum Expect {
     /// The records as sent.
     Sent,
     /// A hand-checked file, one record a line.
     File(&'static str),
+    /// A hand-checked file, one JSON record a line, equal as JSON whatever the key order.
+    Json(&'static str),
     /// Dropped at the discard destination, so the count alone is checked.
     Count,
 }
 
 impl Expect {
     /// The records one step must make, or none where the count alone is checked.
-    fn records(self) -> Option<Vec<Vec<u8>>> {
+    pub fn records(self) -> Option<Vec<Vec<u8>>> {
         match self {
             Self::Sent => Some(sinks::records(EVENTS, B)),
-            Self::File(path) => Some(sinks::records(path, B)),
+            Self::File(path) | Self::Json(path) => Some(sinks::records(path, B)),
             Self::Count => None,
         }
     }
@@ -114,7 +116,7 @@ pub fn arms() -> Vec<Arm> {
     ARMS.iter()
         .enumerate()
         .map(|(at, &(name, path, step, expect, digest))| {
-            let arm = Arm::batch(name, N, B, move || build(name, step, expect))
+            let arm = Arm::batch(name, N, B, move || build(EVENTS, name, step, expect))
                 .path(path)
                 .expect(digest);
             if at == 0 { arm.control() } else { arm }
@@ -123,20 +125,20 @@ pub fn arms() -> Vec<Arm> {
 }
 
 /// One arm's state, built outside the count.
-struct Http {
-    step: Step,
-    body: Bytes,
-    lines: Vec<Bytes>,
-    stages: Stages,
-    ingest: Ingest,
+pub struct Http {
+    pub step: Step,
+    pub body: Bytes,
+    pub lines: Vec<Bytes>,
+    pub stages: Stages,
+    pub ingest: Ingest,
     pipeline: Option<(Pipeline, Acks)>,
-    out: Vec<Bytes>,
+    pub out: Vec<Bytes>,
 }
 
 /// Read the fixtures, build the receiver's parts and the arm's state, then
 /// warm one step and check what it made.
-fn build(name: &str, step: Step, expect: Expect) -> BatchIteration {
-    let records = sinks::records(EVENTS, B);
+pub fn build(events: &str, name: &str, step: Step, expect: Expect) -> BatchIteration {
+    let records = sinks::records(events, B);
     select_all(&records);
     let mut body = Vec::new();
     for record in &records {
@@ -163,7 +165,10 @@ fn build(name: &str, step: Step, expect: Expect) -> BatchIteration {
     // perf direct mode counts one cold call, so lazy statics and first-call work warm here.
     (http.step)(&mut http);
     if let Some(expected) = expect.records() {
-        sinks::check(name, &http.out, &expected);
+        match expect {
+            Expect::Json(_) => sinks::check_json(name, &http.out, &expected),
+            _ => sinks::check(name, &http.out, &expected),
+        }
     }
     Box::new(move |_| (http.step)(&mut http))
 }
@@ -176,7 +181,7 @@ fn split_body(body: &Bytes) -> Vec<Bytes> {
     }
 }
 
-fn copy_step(http: &mut Http) -> (u64, u64) {
+pub fn copy_step(http: &mut Http) -> (u64, u64) {
     http.out.clear();
     for line in &http.lines {
         http.out.push(Bytes::copy_from_slice(line));
@@ -184,7 +189,7 @@ fn copy_step(http: &mut Http) -> (u64, u64) {
     sinks::made(&http.out)
 }
 
-fn split_step(http: &mut Http) -> (u64, u64) {
+pub fn split_step(http: &mut Http) -> (u64, u64) {
     http.out = split_body(&http.body);
     sinks::made(&http.out)
 }
@@ -201,7 +206,7 @@ fn validate_step(http: &mut Http) -> (u64, u64) {
     sinks::made(&http.out)
 }
 
-fn route_step(http: &mut Http) -> (u64, u64) {
+pub fn route_step(http: &mut Http) -> (u64, u64) {
     http.out.clear();
     http.stages
         .route_into(split_body(&http.body), &http.ingest, &mut http.out);
