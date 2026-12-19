@@ -1161,6 +1161,12 @@ const RECEIVER_SERIES: &[SeriesSpec] = &[
         "Connections closed for a connection limit (server.connections), by transport and reason: over_limit, no_first_byte, frame_timeout, idle",
     ),
     (
+        "receiver_header_replaced_total",
+        MetricType::Counter,
+        &["path"],
+        "Records whose _timestamp_received, _source or _org_id a sender wrote and the receiver replaced, by path: swap for the byte swap, parse for the parse fallback",
+    ),
+    (
         "receiver_lossy_decodes_total",
         MetricType::Counter,
         &["transport"],
