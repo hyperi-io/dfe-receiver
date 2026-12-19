@@ -667,11 +667,11 @@ scaling:
   saturation_queue_depth: 10000
   weight_connections: 0.10          # inbound connections open across every listener
   saturation_connections: 1000
-  # Read, but nothing feeds these components, so each adds 0. Memory acts
+  weight_spill: 0.10                # records a buffer has held back and not yet sent on
+  saturation_spill: 1000
+  # Read, but nothing feeds this component, so it adds 0. Memory acts
   # through memory_gate_threshold above.
   weight_memory: 0.25
-  weight_spill: 0.10
-  saturation_spill: 1000
 
 # --- Flow protocols (NetFlow v5/v9/IPFIX + sFlow v5) ---
 # Unified mode (default): one listener on each port accepts all flow protocols.

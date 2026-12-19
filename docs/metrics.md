@@ -70,7 +70,7 @@ Enqueue and delivery are separate counts. librdkafka takes a record into its que
 | `scaling_memory_pressure` | Gauge | Memory the runtime guard counts, over its limit (0.0-1.0) |
 | `scaling_circuit_open` | Gauge | 1 when the Kafka sink's circuit is open, else 0 |
 
-The score is scalo's `ScalingPressure`, refreshed once a second. Each `scaling.*` component adds its weight in proportion to value over saturation, capped at its full weight. An open Kafka circuit forces 0, since more replicas cannot help. Otherwise memory at or past `scaling.memory_gate_threshold` forces 100. The `queue_depth` component is the outbound backlog: the records each Kafka producer holds that no broker has confirmed yet, held answers' included, plus what every buffer and spool in front of a destination holds. `config.example.yaml` lists the components and what feeds each.
+The score is scalo's `ScalingPressure`, refreshed once a second. Each `scaling.*` component adds its weight in proportion to value over saturation, capped at its full weight. An open Kafka circuit forces 0, since more replicas cannot help. Otherwise memory at or past `scaling.memory_gate_threshold` forces 100. The `queue_depth` component is the outbound backlog: the records each Kafka producer holds that no broker has confirmed yet, held answers' included, plus what every buffer and spool in front of a destination holds. The `spill` component is the records a buffer has held back and not yet sent on. `config.example.yaml` lists the components and what feeds each.
 
 A DFE deployment scales on that score through dfe-keda-shim: dfe-infra adds a `metrics-api` trigger on it, target 70, beside the chart's CPU trigger.
 

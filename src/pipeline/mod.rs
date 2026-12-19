@@ -4398,7 +4398,8 @@ mod tests {
     }
 
     /// Records a destination's buffer holds back reach
-    /// `receiver_messages_spilled_total` on the next metrics update.
+    /// `receiver_messages_spilled_total` and the `spill` scaling component on
+    /// the next metrics update.
     #[tokio::test]
     async fn records_a_buffer_holds_back_reach_the_spilled_counter() {
         let totals = CounterTotals::default();
@@ -4420,6 +4421,7 @@ mod tests {
         assert_eq!(outcome.accepted, 2, "taken into the buffer: {outcome:?}");
         assert_eq!(totals.total("receiver_messages_spilled_total"), 2);
         assert_eq!(totals.total("receiver_messages_drained_total"), 0);
+        assert_eq!(metrics.scaling_component("spill"), Some(2.0));
     }
 
     #[tokio::test]
