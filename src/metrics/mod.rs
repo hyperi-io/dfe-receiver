@@ -993,6 +993,9 @@ impl Metrics {
     // ======================================================================
 
     /// Set circuit breaker state. 0=Closed, 1=Open, 2=HalfOpen.
+    ///
+    /// Called every second with the breaker's current state, so a transition
+    /// is counted only when the state differs from the last one reported.
     #[inline]
     pub fn set_circuit_state(&self, state: crate::buffer::CircuitState, failures: u32) {
         let (code, state_str) = match state {
@@ -1000,12 +1003,14 @@ impl Metrics {
             crate::buffer::CircuitState::Open => (1, "open"),
             crate::buffer::CircuitState::HalfOpen => (2, "half_open"),
         };
-        self.circuit_state.store(code, Ordering::Relaxed);
+        let previous = self.circuit_state.swap(code, Ordering::Relaxed);
         self.circuit_consecutive_failures
             .store(u64::from(failures), Ordering::Relaxed);
         if let Some(ref cb) = self.cb_group {
             cb.set_state("kafka", code);
-            cb.record_transition("kafka", state_str);
+            if previous != code {
+                cb.record_transition("kafka", state_str);
+            }
         }
     }
 
@@ -1756,6 +1761,32 @@ mod tests {
 
         assert_eq!(totals.total("receiver_messages_spilled_total"), 7);
         assert_eq!(totals.total("receiver_messages_drained_total"), 4);
+    }
+
+    /// The pipeline reports the breaker's state every second, so only a state
+    /// that differs from the last one is a transition.
+    #[test]
+    fn only_a_changed_circuit_state_counts_as_a_transition() {
+        use crate::buffer::CircuitState::{Closed, HalfOpen, Open};
+
+        let manager = MetricsManager::with_config(scalo::metrics::MetricsConfig::offline(""));
+        let totals = CounterTotals::default();
+        metrics::with_local_recorder(&totals, || {
+            let metrics = Metrics::register_on(
+                Arc::new(crate::config::ScalingConfig::default().build_pressure()),
+                &manager,
+            );
+            // The breaker starts closed: the first Closed is no change.
+            for state in [Closed, Closed, Open, Open, Open, HalfOpen, Closed, Closed] {
+                metrics.set_circuit_state(state, 0);
+            }
+        });
+
+        assert_eq!(
+            totals.total("circuit_breaker_transitions_total"),
+            3,
+            "closed to open, open to half open, half open to closed"
+        );
     }
 
     #[test]
