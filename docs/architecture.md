@@ -64,7 +64,7 @@ flowchart TB
         direction LR
         handlers("<b>Protocol handlers</b><br/><span>framing into JSON</span>")
         webhook("<b>Webhook intake</b><br/><span>per-caller auth and filter</span>")
-        validate("<b>Validate</b><br/><span>shape and required fields</span>")
+        validate("<b>Validate</b><br/><span>JSON object and required fields</span>")
         route("<b>Route and stamp</b><br/><span>topic, _source, _org_id</span>")
         delivery("<b>Delivery</b><br/><span>sinks, buffer, answers</span>")
         handlers --> validate
@@ -170,7 +170,7 @@ A retry can deliver a record twice, because a destination can take a record and 
 
 **It stops at the transport framing.** Parsing the message body is the dfe-transform-* apps' job, and fitting a record to its table is dfe-loader's.
 
-**Validation checks the shape, not the values.** It checks the payload is JSON, that it's an object, and that the required fields are there. It doesn't check the fields hold what downstream expects. A full parse at the door would cost the throughput the receiver is built for.
+**Validation checks that the payload is a JSON object with its required fields.** It doesn't check those fields hold what downstream expects. A full parse at the door would cost the throughput the receiver is built for.
 
 **Webhooks get their own routes.** `/ingest` checks one server-wide credential before reading the body, but a product is identified per caller, and a signed request needs the body to verify it. Each product picks its own payload format, so the `rules` rows can't pick its topic. And with `webhook.bind_address` set, a deployment can expose just that port to the product.
 
