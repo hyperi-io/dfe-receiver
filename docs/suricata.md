@@ -46,7 +46,7 @@ rules:
 
 The listener is off by default. An enabled one refuses to start unless `lumberjack.accept_unauthenticated: true` is set, or `lumberjack.tls.enabled: true` is set with `lumberjack.tls.client_auth: required` and a `lumberjack.tls.ca_files`. `accept_unauthenticated` takes every sender that reaches the port, so pair it with `server.ip_filter.cidrs`. The Filebeat side of TLS is `output.logstash.ssl.*`, which wasn't run for this page.
 
-`suricata_eve` is dfe-transform-elastic's source name, so a source defined under it takes the Filebeat shape as it arrives. The run below stopped at the receiver and the loader, so the transform wasn't in the path.
+`suricata_eve` is dfe-transform-elastic's source name, so a source defined under it gets Filebeat's field names as it arrives. The run below stopped at the receiver and the loader, so the transform wasn't in the path.
 
 What the run showed:
 
@@ -57,7 +57,7 @@ What the run showed:
 
 ## Fluent Bit
 
-Use this where Filebeat isn't an option. The record arrives as the JSON Suricata wrote, so nothing is mapped to the Elastic shape.
+Use this where Filebeat isn't an option. The record arrives as the JSON Suricata wrote, so nothing is mapped to Elastic's field names.
 
 ```yaml
 parsers:

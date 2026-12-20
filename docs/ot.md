@@ -12,7 +12,7 @@ Prefer OPC UA wherever the PLC offers it. It sends the value's type, a quality c
 
 ## One record per signal
 
-Every config on this page gives each signal a record, with the same shape for all three protocols:
+Every config on this page gives each signal a record, laid out the same way for all three protocols:
 
 - `fields` holds one value under a readable name (`oven_temperature`, not `ns=1;s=Line1.Oven.Temperature`), typed as the PLC holds it: a REAL or Double as a JSON number, a BOOL as `true` or `false`, an integer as an integer, a STRING as a string.
 - `tags` keeps the raw address the value came from (`id` for OPC UA, `address` for S7comm and Modbus), the engineering unit in `unit`, and the PLC in `plc`.
