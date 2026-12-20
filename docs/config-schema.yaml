@@ -2187,10 +2187,10 @@ $defs:
         default: 200
   OutputMode:
     description: |-
-      Shape of the emitted event: one per packet, or one per flow record.
+      How an event is emitted: one per packet, or one per flow record.
 
       Raw record retention is no longer a mode. It is
-      `flow.raw_capture.enabled`, which composes with either shape and writes
+      `flow.raw_capture.enabled`, which composes with either mode and writes
       the common-header `_raw` field like every other transport.
     type: string
     enum:
@@ -2323,7 +2323,7 @@ $defs:
 
       One `POST /webhook/{caller}` route per declared caller. Each caller is a
       product that pushes events (an alert rule, a SaaS notification hook) and
-      carries its own secret, its own topic and its own body shape, so callers
+      carries its own secret, its own topic and its own body fields, so callers
       never share a credential and a wrong secret is only ever tried against the
       caller the path names.
 

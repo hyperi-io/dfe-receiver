@@ -2412,7 +2412,7 @@
       }
     },
     "OutputMode": {
-      "description": "Shape of the emitted event: one per packet, or one per flow record.\n\nRaw record retention is no longer a mode. It is\n`flow.raw_capture.enabled`, which composes with either shape and writes\nthe common-header `_raw` field like every other transport.",
+      "description": "How an event is emitted: one per packet, or one per flow record.\n\nRaw record retention is no longer a mode. It is\n`flow.raw_capture.enabled`, which composes with either mode and writes\nthe common-header `_raw` field like every other transport.",
       "type": "string",
       "enum": [
         "canonical",
@@ -2583,7 +2583,7 @@
       ]
     },
     "WebhookConfig": {
-      "description": "Generic authenticated webhook intake.\n\nOne `POST /webhook/{caller}` route per declared caller. Each caller is a\nproduct that pushes events (an alert rule, a SaaS notification hook) and\ncarries its own secret, its own topic and its own body shape, so callers\nnever share a credential and a wrong secret is only ever tried against the\ncaller the path names.\n\nWith `bind_address` unset the routes are served on the main ingest listener\nunder `server.tls`, `server.ip_filter` and `server.rate_limit`. Set it and\nthe intake gets its own listener under `webhook.tls`, so a deployment can\nexpose only this port to a product's egress and keep `/ingest` internal;\n`server.ip_filter`, `server.rate_limit` and `server.max_concurrent_requests`\nstill apply to it.",
+      "description": "Generic authenticated webhook intake.\n\nOne `POST /webhook/{caller}` route per declared caller. Each caller is a\nproduct that pushes events (an alert rule, a SaaS notification hook) and\ncarries its own secret, its own topic and its own body fields, so callers\nnever share a credential and a wrong secret is only ever tried against the\ncaller the path names.\n\nWith `bind_address` unset the routes are served on the main ingest listener\nunder `server.tls`, `server.ip_filter` and `server.rate_limit`. Set it and\nthe intake gets its own listener under `webhook.tls`, so a deployment can\nexpose only this port to a product's egress and keep `/ingest` internal;\n`server.ip_filter`, `server.rate_limit` and `server.max_concurrent_requests`\nstill apply to it.",
       "type": "object",
       "properties": {
         "enabled": {
