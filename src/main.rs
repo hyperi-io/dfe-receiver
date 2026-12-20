@@ -10,10 +10,7 @@
 //!
 //! Aligned with dfe-loader's pattern: `command: Option<StandardCommand>`
 //! delegates the standard subcommand surface (run, version, config-check,
-//! generate-artefacts, metrics-manifest) to scalo's `run_app()`. The
-//! `--emit-dockerfile` flag exists for one-off local diagnostics; the
-//! canonical artefact production path is
-//! `dfe-receiver generate-artefacts --output-dir ci/`.
+//! generate-artefacts, emit-dockerfile, metrics-manifest) to scalo's `run_app()`.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::large_futures)]
@@ -30,7 +27,6 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // A build at the x86-64-v3 floor refuses an older CPU with a message instead of SIGILL.
 scalo::require_cpu_floor!();
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,11 +52,6 @@ struct App {
 
     #[command(subcommand)]
     command: Option<StandardCommand>,
-
-    /// Generate Dockerfile from deployment contract and exit (default output: ./Dockerfile).
-    /// Quick local-dev shortcut; the canonical CI path is `generate-artefacts`.
-    #[arg(long, value_name = "FILE", default_missing_value = "Dockerfile", num_args = 0..=1)]
-    emit_dockerfile: Option<PathBuf>,
 }
 
 impl ServiceApp for App {
@@ -283,25 +274,6 @@ fn main() -> ExitCode {
 
 async fn run() -> ExitCode {
     let app = App::parse();
-
-    if let Some(output) = &app.emit_dockerfile {
-        // Single source of truth: deployment::emit_dockerfile() is what the
-        // checked_in_dockerfile_matches_emit_dockerfile drift guard asserts
-        // against, so the CLI emit and the test can never disagree.
-        let content = match deployment::emit_dockerfile() {
-            Ok(content) => content,
-            Err(e) => {
-                eprintln!("fatal: the deployment contract is invalid: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        if let Err(e) = std::fs::write(output, &content) {
-            eprintln!("fatal: could not write Dockerfile: {e}");
-            return ExitCode::FAILURE;
-        }
-        eprintln!("Dockerfile written to {}", output.display());
-        return ExitCode::SUCCESS;
-    }
 
     if let Err(e) = run_app(app).await {
         eprintln!("fatal: {e}");

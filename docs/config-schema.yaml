@@ -951,74 +951,81 @@ $defs:
       type: string
       const: public-web
   TlsException:
-    description: |-
-      A [`TlsException`] as config writes it. Each axis takes a list, or one
-      string of comma-separated names, which is how an env var sets it.
-    type: object
-    properties:
-      name:
-        description: |-
-          Labels the exception's handshakes on `tls_handshakes_total`: letters,
-          digits, `.`, `_` and `-`, at most 63, and not `none`.
-        type: string
-        default: ""
-      reason:
-        description: Why this peer can't do the profile, logged once at startup.
-        type: string
-        default: ""
-      extends:
-        description: |-
-          Published configurations to add: `mozilla-modern`,
-          `mozilla-intermediate` or `iana-recommended`.
-        anyOf:
-        - type: string
-        - type: array
-          items:
-            type:
-            - string
-            - integer
-        default: []
-      versions:
-        description: Versions to add, such as `tls12`.
-        anyOf:
-        - type: string
-        - type: array
-          items:
-            type:
-            - string
-            - integer
-        default: []
-      ciphers:
-        description: Cipher suites to add.
-        anyOf:
-        - type: string
-        - type: array
-          items:
-            type:
-            - string
-            - integer
-        default: []
-      groups:
-        description: Key-exchange groups to add.
-        anyOf:
-        - type: string
-        - type: array
-          items:
-            type:
-            - string
-            - integer
-        default: []
-      signatures:
-        description: Signature schemes to add, such as `public_pki`.
-        anyOf:
-        - type: string
-        - type: array
-          items:
-            type:
-            - string
-            - integer
-        default: []
-    additionalProperties: false
+    description: >-
+      A built-in exception's name, or an exception spelt out with a name, a reason
+      and the axes it widens.
+    anyOf:
+    - type: string
+      enum:
+      - public-rest
+    - description: |-
+        A [`TlsException`] as config writes it. Each axis takes a list, or one
+        string of comma-separated names, which is how an env var sets it.
+      type: object
+      properties:
+        name:
+          description: |-
+            Labels the exception's handshakes on `tls_handshakes_total`: letters,
+            digits, `.`, `_` and `-`, at most 63, and not `none`.
+          type: string
+          default: ""
+        reason:
+          description: Why this peer can't do the profile, logged once at startup.
+          type: string
+          default: ""
+        extends:
+          description: |-
+            Published configurations to add: `mozilla-modern`,
+            `mozilla-intermediate` or `iana-recommended`.
+          anyOf:
+          - type: string
+          - type: array
+            items:
+              type:
+              - string
+              - integer
+          default: []
+        versions:
+          description: Versions to add, such as `tls12`.
+          anyOf:
+          - type: string
+          - type: array
+            items:
+              type:
+              - string
+              - integer
+          default: []
+        ciphers:
+          description: Cipher suites to add.
+          anyOf:
+          - type: string
+          - type: array
+            items:
+              type:
+              - string
+              - integer
+          default: []
+        groups:
+          description: Key-exchange groups to add.
+          anyOf:
+          - type: string
+          - type: array
+            items:
+              type:
+              - string
+              - integer
+          default: []
+        signatures:
+          description: Signature schemes to add, such as `public_pki`.
+          anyOf:
+          - type: string
+          - type: array
+            items:
+              type:
+              - string
+              - integer
+          default: []
+      additionalProperties: false
   AuthConfig:
     description: Authentication configuration.
     type: object
@@ -2880,10 +2887,6 @@ $defs:
       ```
     type: object
     properties:
-      default:
-        description: "Destination for a record whose source names none in `sources`. Unset, it is `loader` under the top-level `transport: grpc` and `kafka` otherwise."
-        $ref: "#/$defs/DestinationRef"
-        default: kafka
       sources:
         description: |-
           Destinations by the `_source` a rule row set, so a record is labelled
@@ -2892,6 +2895,10 @@ $defs:
         additionalProperties:
           $ref: "#/$defs/DestinationRef"
         default: {}
+      default:
+        description: "Destination for a record whose source names none in `sources`. Unset, it is `loader` under the top-level `transport: grpc` and `kafka` otherwise."
+        $ref: "#/$defs/DestinationRef"
+        default: kafka
     additionalProperties:
       $ref: "#/$defs/DestinationSpec"
   DestinationRef:

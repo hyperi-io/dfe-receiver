@@ -33,7 +33,7 @@ RUN mkdir -p '/var/spool/dfe-receiver' '/var/spool/dfe/dlq' && chown 1000:1000 '
 WORKDIR /home/appuser
 # Numeric, so Kubernetes runAsNonRoot can verify it without reading /etc/passwd.
 USER 1000
-# A Kafka client writes its OpenSSL TLS floor here (scalo docs/tls-profiles.md).
+# A Kafka client writes its OpenSSL TLS floor here (scalo docs/tls-kafka.md).
 ENV OPENSSL_CONF=/tmp/scalo-openssl.cnf
 
 EXPOSE 9090 8080

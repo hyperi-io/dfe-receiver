@@ -771,11 +771,16 @@ mod tests {
 
     /// A sink config pointed at nothing, with the local message timeout set so
     /// a test does not wait out librdkafka's five-minute default.
-    fn unroutable_config(message_timeout_ms: &str) -> KafkaConfig {
-        let mut config = KafkaConfig {
+    /// The default config with a broker, which scalo requires of every client.
+    fn brokered() -> KafkaConfig {
+        KafkaConfig {
             brokers: vec![UNROUTABLE_BROKER.to_string()],
             ..KafkaConfig::default()
-        };
+        }
+    }
+
+    fn unroutable_config(message_timeout_ms: &str) -> KafkaConfig {
+        let mut config = brokered();
         config.librdkafka_overrides.insert(
             "message.timeout.ms".to_string(),
             message_timeout_ms.to_string(),
@@ -816,9 +821,7 @@ mod tests {
     /// the receiver derived.
     #[test]
     fn a_provider_preset_reaches_the_producer() {
-        let mut client = KafkaConfig::default()
-            .to_scalo_kafka_config_for_producer()
-            .unwrap();
+        let mut client = brokered().to_scalo_kafka_config_for_producer().unwrap();
         client.provider = Some("confluent-cloud".to_string());
         let checked = crate::config::checked_client_config(client).unwrap();
 
@@ -844,9 +847,7 @@ mod tests {
                 .any(|(key, _)| *key == "statistics.interval.ms"),
             "the profile no longer sets a stats interval, so this test proves nothing"
         );
-        let scalo_config = KafkaConfig::default()
-            .to_scalo_kafka_config_for_producer()
-            .unwrap();
+        let scalo_config = brokered().to_scalo_kafka_config_for_producer().unwrap();
         let client = producer_config(&scalo_config, None).unwrap();
         assert_eq!(client.get("statistics.interval.ms"), Some("0"));
     }
@@ -856,9 +857,7 @@ mod tests {
     #[test]
     fn a_held_message_timeout_applies_unless_the_operator_set_one() {
         let held = Some(Duration::from_secs(20));
-        let scalo_config = KafkaConfig::default()
-            .to_scalo_kafka_config_for_producer()
-            .unwrap();
+        let scalo_config = brokered().to_scalo_kafka_config_for_producer().unwrap();
         assert_eq!(
             producer_config(&scalo_config, None)
                 .unwrap()
@@ -883,7 +882,7 @@ mod tests {
             Some("5000")
         );
 
-        let mut by_alias = KafkaConfig::default();
+        let mut by_alias = brokered();
         by_alias
             .librdkafka_overrides
             .insert("delivery.timeout.ms".to_string(), "5000".to_string());
@@ -917,9 +916,7 @@ mod tests {
                 "{key} inside the hold"
             );
         }
-        let defaults = KafkaConfig::default()
-            .to_scalo_kafka_config_for_producer()
-            .unwrap();
+        let defaults = brokered().to_scalo_kafka_config_for_producer().unwrap();
         assert_eq!(
             outlives_the_hold(&defaults.librdkafka_overrides, held),
             None
@@ -939,7 +936,7 @@ mod tests {
     /// other librdkafka name replaces the sizing default instead of racing it.
     #[test]
     fn an_override_wins_over_sizing_under_either_librdkafka_name() {
-        let sized = KafkaConfig::default()
+        let sized = brokered()
             .to_scalo_kafka_config_for_producer()
             .unwrap()
             .sizing
@@ -954,7 +951,7 @@ mod tests {
             "sizing no longer sets a linger other than 5, so this test proves nothing"
         );
 
-        let mut named = KafkaConfig::default();
+        let mut named = brokered();
         for (key, value) in [("compression.type", "lz4"), ("linger.ms", "5")] {
             named
                 .librdkafka_overrides
@@ -972,7 +969,7 @@ mod tests {
         assert_eq!(librdkafka_runs(&client, "compression.codec"), "lz4");
         assert_eq!(librdkafka_runs(&client, "linger.ms"), "5");
 
-        let mut by_alias = KafkaConfig::default();
+        let mut by_alias = brokered();
         by_alias
             .librdkafka_overrides
             .insert("compression.codec".to_string(), "lz4".to_string());

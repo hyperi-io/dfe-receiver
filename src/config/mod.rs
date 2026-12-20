@@ -3329,7 +3329,7 @@ mod tests {
     #[test]
     fn a_leftover_producer_block_changes_nothing() {
         let with_block: KafkaConfig = scalo::yaml::from_str(
-            "producer:\n  compression: lz4\n  linger_ms: 20\n",
+            "brokers: [\"localhost:9092\"]\nproducer:\n  compression: lz4\n  linger_ms: 20\n",
             "config.yaml",
             scalo::yaml::Profile::Config,
         )
