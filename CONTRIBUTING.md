@@ -12,7 +12,7 @@ The suite's ingest edge: every wire protocol in the README's table terminated, e
 
 | Path | What is in it |
 |---|---|
-| `src/main.rs` | CLI, config load, the `--emit-dockerfile` flag, the startup order |
+| `src/main.rs` | CLI, config load, the startup order |
 | `src/server/` | One directory per handler, plus `traits.rs` (the `ProtocolHandler` boundary), auth, TLS, IP filter. `Server::build_handlers` in `mod.rs` registers them |
 | `src/pipeline/`, `routing/`, `validation/` | The shared core path every handler feeds |
 | `src/pipeline/acks.rs` | The held answer: admission, hold budget, next-hop deadline |
@@ -44,7 +44,7 @@ not the shipped one.
 | Read `Cargo.toml` for the version | Read `VERSION` | semantic-release writes `CHANGELOG.md` and `VERSION` and no other file, so the version in `Cargo.toml` lags |
 | `cargo test --test integration_kafka` | `--test e2e --run-ignored all` | No such target |
 | Trust a pass after Docker was down | Check the skip count, or set `CI=1` | A container test passes without running when Docker is down locally |
-| Hand-edit `Dockerfile`, or commit a chart | Fix `src/deployment.rs`, then `--emit-dockerfile Dockerfile` | The Dockerfile is generator output with a test asserting it matches, and the release assembles the chart from the contract, so a hand edit is reverted or never ships |
+| Hand-edit `Dockerfile`, or commit a chart | Fix `src/deployment.rs`, then `dfe-receiver emit-dockerfile > Dockerfile` | The Dockerfile is generator output with a test asserting it matches, and the release assembles the chart from the contract, so a hand edit is reverted or never ships |
 | Bump scalo and stop | Bump, regenerate, move `release.helm.library` in `.hyperi-ci.yaml` to the same version, commit the diff | The generator is in scalo, so the drift guard fails by design, and a scalo-service release renders the contract version its scalo release writes and no other |
 | Rename a port in `src/deployment.rs` | Keep the name | Deployments name the receiver's ports to wire its listeners, and a rename breaks every one that names the old port |
 | Change the credential id rule or the bearer listeners alone | Change dfe-engine's copies with them | The engine rejects an ingest credential by a separate copy of both (`src/dfe_engine/orgs/ingest_credentials.py` and `src/dfe_engine/api/v1/ingest_credentials.py` in dfe-engine), and nothing compares the two |
