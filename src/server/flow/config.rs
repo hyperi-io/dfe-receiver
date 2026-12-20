@@ -16,10 +16,10 @@ use std::net::IpAddr;
 
 use crate::config::IpFilterConfig;
 
-/// Shape of the emitted event: one per packet, or one per flow record.
+/// How an event is emitted: one per packet, or one per flow record.
 ///
 /// Raw record retention is no longer a mode. It is
-/// `flow.raw_capture.enabled`, which composes with either shape and writes
+/// `flow.raw_capture.enabled`, which composes with either mode and writes
 /// the common-header `_raw` field like every other transport.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema,

@@ -2073,7 +2073,7 @@ impl Default for GelfConfig {
 ///
 /// One `POST /webhook/{caller}` route per declared caller. Each caller is a
 /// product that pushes events (an alert rule, a SaaS notification hook) and
-/// carries its own secret, its own topic and its own body shape, so callers
+/// carries its own secret, its own topic and its own body fields, so callers
 /// never share a credential and a wrong secret is only ever tried against the
 /// caller the path names.
 ///
