@@ -132,7 +132,7 @@ Six decisions set up a caller:
 | Where the secret comes from | `callers[].auth.secret_source` | A `provider:path[:key]` reference, never a literal in the file |
 | The replay window | `callers[].auth.tolerance_secs` | Seconds a signature stays valid, `hmac` mode |
 | How big a body is allowed | `webhook.max_body_size` | Applies to the intake alone, independently of `server.max_body_size` |
-| What reaches the topic | `callers[].body`, `callers[].filter`, `callers[].topic` | One object or an array to fan out, an optional [CEL](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md) filter, and the topic name used verbatim |
+| What reaches the topic | `callers[].body`, `callers[].filter`, `callers[].topic` | One object or an array to fan out, an optional [CEL](https://cel.dev/) ([spec](https://github.com/cel-expr/cel-spec/blob/master/doc/langdef.md)) filter, and the topic name used verbatim |
 
 `hmac` is the mode to use whenever the product supports it. The sender computes
 HMAC-SHA256 over the string `{timestamp}.{body}` and sends the hex digest in a
@@ -232,6 +232,7 @@ nothing on the topic. A sender that retries therefore duplicates nothing.
 The CEL filter is compiled at load, so a malformed expression is a startup
 error rather than a per-request surprise. A record the filter drops still
 answers 202: the sender did nothing wrong and must not retry.
+[Why DFE uses CEL](https://github.com/hyperi-io/dfe-infra/blob/main/docs/design-principles.md#cel-what-it-is-and-why-dfe-uses-it) says what it is.
 
 `contains` matches a substring of a string and nothing else. Test list membership with `"pii" in tags` and a map key with `"region" in meta`. `tags.contains("pii")` on a list is an evaluation error. A filter that errors on a record, or answers with something other than a boolean or a number, rejects the whole request with a 500 `filter_error`, and nothing is delivered. A filter that answers false drops a record, and nothing else does.
 
