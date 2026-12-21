@@ -110,7 +110,7 @@ tower_governor = { version = "0.8", features = ["axum"] }
 ipnet = "2.12.3"
 
 # Token hashing and webhook HMAC on the provider rustls and tonic already use.
-aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
 
 memchr = "2.8.4"
 rustc-hash = "2.1.5"
