@@ -3256,6 +3256,7 @@ impl ScalingConfig {
         ScalingPressureConfig {
             enabled: self.enabled,
             memory_gate_threshold: self.memory_gate_threshold,
+            runtime_feed: false,
         }
     }
 
