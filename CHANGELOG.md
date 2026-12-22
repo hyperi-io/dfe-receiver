@@ -3,6 +3,53 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [1.15.74](https://github.com/hyperi-io/dfe-receiver/compare/v1.15.73...v1.15.74) (2026-12-22)
+
+### What's Changed
+* fix: read a --config file through scalo's cascade by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/340
+* fix(ci): grant id-token write for release signing by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/336
+* fix(build): add pclmulqdq to the local x86_64 CPU floor by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/338
+* fix: use the same severity names for GELF and syslog by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/337
+* fix: add TLS to the gRPC destination sink by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/339
+* fix(deps): move to scalo 2.14.68 by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/341
+* fix(test): wait for pipeline readiness in test_http_to_kafka by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/343
+* fix(flow): list the flow listener as stable and drop flow.experimental by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/345
+* fix(kafka): add allow_insecure_transport opt-in by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/346
+* fix(docs): document nested env keys under --config by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/347
+* fix(tls): move to scalo 2.14.73 and cnsa2 by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/348
+* fix(deps): move to scalo 2.14.74 and grippo 0.4.0 by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/349
+* fix(syslog): frame RFC 6587 with grippo's scanner by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/350
+* fix(otlp): fall back to the observed time for a log's Timestamp by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/351
+* fix(dlq): cap a dead letter before the size check by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/352
+* perf(http): share the body buffer on batch splits by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/355
+* perf(flow): count buckets only for a new source by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/356
+* fix(raw): use std's str::floor_char_boundary by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/357
+* fix(security): limit receiver resource use by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/358
+* fix(security): check UTF-8 before sonic-rs reads JSON by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/359
+* test(fuzz): add receiver fuzz targets and a seed smoke test by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/360
+* fix(fuzz): commit the fuzz crate lockfile by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/361
+* fix: parse XML on /ingest and add syslog message_xml by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/362
+* fix(deps): update redpandadata/redpanda Docker tag to v26.2.8 by @renovate[bot] in https://github.com/hyperi-io/dfe-receiver/pull/364
+* test(bench): add the instr bench target by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/354
+* fix: autoparse and move to scalo 2.14.81 and grippo 0.5.0 by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/365
+* fix(deps): move to grippo 0.5.1 by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/366
+* fix(server): match IP filter and trusted proxies on grippo IpSet by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/367
+* fix(fuzz): refresh the fuzz crate's Cargo.lock by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/369
+* fix(deps): move to grippo 0.5.4 by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/370
+* fix(deps): update Rust crate chrono to 0.4.46 by @renovate[bot] in https://github.com/hyperi-io/dfe-receiver/pull/344
+* fix(grpc): apply ip_filter on both gRPC ports by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/371
+* fix: close five receiver defects by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/372
+* fix(test): retry a receiver start on a lost port by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/374
+* fix: drop dead code and read modes as enums by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/373
+* fix(docs): redraw four diagrams to the standard by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/375
+* fix(bench): move to bench-harness 8dcd5f6 by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/376
+* fix: move to scalo 2.14.83 and grippo 0.5.7 by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/377
+* fix(docs): say what receiver validation checks by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/378
+* fix(docs): clarify config doc comments by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/379
+* fix(docs): link CEL to cel.dev on the pages that name it by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/380
+* fix(deps): update Rust crate aws-lc-rs to 1.20.0 by @renovate[bot] in https://github.com/hyperi-io/dfe-receiver/pull/381
+* fix(deps): move to scalo 2.14.84 and grippo 0.5.10 by @catinspace-au in https://github.com/hyperi-io/dfe-receiver/pull/382
+
 ## [1.15.73](https://github.com/hyperi-io/dfe-receiver/compare/v1.15.72...v1.15.73) (2026-12-01)
 
 ### What's Changed
