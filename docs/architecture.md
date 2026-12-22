@@ -71,9 +71,9 @@ flowchart TB
         webhook --> validate
         validate --> route --> delivery
     end
-    kafka("<b>Kafka topics</b><br/><span>default transport</span>")
+    kafka[("<b>Kafka topics</b><br/><span>default transport</span>")]
     grpc("<b>gRPC destinations</b><br/><span>loader, transforms, archiver</span>")
-    dlq("<b>DLQ</b><br/><span>dead-letter queue</span>")
+    dlq[("<b>DLQ</b><br/><span>dead-letter queue</span>")]
     agents -->|events| receiver
     products -->|webhooks| receiver
     receiver -->|records| kafka

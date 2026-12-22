@@ -77,9 +77,9 @@ flowchart LR
         hold --> sinks
         buffer --> sinks
     end
-    kafka("<b>Kafka topics</b><br/><span>default transport</span>")
+    kafka[("<b>Kafka topics</b><br/><span>default transport</span>")]
     grpc("<b>gRPC destinations</b><br/><span>loader, transforms, archiver</span>")
-    dlq("<b>DLQ</b><br/><span>dead-letter queue</span>")
+    dlq[("<b>DLQ</b><br/><span>dead-letter queue</span>")]
     route --> delivery
     delivery --> kafka
     delivery --> grpc
