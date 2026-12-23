@@ -535,6 +535,10 @@ fn header_fields(fields: &str) -> (Option<&str>, Option<Tag<'_>>, &str) {
     if first.is_empty() {
         return (None, None, "");
     }
+    // No host name opens a JSON value, so the line has none and its body is whole.
+    if first.starts_with(['{', '[']) {
+        return (None, None, fields);
+    }
     if let Some(host) = first.strip_suffix(':') {
         if host.contains('[') {
             return match parse_tag(first) {
@@ -1197,6 +1201,39 @@ mod tests {
             "<192>hello",
         ),
         case("empty", "", None, None, None, ""),
+        // A JSON body with no host name before it stays whole.
+        case(
+            "json_no_host",
+            "<14>Oct 11 22:14:15 {\"msg\":\"hello world\"}",
+            None,
+            None,
+            None,
+            "{\"msg\":\"hello world\"}",
+        ),
+        case(
+            "json_array_no_host",
+            "<14>Oct 11 22:14:15 [1, 2]",
+            None,
+            None,
+            None,
+            "[1, 2]",
+        ),
+        case(
+            "json_no_space_after_colon",
+            "<14>Oct 11 22:14:15 {\"a\": 1}",
+            None,
+            None,
+            None,
+            "{\"a\": 1}",
+        ),
+        case(
+            "json_after_a_host",
+            "<14>Oct 11 22:14:15 web01 {\"msg\":\"hello world\"}",
+            Some("web01"),
+            None,
+            None,
+            "{\"msg\":\"hello world\"}",
+        ),
     ];
 
     #[test]
