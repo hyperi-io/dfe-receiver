@@ -536,13 +536,15 @@ fn bus_to(
     config
 }
 
-/// The HTTP status a held request of one `record` is answered with, through
-/// [`bus_to`] with the same arguments.
-async fn held_answer(
+/// The HTTP status a request of one `record` is answered with, through
+/// [`bus_to`] with the same arguments, its listener holding the answer when
+/// `held` and answering at enqueue otherwise.
+async fn http_answer(
     kf: &crate::common::KafkaTestConfig,
     topic: &str,
     overrides: &[(&str, &str)],
     dlq: Option<&std::path::Path>,
+    held: bool,
     record: String,
 ) -> reqwest::StatusCode {
     use dfe_receiver::config::SharedConfig;
@@ -550,7 +552,8 @@ async fn held_answer(
     use dfe_receiver::server::http::HttpHandler;
     use dfe_receiver::server::traits::ProtocolHandler;
 
-    let config = bus_to(kf, topic, overrides, dlq);
+    let mut config = bus_to(kf, topic, overrides, dlq);
+    config.server.acknowledgements.enabled = held;
     let pipeline = Arc::new(
         PipelineState::new(SharedConfig::new(config.clone()), CancellationToken::new())
             .await
@@ -636,22 +639,36 @@ async fn a_held_record_refused_at_delivery_is_answered_as_one_refused_at_enqueue
         let delivery_dlq = dir.path().join("delivery");
         let dlq_at = |path: &std::path::PathBuf| with_dlq.then_some(path.clone());
 
-        let at_enqueue = held_answer(
+        let at_enqueue = http_answer(
             &kf,
             &topic,
             REFUSED_AT_ENQUEUE,
             dlq_at(&enqueue_dlq).as_deref(),
+            true,
             record(),
         )
         .await;
-        let at_delivery = held_answer(
+        let at_delivery = http_answer(
             &kf,
             REFUSED_AT_DELIVERY,
             &[],
             dlq_at(&delivery_dlq).as_deref(),
+            true,
             record(),
         )
         .await;
+        let unheld_dlq = dir.path().join("unheld");
+        let unheld = http_answer(
+            &kf,
+            &topic,
+            REFUSED_AT_ENQUEUE,
+            dlq_at(&unheld_dlq).as_deref(),
+            false,
+            record(),
+        )
+        .await;
+        assert_eq!(unheld, want, "{case}: a listener answering at enqueue");
+        assert_eq!(dead_letters(&unheld_dlq), usize::from(with_dlq), "{case}");
 
         assert_eq!(at_enqueue, want, "{case}: the enqueue-time answer moved");
         assert_eq!(
@@ -789,66 +806,73 @@ impl metrics::Recorder for CounterTotal {
     }
 }
 
-/// A held record refused for good adds no usage, on its delivery report as at
-/// enqueue: usage counts only what was taken.
+/// A record refused for good adds no usage, whether it was dropped or
+/// dead-lettered, on its delivery report as at enqueue.
 #[tokio::test]
-async fn a_held_record_refused_for_good_counts_no_usage() {
+async fn a_record_refused_for_good_counts_no_usage() {
     use dfe_receiver::config::SharedConfig;
     use dfe_receiver::pipeline::PipelineState;
 
     let Some((_broker, kf)) = kafka_backend().await else {
         return;
     };
-    let topic = test_topic("held-usage");
+    let topic = test_topic("refused-usage");
     create_topic(&kf, &topic, &[]).await;
     let small = Bytes::from_static(br#"{"n":1}"#);
     let oversized = Bytes::from(format!(r#"{{"pad":"{}"}}"#, "x".repeat(4096)));
+    let at_delivery = (REFUSED_AT_DELIVERY, &[][..], &small);
+    let at_enqueue = (topic.as_str(), REFUSED_AT_ENQUEUE, &oversized);
 
-    for (case, to, overrides, record, want) in [
+    for (case, (to, overrides, record), with_dlq, held, want) in [
         (
             "taken",
-            topic.as_str(),
-            &[][..],
-            &small,
+            (topic.as_str(), &[][..], &small),
+            false,
+            true,
             (1, 0, small.len()),
         ),
+        ("dropped at enqueue", at_enqueue, false, true, (0, 1, 0)),
+        ("dropped at delivery", at_delivery, false, true, (0, 1, 0)),
         (
-            "refused at enqueue",
-            topic.as_str(),
-            REFUSED_AT_ENQUEUE,
-            &oversized,
-            (0, 1, 0),
+            "dead-lettered at enqueue",
+            at_enqueue,
+            true,
+            true,
+            (1, 0, 0),
         ),
         (
-            "refused at delivery",
-            REFUSED_AT_DELIVERY,
-            &[],
-            &small,
-            (0, 1, 0),
+            "dead-lettered at delivery",
+            at_delivery,
+            true,
+            true,
+            (1, 0, 0),
         ),
+        ("unheld, dropped", at_enqueue, false, false, (0, 1, 0)),
+        ("unheld, dead-lettered", at_enqueue, true, false, (1, 0, 0)),
     ] {
+        let dir = tempfile::tempdir().expect("DLQ dir");
         let usage = CounterTotal::new("usage_ingested_bytes_total");
         let _local = metrics::set_default_local_recorder(&usage);
-        let state = PipelineState::new(
-            SharedConfig::new(bus_to(&kf, to, overrides, None)),
-            CancellationToken::new(),
-        )
-        .await
-        .expect("pipeline init");
-        let acks = state.acks(
-            "http",
-            scalo::transport::AcknowledgementsConfig::default(),
-            Some(Duration::from_secs(30)),
-        );
+        let mut config = bus_to(&kf, to, overrides, with_dlq.then_some(dir.path()));
+        config.server.acknowledgements.enabled = held;
+        let state = PipelineState::new(SharedConfig::new(config), CancellationToken::new())
+            .await
+            .expect("pipeline init");
+        let records = std::slice::from_ref(record);
+        let ingest = crate::common::http_ingest();
 
-        let outcome = state
-            .process_batch_acked(
-                std::slice::from_ref(record),
-                &acks,
-                None,
-                &crate::common::http_ingest(),
-            )
-            .await;
+        let outcome = if held {
+            let acks = state.acks(
+                "http",
+                scalo::transport::AcknowledgementsConfig::default(),
+                Some(Duration::from_secs(30)),
+            );
+            state
+                .process_batch_acked(records, &acks, None, &ingest)
+                .await
+        } else {
+            state.process_batch(records, &ingest).await
+        };
 
         assert_eq!(
             (outcome.accepted, outcome.rejected, usage.get() as usize),
@@ -856,6 +880,65 @@ async fn a_held_record_refused_for_good_counts_no_usage() {
             "{case}: (accepted, rejected, usage bytes) from {outcome:?}"
         );
     }
+}
+
+/// A record answered at enqueue that the broker refuses on its delivery report
+/// is dead-lettered: its sender holds no copy. One the DLQ refuses is kept, and
+/// new records are refused until the DLQ takes it.
+#[tokio::test]
+async fn a_record_refused_after_its_answer_is_dead_lettered() {
+    use dfe_receiver::config::SharedConfig;
+    use dfe_receiver::pipeline::PipelineState;
+
+    let Some((_broker, kf)) = kafka_backend().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("DLQ dir");
+    let mut config = bus_to(&kf, REFUSED_AT_DELIVERY, &[], Some(dir.path()));
+    config.server.acknowledgements.enabled = false;
+    let state = PipelineState::new(SharedConfig::new(config), CancellationToken::new())
+        .await
+        .expect("pipeline init");
+
+    let outcome = state
+        .process_batch(
+            &[Bytes::from_static(br#"{"n":1}"#)],
+            &crate::common::http_ingest(),
+        )
+        .await;
+    assert_eq!(outcome.accepted, 1, "{outcome:?}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while dead_letters(dir.path()) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(dead_letters(dir.path()), 1, "the record was dropped");
+
+    let refusing = tempfile::tempdir().expect("DLQ dir");
+    let rejects = file_rejects(refusing.path());
+    let service_dir = refusing.path().join("receiver");
+    let _ = std::fs::remove_dir_all(&service_dir);
+    std::fs::write(&service_dir, b"not a directory").expect("block the DLQ");
+    let sink = make_sink(&kf).with_rejects(rejects);
+    let record = Bytes::from_static(br#"{"n":2}"#);
+    sink.send(REFUSED_AT_DELIVERY, record.clone())
+        .await
+        .expect("queued");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let refused = loop {
+        let sent = sink.send(REFUSED_AT_DELIVERY, record.clone()).await;
+        if sent.is_err() || tokio::time::Instant::now() >= deadline {
+            break sent;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert!(
+        refused.is_err_and(|e| e.is_retryable()),
+        "records were still taken while the DLQ refused"
+    );
+    assert!(sink.outstanding() > 0, "the refused record was let go");
+    assert!(sink.is_healthy(), "a record's refusal marked the sink down");
 }
 
 /// A flush that times out with messages in flight must return `Err`.

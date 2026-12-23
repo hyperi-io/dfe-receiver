@@ -29,7 +29,7 @@ use tracing::{debug, warn};
 use crate::buffer::{Disposal, Rejects};
 use crate::config::{BufferConfig, QueueBound};
 use crate::error::{Error, Result};
-use crate::sink::Sink;
+use crate::sink::{Sent, Sink};
 
 /// Messages taken per drain cycle.
 const DRAIN_BATCH: usize = 100;
@@ -340,27 +340,34 @@ impl InMemoryBufferStats {
 impl<S: Sink + Send + Sync + 'static> Sink for InMemoryBuffer<S> {
     /// Send a message, queuing on failure.
     async fn send(&self, topic: &str, payload: Bytes) -> Result<()> {
+        self.offer(topic, payload).await.map(drop)
+    }
+
+    async fn offer(&self, topic: &str, payload: Bytes) -> Result<Sent> {
         // Fast path: if circuit is open, queue immediately
         if !self.should_use_hot_path().await {
-            return self.queue_all(topic, std::slice::from_ref(&payload));
+            return self
+                .queue_all(topic, std::slice::from_ref(&payload))
+                .map(|()| Sent::Taken);
         }
 
         // Try primary sink
         match self.primary.send(topic, payload.clone()).await {
             Ok(()) => {
                 self.circuit.record_success().await;
-                Ok(())
+                Ok(Sent::Taken)
             }
             // Queued, a record refused for good would hold up every record behind it.
             Err(Error::Rejected(reason)) => self
                 .rejects
                 .dispose(topic, &payload, &reason)
                 .await
-                .answer(),
+                .answer(reason),
             Err(e) => {
                 self.circuit.record_failure().await;
                 debug!(error = %e, topic = topic, "Primary send failed, queuing");
                 self.queue_all(topic, std::slice::from_ref(&payload))
+                    .map(|()| Sent::Taken)
             }
         }
     }
@@ -975,8 +982,9 @@ mod tests {
         let buffer = InMemoryBuffer::new(Arc::new(RefusingSink::down()), &test_config());
         buffer.primary.up.store(true, Ordering::Relaxed);
 
-        buffer.send("t", Bytes::from_static(b"bad")).await.unwrap();
+        let answer = buffer.send("t", Bytes::from_static(b"bad")).await;
 
+        assert!(matches!(answer, Err(Error::Rejected(_))), "{answer:?}");
         assert_eq!(buffer.stats().await.queue_size, 0);
         assert!(buffer.primary.taken.lock().is_empty());
     }

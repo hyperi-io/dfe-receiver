@@ -27,6 +27,7 @@ use tracing::{error, warn};
 
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
+use crate::sink::Sent;
 
 /// Sampled log counter for refused records (logs the first, then 1 in 100).
 static REJECTED: AtomicU64 = AtomicU64::new(0);
@@ -60,15 +61,17 @@ impl Disposal {
         }
     }
 
-    /// The answer for a sender not yet answered: a record the DLQ did not
-    /// take is one it must send again.
+    /// The answer for a sender not yet answered, the same one
+    /// [`Rejects::dispose_held`] gives.
     ///
     /// # Errors
     ///
+    /// [`Error::Rejected`] with `reason` for a record that was dropped, and
     /// [`Error::Transport`] when the DLQ did not take the record.
-    pub fn answer(self) -> Result<()> {
+    pub fn answer(self, reason: String) -> Result<Sent> {
         match self {
-            Self::DeadLettered | Self::Dropped => Ok(()),
+            Self::DeadLettered => Ok(Sent::DeadLettered),
+            Self::Dropped => Err(Error::Rejected(reason)),
             Self::Refused => Err(dlq_refused()),
         }
     }
@@ -654,12 +657,17 @@ mod tests {
         assert_eq!(ticket.outcome().await, TicketOutcome::Dropped);
     }
 
-    /// At enqueue, a DLQ refusal is answered as retryable, so the sender keeps
-    /// the record.
+    /// At enqueue a record is answered as a held one is: taken by the DLQ,
+    /// refused for good when dropped, retryable when the DLQ refused it.
     #[test]
-    fn a_dlq_refusal_is_answered_as_retryable() {
-        assert!(Disposal::DeadLettered.answer().is_ok());
-        assert!(Disposal::Dropped.answer().is_ok());
-        assert!(Disposal::Refused.answer().is_err_and(|e| e.is_retryable()));
+    fn each_disposal_is_answered_as_a_held_record_is() {
+        let answer = |disposal: Disposal| disposal.answer("too large".to_string());
+
+        assert!(matches!(
+            answer(Disposal::DeadLettered),
+            Ok(Sent::DeadLettered)
+        ));
+        assert!(matches!(answer(Disposal::Dropped), Err(Error::Rejected(_))));
+        assert!(answer(Disposal::Refused).is_err_and(|e| e.is_retryable()));
     }
 }
