@@ -964,7 +964,7 @@ fn a_config_that_reads_as_closed_and_is_not_refuses_to_start() {
     for (extra, names) in [
         (
             "server:\n  auth:\n    mode: bearrer\n",
-            "unknown variant `bearrer`, expected one of none, header, bearer, mtls, both",
+            "unknown variant, expected one of none, header, bearer, mtls, both at line 6",
         ),
         (
             "server:\n  ip_filter:\n    mode: allowlist\n    cidrs: []\n",

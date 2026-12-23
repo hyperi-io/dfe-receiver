@@ -469,8 +469,9 @@ output:
             scalo::yaml::from_str::<FlowConfig>(yaml, "flow.yaml", scalo::yaml::Profile::Config)
                 .expect_err("removed variant must not deserialise");
         assert!(
-            err.to_string().contains("canonical_with_raw"),
-            "error should name the offending value: {err}"
+            err.to_string()
+                .contains("expected one of canonical, exploded at line 4"),
+            "error should name the line and the allowed modes: {err}"
         );
     }
 
