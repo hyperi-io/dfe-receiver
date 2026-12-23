@@ -215,8 +215,7 @@ pub struct Metrics {
     requests_error: AtomicU64,
     bytes_received: AtomicU64,
     messages_dlq: AtomicU64,
-    messages_spilled: AtomicU64,
-    messages_drained: AtomicU64,
+    records_held: AtomicU64,
     records_dropped: AtomicU64,
     records_received: AtomicU64,
     records_taken: AtomicU64,
@@ -304,8 +303,7 @@ impl Metrics {
             requests_error: AtomicU64::new(0),
             bytes_received: AtomicU64::new(0),
             messages_dlq: AtomicU64::new(0),
-            messages_spilled: AtomicU64::new(0),
-            messages_drained: AtomicU64::new(0),
+            records_held: AtomicU64::new(0),
             records_dropped: AtomicU64::new(0),
             records_received: AtomicU64::new(0),
             records_taken: AtomicU64::new(0),
@@ -541,13 +539,16 @@ impl Metrics {
 
     /// Publish the destination buffers' running totals: records held back from
     /// their sink, and records sent on from the hold since.
-    ///
-    /// The `spill` scaling component reads them back as the records still held.
     pub fn set_buffered_totals(&self, spilled: u64, drained: u64) {
-        self.messages_spilled.store(spilled, Ordering::Relaxed);
-        self.messages_drained.store(drained, Ordering::Relaxed);
         metrics::counter!("receiver_messages_spilled_total").absolute(spilled);
         metrics::counter!("receiver_messages_drained_total").absolute(drained);
+    }
+
+    /// Publish the records the buffers and spools hold now, the `spill`
+    /// scaling component. A spool holds records from before this process
+    /// started, so the running totals do not give this.
+    pub fn set_records_held(&self, held: u64) {
+        self.records_held.store(held, Ordering::Relaxed);
     }
 
     // ======================================================================
@@ -981,11 +982,8 @@ impl Metrics {
             "connections",
             self.active_connections.load(Ordering::Relaxed) as f64,
         );
-        let held_back = self
-            .messages_spilled
-            .load(Ordering::Relaxed)
-            .saturating_sub(self.messages_drained.load(Ordering::Relaxed));
-        self.scaling.set_component("spill", held_back as f64);
+        self.scaling
+            .set_component("spill", self.records_held.load(Ordering::Relaxed) as f64);
 
         let mem_used = self.memory_used_bytes.load(Ordering::Relaxed);
         let mem_limit = self.memory_limit_bytes.load(Ordering::Relaxed);
@@ -1730,20 +1728,16 @@ mod tests {
         );
     }
 
-    /// The `spill` scaling component is the records the buffers hold back that
-    /// have not been sent on, and it falls as they drain.
+    /// The `spill` scaling component is the records held now, so it falls as
+    /// they drain.
     #[test]
-    fn held_back_records_feed_the_spill_component() {
+    fn held_records_feed_the_spill_component() {
         let metrics = Metrics::default();
 
-        for (spilled, drained, held) in [(1500, 500, 1000.0), (1500, 1500, 0.0), (10, 20, 0.0)] {
-            metrics.set_buffered_totals(spilled, drained);
+        for held in [1000, 1500, 0] {
+            metrics.set_records_held(held);
             metrics.update_scaling();
-            assert_eq!(
-                metrics.scaling_component("spill"),
-                Some(held),
-                "{spilled} spilled, {drained} drained"
-            );
+            assert_eq!(metrics.scaling_component("spill"), Some(held as f64));
         }
     }
 
