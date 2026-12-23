@@ -332,7 +332,7 @@ impl UdpFlowListener {
         metrics: &FlowMetrics,
         pipeline: &Arc<PipelineState>,
     ) {
-        let packet = match decoder.decode(data, src.ip(), kind) {
+        let mut packet = match decoder.decode(data, src.ip(), kind) {
             Ok(d) => d,
             Err(_e) => {
                 metrics
@@ -342,11 +342,19 @@ impl UdpFlowListener {
             }
         };
 
-        if packet.records.len() > cfg.output.max_records_per_packet {
+        let over = packet
+            .records
+            .len()
+            .saturating_sub(cfg.output.max_records_per_packet);
+        if over > 0 {
+            packet.records.truncate(cfg.output.max_records_per_packet);
             metrics
                 .invalid_packet_total
                 .inc(&[("transport", D::PROTOCOL), ("reason", "oversized")]);
-            return;
+            metrics.drops_total.add(
+                &[("transport", D::PROTOCOL), ("reason", "record_cap")],
+                over as u64,
+            );
         }
 
         metrics

@@ -146,12 +146,13 @@ fn opens_string(after_key: &[u8]) -> bool {
 ///
 /// # Errors
 ///
-/// [`Error::Validation`] when the record carries one and does not parse
+/// [`Error::Validation`] when the record may carry one and does not parse
 /// whole, so it would reach the rules with a tenant the sender picked.
 pub fn strip_org_id(payload: Bytes) -> Result<Bytes> {
     let spelled = Spelled::of(&payload);
+    // Only "no such key" passes the record on: any other lookup failure goes to the whole parse.
     if !spelled.may_hold(spelled.org)
-        || get_from_slice(payload.as_ref(), [ORG_FIELD].as_slice()).is_err()
+        || get_from_slice(payload.as_ref(), [ORG_FIELD].as_slice()).is_err_and(|e| e.is_not_found())
     {
         return Ok(payload);
     }
@@ -163,7 +164,9 @@ pub fn strip_org_id(payload: Bytes) -> Result<Bytes> {
     let Some(object) = value.as_object_mut() else {
         return Err(Error::Validation(crate::validation::NOT_AN_OBJECT.into()));
     };
-    object.remove(ORG_FIELD);
+    if object.remove(ORG_FIELD).is_none() {
+        return Ok(payload);
+    }
     metrics::counter!("receiver_source_org_id_stripped_total").increment(1);
     serde_json::to_vec(&value)
         .map(Bytes::from)
@@ -1826,6 +1829,21 @@ mod tests {
     fn a_record_whose_org_cannot_be_stripped_is_refused() {
         let lone_surrogate = Bytes::from(r#"{"_org_id":"victim","s":"\ud800"}"#);
         assert!(strip_org_id(lone_surrogate).is_err());
+    }
+
+    #[test]
+    fn test_strip_org_id_rejects_a_record_the_lookup_cannot_read() {
+        for record in [
+            r#"{"a":tru,"_org_id":"acme"}"#,
+            r#"{"a":1 "_org_id":"acme"}"#,
+            r#"{"_org_id" "acme"}"#,
+        ] {
+            let refused = strip_org_id(Bytes::from_static(record.as_bytes()));
+            assert!(
+                matches!(refused, Err(Error::Validation(_))),
+                "{record} was passed on: {refused:?}"
+            );
+        }
     }
 
     #[test]
