@@ -3883,34 +3883,73 @@ mod tests {
         assert!(config.validate().is_ok());
     }
 
-    /// Load each `(yaml, fragment)` as `--config` does and assert the load fails
-    /// with a message holding `fragment`.
-    fn assert_refused_at_load(cases: &[(&str, &str)]) {
-        for (yaml, fragment) in cases {
+    /// Load each `(yaml, value, allowed, line)` as `--config` does and assert the
+    /// load fails with the line and the allowed names, and never prints `value`.
+    fn assert_refused_at_load(cases: &[(&str, &str, &str, u32)]) {
+        for (yaml, value, allowed, line) in cases {
             let err = load_with_transport_env(yaml, None)
                 .expect_err(yaml)
                 .to_string();
-            assert!(err.contains(fragment), "{yaml}: got {err}");
+            assert!(err.contains(allowed), "{yaml}: got {err}");
+            assert!(
+                err.contains(&format!("at line {line}, ")),
+                "{yaml}: got {err}"
+            );
+            assert!(!err.contains(value), "{yaml}: got {err}");
         }
     }
 
+    const AUTH_MODES: &str = "none, header, bearer, mtls, both";
+
     /// A mode, or a listener binding, outside the documented set fails the
-    /// load and names the value, on every listener's block and whether or not
-    /// the listener runs: enabling it later must not be what surfaces a typo.
+    /// load, on every listener's block and whether or not the listener runs:
+    /// enabling it later must not be what surfaces a typo.
     #[test]
     fn a_value_outside_the_documented_set_is_refused_at_load() {
         assert_refused_at_load(&[
-            ("server:\n  auth:\n    mode: bearrer\n", "bearrer"),
-            ("server:\n  auth:\n    mode: \"\"\n", "unknown variant"),
-            ("grpc:\n  auth:\n    mode: Bearer Token\n", "Bearer Token"),
-            ("lumberjack:\n  auth:\n    mode: bearrer\n", "bearrer"),
-            ("splunk_hec:\n  auth:\n    mode: bearrer\n", "bearrer"),
-            ("syslog:\n  auth:\n    mode: bearrer\n", "bearrer"),
-            ("prometheus_rw:\n  auth:\n    mode: bearrer\n", "bearrer"),
-            ("prometheus_rw:\n  mode: native2\n", "native2"),
+            (
+                "server:\n  auth:\n    mode: bearrer\n",
+                "bearrer",
+                AUTH_MODES,
+                3,
+            ),
+            ("server:\n  auth:\n    mode: \"\"\n", "\"\"", AUTH_MODES, 3),
+            (
+                "grpc:\n  auth:\n    mode: Bearer Token\n",
+                "Bearer Token",
+                AUTH_MODES,
+                3,
+            ),
+            (
+                "lumberjack:\n  auth:\n    mode: bearrer\n",
+                "bearrer",
+                AUTH_MODES,
+                3,
+            ),
+            (
+                "splunk_hec:\n  auth:\n    mode: bearrer\n",
+                "bearrer",
+                AUTH_MODES,
+                3,
+            ),
+            (
+                "syslog:\n  auth:\n    mode: bearrer\n",
+                "bearrer",
+                AUTH_MODES,
+                3,
+            ),
+            (
+                "prometheus_rw:\n  auth:\n    mode: bearrer\n",
+                "bearrer",
+                AUTH_MODES,
+                3,
+            ),
+            ("prometheus_rw:\n  mode: native2\n", "native2", "native", 2),
             (
                 "ingest_bindings:\n  listeners:\n    syslogd:\n      orgs: [acme]\n",
                 "syslogd",
+                "splunk_hec",
+                3,
             ),
         ]);
     }
@@ -3919,8 +3958,13 @@ mod tests {
     #[test]
     fn an_otlp_value_outside_the_documented_set_is_refused_at_load() {
         assert_refused_at_load(&[
-            ("otlp:\n  auth:\n    mode: bearrer\n", "bearrer"),
-            ("otlp:\n  mode: hyperdx2\n", "hyperdx2"),
+            (
+                "otlp:\n  auth:\n    mode: bearrer\n",
+                "bearrer",
+                AUTH_MODES,
+                3,
+            ),
+            ("otlp:\n  mode: hyperdx2\n", "hyperdx2", "generic", 2),
         ]);
     }
 
