@@ -487,6 +487,15 @@
         }
       }
     },
+    "health": {
+      "description": "Components whose failure never fails `/readyz`, read at startup. The\ndefault names the buffers' circuit breaker, so a pod stays in its\nService while its buffer or spool still takes records. `report_only: []`\nturns that off.",
+      "$ref": "#/$defs/HealthConfig",
+      "default": {
+        "report_only": [
+          "circuit_breaker"
+        ]
+      }
+    },
     "raw_capture": {
       "description": "Common raw-payload capture default, inherited by every transport that\ncarries raw data: syslog, the Splunk HEC `/raw` endpoint and flow.\nPer-transport `raw_capture:` blocks override it field by field. See\n[`raw_capture`].",
       "$ref": "#/$defs/RawCaptureConfig",
@@ -2754,6 +2763,21 @@
           "const": "array"
         }
       ]
+    },
+    "HealthConfig": {
+      "description": "The `health` config section.",
+      "type": "object",
+      "properties": {
+        "report_only": {
+          "description": "Components whose failure is reported but never fails `/readyz`, by\nregistry name: `transport:kafka`, `circuit_breaker`, `tiered_sink_drain`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "additionalProperties": false
     },
     "ValidationConfig": {
       "description": "Validation configuration.\n\nJSON is the only payload format: a body that is not JSON is refused with a\n400 and counted, never sent to the DLQ.",

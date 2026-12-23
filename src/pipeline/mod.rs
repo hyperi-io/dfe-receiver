@@ -697,6 +697,7 @@ impl PipelineState {
         metrics: Option<Arc<Metrics>>,
     ) -> Result<Self> {
         let config = shared_config.get();
+        config.health.apply();
         let validator = Validator::new(config.validation.clone());
         // The built-in `loader` is compiled into a declared destination here, so
         // the router and the sink set below both see one kind of destination.
@@ -871,7 +872,8 @@ impl PipelineState {
     }
 
     /// What `/readyz` answers: every listener the server enabled is bound and
-    /// serving, and there is no pressure. NOT sink health.
+    /// serving, there is no pressure, and no buffer or spool is full. NOT sink
+    /// health.
     ///
     /// False until [`watch_listeners`](Self::watch_listeners) declares the
     /// listeners, so a probe that lands before the server starts cannot pass.
@@ -889,7 +891,22 @@ impl PipelineState {
             .is_some_and(|listeners| listeners.iter().all(BoundAddr::is_serving));
 
         // Not ready under high pressure (originator brake source of truth).
-        serving && !self.under_pressure()
+        serving && !self.under_pressure() && !self.buffers_full()
+    }
+
+    /// Whether some destination's buffer or spool can take no more records.
+    fn buffers_full(&self) -> bool {
+        let bus = self
+            .kafka
+            .as_ref()
+            .and_then(|kafka| kafka.queued.as_deref());
+        bus.is_some_and(SinkBackend::is_full)
+            || self.routes().destinations.values().any(|destination| {
+                destination
+                    .grpc()
+                    .and_then(|delivery| delivery.queued.as_deref())
+                    .is_some_and(SinkBackend::is_full)
+            })
     }
 
     /// Declare the listeners [`probe_ready`](Self::probe_ready) waits on:
@@ -4509,6 +4526,94 @@ mod tests {
         state.update_metrics(&metrics).await;
 
         assert_eq!(metrics.scaling_component("spill"), Some(2.0));
+    }
+
+    /// Whether `/readyz` on the metrics port would answer 200: the app's check
+    /// and every component the health registry holds.
+    fn readyz(state: &PipelineState) -> bool {
+        state.probe_ready() && scalo::health::HealthRegistry::is_ready()
+    }
+
+    /// An at-enqueue pipeline whose one gRPC destination is down, after enough
+    /// batches to open its breaker.
+    async fn with_destination_down(mut config: Config) -> PipelineState {
+        grpc_destinations(&mut config, &["alpha"]);
+        config.server.acknowledgements = AcknowledgementsConfig::new(false);
+        let state = test_state_with(config).await;
+        state.watch_listeners(Vec::new());
+        for _ in 0..10 {
+            let _ = state
+                .process_batch(&[Bytes::from(r#"{"a":1}"#)], &http())
+                .await;
+        }
+        state
+    }
+
+    /// An open breaker does not take the pod out of its Service while its
+    /// buffer or spool takes records, and does with the default turned off.
+    #[tokio::test]
+    async fn an_open_breaker_fails_readiness_only_when_an_operator_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        for (case, spool, report_only, ready) in [
+            ("memory", false, true, true),
+            ("spool", true, true, true),
+            ("memory, default off", false, false, false),
+        ] {
+            let mut config = test_config();
+            if spool {
+                spill_to(&mut config, dir.path());
+            }
+            if !report_only {
+                config.health.report_only.clear();
+            }
+            let state = Box::pin(with_destination_down(config)).await;
+
+            let open = scalo::health::HealthRegistry::components()
+                .iter()
+                .any(|(name, status)| {
+                    name == "circuit_breaker" && *status == scalo::health::HealthStatus::Unhealthy
+                });
+            assert!(open, "{case}: the breaker never opened");
+            assert_eq!(readyz(&state), ready, "{case}");
+        }
+    }
+
+    /// A buffer or spool with no room takes the pod out of its Service.
+    #[tokio::test]
+    async fn a_full_buffer_or_spool_fails_readiness() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (case, spool) in [("memory", false), ("spool", true)] {
+            let mut config = test_config();
+            config.buffer.memory_limit = 64 * 1024;
+            if spool {
+                spill_to(&mut config, dir.path());
+                config.buffer.spillover.max_spool_bytes = Some(64 * 1024);
+            }
+            let state = Box::pin(with_destination_down(config)).await;
+            assert!(readyz(&state), "{case}: not ready before it filled");
+
+            // Digits from a mixing sequence, so the spool's compression can't shrink them.
+            let mut pad = String::new();
+            for i in 1..=512_u64 {
+                let mixed = i.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+                write!(pad, "{mixed:016x}").unwrap();
+            }
+            let record = Bytes::from(format!(r#"{{"pad":"{pad}"}}"#));
+            let mut refused = false;
+            for _ in 0..200 {
+                let outcome = state
+                    .process_batch(std::slice::from_ref(&record), &http())
+                    .await;
+                if outcome.unavailable.is_some() {
+                    refused = true;
+                    break;
+                }
+            }
+            assert!(refused, "{case}: never filled");
+            assert!(!readyz(&state), "{case}: full and still ready");
+        }
     }
 
     #[tokio::test]

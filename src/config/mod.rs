@@ -95,6 +95,13 @@ pub struct Config {
     /// Generic authenticated webhook intake (`POST /webhook/{caller}`).
     pub webhook: WebhookConfig,
 
+    /// Components whose failure never fails `/readyz`, read at startup. The
+    /// default names the buffers' circuit breaker, so a pod stays in its
+    /// Service while its buffer or spool still takes records. `report_only: []`
+    /// turns that off.
+    #[serde(default = "default_health")]
+    pub health: scalo::health::HealthConfig,
+
     /// Common raw-payload capture default, inherited by every transport that
     /// carries raw data: syslog, the Splunk HEC `/raw` endpoint and flow.
     /// Per-transport `raw_capture:` blocks override it field by field. See
@@ -143,6 +150,13 @@ pub struct Config {
     pub file_sink: FileSinkConfig,
 }
 
+/// The `health` section of a config that names none.
+fn default_health() -> scalo::health::HealthConfig {
+    scalo::health::HealthConfig {
+        report_only: vec!["circuit_breaker".to_string()],
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -159,6 +173,7 @@ impl Default for Config {
             gelf: GelfConfig::default(),
             flow: crate::server::flow::config::FlowConfig::default(),
             webhook: WebhookConfig::default(),
+            health: default_health(),
             raw_capture: RawCaptureConfig::default(),
             validation: ValidationConfig::default(),
             routing: RoutingConfig::default(),
@@ -3305,6 +3320,26 @@ impl ScalingConfig {
 
 #[cfg(test)]
 mod tests {
+    /// An operator's `health` section replaces the default, an empty list
+    /// included.
+    #[test]
+    fn the_health_section_replaces_the_report_only_default() {
+        let dir = tempfile::tempdir().expect("config dir");
+        for (yaml, want) in [
+            ("{}\n", vec!["circuit_breaker"]),
+            ("health:\n  report_only: []\n", vec![]),
+            (
+                "health:\n  report_only: [tiered_sink_drain]\n",
+                vec!["tiered_sink_drain"],
+            ),
+        ] {
+            let path = dir.path().join("config.yaml");
+            std::fs::write(&path, yaml).expect("write");
+            let config = Config::load_from_file(path.to_str().expect("utf-8")).expect("loads");
+            assert_eq!(config.health.report_only, want, "{yaml}");
+        }
+    }
+
     use super::*;
     use temp_env;
 

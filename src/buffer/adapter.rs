@@ -35,6 +35,7 @@
 use std::cell::RefCell;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use scalo::transport::{
@@ -71,16 +72,33 @@ pub(crate) async fn answered_at_enqueue<F: Future>(send: F) -> (F::Output, Refus
 pub struct ScaloSinkAdapter<S: ReceiverSink> {
     inner: Arc<S>,
     rejects: Rejects,
+    /// Set while the spool in front refused its last record for room and has
+    /// sent nothing on since.
+    full: AtomicBool,
 }
 
 impl<S: ReceiverSink + 'static> ScaloSinkAdapter<S> {
     pub fn new(inner: Arc<S>, rejects: Rejects) -> Self {
-        Self { inner, rejects }
+        Self {
+            inner,
+            rejects,
+            full: AtomicBool::new(false),
+        }
     }
 
     /// The receiver sink this adapter sends through.
     pub fn inner(&self) -> &Arc<S> {
         &self.inner
+    }
+
+    /// The spool could not take a record for want of room.
+    pub(crate) fn mark_full(&self) {
+        self.full.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the spool has refused a record for room and sent nothing on since.
+    pub(crate) fn is_full(&self) -> bool {
+        self.full.load(Ordering::Relaxed)
     }
 
     /// Send `records`, answering at enqueue inside [`answered_at_enqueue`]
@@ -89,11 +107,15 @@ impl<S: ReceiverSink + 'static> ScaloSinkAdapter<S> {
         &self,
         records: impl IntoIterator<Item = (&'r str, &'r Bytes)> + Send,
     ) -> SendResult {
-        if AT_ENQUEUE.try_with(|_| ()).is_ok() {
+        let sent = if AT_ENQUEUE.try_with(|_| ()).is_ok() {
             self.queue(records).await
         } else {
             self.confirm(records).await
+        };
+        if matches!(sent, SendResult::Ok) {
+            self.full.store(false, Ordering::Relaxed);
         }
+        sent
     }
 
     /// Hand each record to the inner sink, answering once it is queued.
