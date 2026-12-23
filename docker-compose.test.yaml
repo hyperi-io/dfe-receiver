@@ -11,7 +11,7 @@
 services:
   kafka:
     # renovate: datasource=docker depName=apache/kafka
-    image: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+    image: apache/kafka:4.3.2@sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7
     container_name: dfe-receiver-kafka
     environment:
       # A KRaft cluster id is a base64-encoded 16-byte UUID.
@@ -44,7 +44,7 @@ services:
       - dfe-test
 
   kafbat-ui:
-    image: ghcr.io/kafbat/kafka-ui:v1.5.0@sha256:7cda86a33344160309fdb65146332e4da65db81a945614f2fe32e210803f6fd1
+    image: ghcr.io/kafbat/kafka-ui:v1.5.1@sha256:c0585fdfed6a9b8adedc3b0965113d4a84f292d61e58a2c7dcc603394defb7d1
     container_name: dfe-receiver-kafbat
     ports:
       - "8080:8080"
