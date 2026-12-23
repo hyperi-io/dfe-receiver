@@ -55,7 +55,7 @@ use crate::server::traits::BoundAddr;
 use crate::sink::file::FileSink;
 use crate::sink::grpc::GrpcSink;
 use crate::sink::kafka::KafkaSink;
-use crate::sink::{Confirmation, Sink};
+use crate::sink::{Confirmation, Sent, Sink};
 use crate::tenancy::Ingest;
 use crate::validation::depth::{self, MAX_PARSE_DEPTH};
 use crate::validation::{self, ValidationResult, Validator};
@@ -494,6 +494,8 @@ struct Dispatch<'a> {
     /// The usage each held record queued on the bus added, by record, for a
     /// delivery report that refuses it to take back.
     bus_usage: Vec<(usize, String, u64)>,
+    /// The records a destination other than the bus took.
+    off_bus: Vec<usize>,
 }
 
 /// The retryable refusal of a held record bound for destination `name`, whose
@@ -528,6 +530,7 @@ impl<'a> Dispatch<'a> {
             record: 0,
             usage: Usage::default(),
             bus_usage: Vec::new(),
+            off_bus: Vec::new(),
         }
     }
 
@@ -754,12 +757,14 @@ impl PipelineState {
         let kafka = if config.kafka.brokers.is_empty() {
             None
         } else {
-            let primary = KafkaSink::new(&config.kafka, held_message_timeout)?;
+            let primary =
+                KafkaSink::new(&config.kafka, held_message_timeout)?.with_rejects(rejects.clone());
             // A record answered at enqueue has no resend behind it once librdkafka
             // gives up, so it keeps librdkafka's own timeout on its own producer.
             let enqueue_sink = (at_enqueue && held_message_timeout.is_some())
                 .then(|| KafkaSink::new(&config.kafka, None))
-                .transpose()?;
+                .transpose()?
+                .map(|sink| sink.with_rejects(rejects.clone()));
             let spool = claim_spool(&mut spools, PathBuf::from(BUS_SPOOL))?;
             Some(Delivery::build(primary, enqueue_sink, &spool, &settings, rejects.clone()).await)
         };
@@ -1202,7 +1207,8 @@ impl PipelineState {
         }
         if outcome.unavailable.is_none() {
             let held = std::mem::take(&mut dispatch.bus);
-            for record in self.settle_bus(held, &mut taken, outcome).await {
+            let off_bus = std::mem::take(&mut dispatch.off_bus);
+            for record in self.settle_bus(held, &off_bus, &mut taken, outcome).await {
                 for (_, org, bytes) in dispatch.bus_usage.iter().filter(|(r, ..)| *r == record) {
                     dispatch.usage.remove(org, *bytes);
                 }
@@ -1216,35 +1222,49 @@ impl PipelineState {
     /// same disposal as a refusal at enqueue, so its sender gets the same
     /// answer either way.
     ///
-    /// Returns the records no longer taken, whose usage the batch must not
-    /// count.
+    /// Returns the records whose usage the batch must not count: those no
+    /// longer taken, and those only the DLQ holds.
     async fn settle_bus(
         &self,
         held: Vec<HeldOnBus>,
+        off_bus: &[usize],
         taken: &mut [bool],
         outcome: &mut BatchOutcome,
     ) -> Vec<usize> {
         let mut untaken = Vec::new();
+        let mut dead_lettered = Vec::new();
+        let mut delivered = Vec::new();
         for record in held {
             match record.confirmation.confirmed().await {
-                Ok(()) => record.piece.report(DeliveryStatus::Delivered),
+                Ok(()) => {
+                    delivered.push(record.record);
+                    record.piece.report(DeliveryStatus::Delivered);
+                }
                 Err(Error::Rejected(reason)) => {
                     let disposed = self
                         .rejects
                         .dispose_held(&record.topic, &record.payload, &reason, record.piece)
                         .await;
-                    if let Err(e) = disposed
-                        && taken.get(record.record).copied().unwrap_or(false)
-                    {
-                        taken[record.record] = false;
-                        outcome.untake(e);
-                        untaken.push(record.record);
+                    match disposed {
+                        Ok(()) => dead_lettered.push(record.record),
+                        Err(e) if taken.get(record.record).copied().unwrap_or(false) => {
+                            taken[record.record] = false;
+                            outcome.untake(e);
+                            untaken.push(record.record);
+                        }
+                        Err(_) => {}
                     }
                 }
                 // Not delivered: the piece, dropped, holds the request for a retry.
                 Err(_) => {}
             }
         }
+        // Held in record order, so a record refused on two topics is listed once.
+        dead_lettered.dedup();
+        dead_lettered.retain(|record| {
+            !off_bus.contains(record) && !delivered.contains(record) && !untaken.contains(record)
+        });
+        untaken.append(&mut dead_lettered);
         untaken
     }
 
@@ -1325,8 +1345,9 @@ impl PipelineState {
                     now_millis(),
                     &mut dispatch.tally,
                 )?;
-                self.send_to_kafka(topic, &payload, dispatch).await?;
-                dispatch.count_usage(org, decoded);
+                if self.send_to_kafka(topic, &payload, dispatch).await? == Sent::Taken {
+                    dispatch.count_usage(org, decoded);
+                }
                 self.tap(payload).await;
                 Ok(())
             }
@@ -1361,10 +1382,13 @@ impl PipelineState {
                 ref destinations,
                 ref topic,
             } => {
-                self.send_to_destinations(destinations, topic.as_deref(), &payload, dispatch)
+                let sent = self
+                    .send_to_destinations(destinations, topic.as_deref(), &payload, dispatch)
                     .await?;
-                // A dead-lettered record is not ingested, so only this arm counts usage.
-                dispatch.count_usage(org, decoded);
+                // A dead-lettered record is not ingested, so it adds no usage.
+                if sent == Sent::Taken {
+                    dispatch.count_usage(org, decoded);
+                }
                 trace!(
                     destinations = destinations.len(),
                     topic = topic.as_deref().unwrap_or(""),
@@ -1412,12 +1436,12 @@ impl PipelineState {
         topic: &str,
         payload: &Bytes,
         dispatch: &mut Dispatch<'_>,
-    ) -> Result<()> {
+    ) -> Result<Sent> {
         let Some(ref kafka) = self.kafka else {
             return Err(Error::Config("Kafka sink not configured".into()));
         };
         let Some(ticket) = dispatch.ticket else {
-            return kafka.at_enqueue().send(topic, payload.clone()).await;
+            return kafka.at_enqueue().offer(topic, payload.clone()).await;
         };
         // Held, a record for a bus that is not delivering fails now, not at its report.
         if !kafka.primary.is_healthy() {
@@ -1437,13 +1461,13 @@ impl PipelineState {
                     confirmation,
                     piece,
                 });
-                Ok(())
+                Ok(Sent::Taken)
             }
-            Err(Error::Rejected(reason)) => {
-                self.rejects
-                    .dispose_held(topic, payload, &reason, piece)
-                    .await
-            }
+            Err(Error::Rejected(reason)) => self
+                .rejects
+                .dispose_held(topic, payload, &reason, piece)
+                .await
+                .map(|()| Sent::DeadLettered),
             Err(e) => Err(e),
         }
     }
@@ -1453,7 +1477,10 @@ impl PipelineState {
     /// The first failure propagates, and the ingest handler turns it into
     /// backpressure on the sender, which re-sends the record. A destination
     /// that already accepted sees it twice -- at-least-once, duplicates never
-    /// loss.
+    /// loss. A destination refusing the record for good does not stop the
+    /// others, and its refusal is returned once they have it.
+    ///
+    /// [`Sent::DeadLettered`] means no destination took the record.
     ///
     /// A gRPC destination's records are collected in `dispatch` and sent
     /// together by [`send_grpc`](Self::send_grpc). At enqueue, the bus counts
@@ -1466,32 +1493,58 @@ impl PipelineState {
         topic: Option<&str>,
         payload: &Bytes,
         dispatch: &mut Dispatch<'_>,
-    ) -> Result<()> {
+    ) -> Result<Sent> {
+        let mut taken = false;
+        let mut dead_lettered = false;
+        let mut rejected = None;
         for name in destinations {
             let Some(destination) = dispatch.routes.destinations.get(name.as_ref()) else {
                 return Err(Error::Config(format!(
                     "destination '{name}' is not configured"
                 )));
             };
-            match &destination.sink {
+            let sent = match &destination.sink {
                 DestinationSink::Bus { topic: fixed } => {
                     let topic = fixed.as_deref().or(topic).ok_or_else(|| {
                         Error::Config(format!("destination '{name}' resolved no topic"))
                     })?;
-                    self.send_to_kafka(topic, payload, dispatch).await?;
+                    self.send_to_kafka(topic, payload, dispatch).await
                 }
                 // A gRPC listener takes the record itself, so it is sent with
                 // no wire key -- the source travels inside the record.
                 DestinationSink::Grpc(delivery) => match delivery.primary.refuses(payload) {
                     // Never batched: the batch would leave it out and report it sent.
-                    Some(reason) => self.settle_refused("", payload, &reason, dispatch).await?,
+                    Some(reason) => self.settle_refused("", payload, &reason, dispatch).await,
                     // Bytes clone is a refcount bump, not a payload copy.
-                    None => dispatch.push_grpc(name, payload.clone(), &delivery.primary)?,
+                    None => dispatch
+                        .push_grpc(name, payload.clone(), &delivery.primary)
+                        .map(|()| {
+                            dispatch.off_bus.push(dispatch.record);
+                            Sent::Taken
+                        }),
                 },
-                DestinationSink::Discard => {}
+                DestinationSink::Discard => {
+                    dispatch.off_bus.push(dispatch.record);
+                    Ok(Sent::Taken)
+                }
+            };
+            match sent {
+                Ok(Sent::Taken) => taken = true,
+                Ok(Sent::DeadLettered) => dead_lettered = true,
+                Err(e @ Error::Rejected(_)) => {
+                    rejected.get_or_insert(e);
+                }
+                Err(e) => return Err(e),
             }
         }
-        Ok(())
+        if let Some(e) = rejected {
+            return Err(e);
+        }
+        Ok(if dead_lettered && !taken {
+            Sent::DeadLettered
+        } else {
+            Sent::Taken
+        })
     }
 
     /// Send each gRPC destination's records from `dispatch` in one batch.
@@ -1533,14 +1586,18 @@ impl PipelineState {
         payload: &Bytes,
         reason: &str,
         dispatch: &Dispatch<'_>,
-    ) -> Result<()> {
+    ) -> Result<Sent> {
         match dispatch.ticket {
-            Some(ticket) => {
-                self.rejects
-                    .dispose_held(topic, payload, reason, ticket.piece())
-                    .await
-            }
-            None => self.rejects.dispose(topic, payload, reason).await.answer(),
+            Some(ticket) => self
+                .rejects
+                .dispose_held(topic, payload, reason, ticket.piece())
+                .await
+                .map(|()| Sent::DeadLettered),
+            None => self
+                .rejects
+                .dispose(topic, payload, reason)
+                .await
+                .answer(reason.to_string()),
         }
     }
 
@@ -1603,6 +1660,7 @@ impl PipelineState {
                         .await
                 }
             }
+            .map(drop)
         }
     }
 

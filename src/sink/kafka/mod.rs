@@ -23,12 +23,13 @@
 //! `receiver_kafka_delivery_failures_total` and the sink's health flag come
 //! from. [`KafkaSink::confirm`] carries a confirmation with the record, for a
 //! held request or a spooled record, and the report answers it. A record answered at enqueue that
-//! librdkafka gives up on is queued again, since its sender holds no copy.
+//! librdkafka gives up on is queued again, and one the report refuses
+//! otherwise is dead-lettered, since its sender holds no copy.
 //! Enqueue counters and the per-send duration histogram stay on the enqueue.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -46,6 +47,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, trace, warn};
 
+use crate::buffer::{Disposal, Rejects};
 use crate::config::KafkaConfig;
 use crate::error::{Error, Result};
 use crate::sink::{Confirmation, FailureLatch, SINK_RETRY_AFTER, Sink};
@@ -167,10 +169,34 @@ struct DeliveryState {
     /// Woken when `given_up` gains a record.
     resend_wake: Notify,
 
-    /// Whether a task resends `given_up`. Without one a record librdkafka
-    /// gives up on is lost, as it was counted.
+    /// Whether tasks resend `given_up` and dead-letter `condemned`. Without
+    /// them a record librdkafka gives up on is lost, as it was counted.
     resends: AtomicBool,
+
+    /// Records answered at enqueue that no resend can deliver, waiting for
+    /// the DLQ. Each stays listed until it is settled.
+    condemned: Mutex<VecDeque<Condemned>>,
+
+    /// Woken when `condemned` gains a record.
+    condemned_wake: Notify,
+
+    /// Set while the DLQ refuses the record at the front of `condemned`.
+    dlq_refusing: AtomicBool,
+
+    /// Where `condemned` records go. Unset, they are dropped and counted.
+    rejects: OnceLock<Rejects>,
 }
+
+/// A record the broker refused after its sender was answered.
+#[derive(Clone)]
+struct Condemned {
+    topic: Box<str>,
+    payload: Bytes,
+    reason: Box<str>,
+}
+
+/// How many records may wait for the DLQ before new ones are refused.
+const CONDEMNED_MAX: usize = 1000;
 
 impl DeliveryState {
     fn new() -> Self {
@@ -183,7 +209,21 @@ impl DeliveryState {
             given_up: Mutex::new(VecDeque::new()),
             resend_wake: Notify::new(),
             resends: AtomicBool::new(false),
+            condemned: Mutex::new(VecDeque::new()),
+            condemned_wake: Notify::new(),
+            dlq_refusing: AtomicBool::new(false),
+            rejects: OnceLock::new(),
         }
+    }
+
+    /// Records answered at enqueue that wait to be queued again or for the DLQ.
+    fn unsettled_len(&self) -> usize {
+        self.given_up_len() + self.condemned.lock().len()
+    }
+
+    /// Whether new records must wait for the DLQ to catch up.
+    fn dlq_behind(&self) -> bool {
+        self.dlq_refusing.load(Ordering::Relaxed) || self.condemned.lock().len() >= CONDEMNED_MAX
     }
 
     /// Records waiting to be queued again.
@@ -224,7 +264,8 @@ impl DeliveryObserver {
         .increment(1);
         if topic_missing(err) {
             self.state.unserved.mark(topic);
-        } else {
+        } else if !refused_for_good(err) {
+            // A refusal of one record says nothing about the next one.
             self.state.failures.trip();
         }
         if topic_missing(err) && scalo::logger::log_sampled(&MISSING_TOPIC, 1000) {
@@ -286,29 +327,35 @@ impl ProducerContext for DeliveryObserver {
 }
 
 impl DeliveryObserver {
-    /// Keep a record answered at enqueue that librdkafka gave up on, for the
-    /// resend task to queue again.
+    /// Keep a record answered at enqueue that librdkafka gave up on, to be
+    /// queued again or dead-lettered.
     ///
-    /// A message timeout qualifies, and so does a topic the cluster does not
-    /// serve yet, which a new or unpropagated topic reads as, and so does an
+    /// It is queued again after a message timeout, a topic the cluster does
+    /// not serve yet, which a new or unpropagated topic reads as, or an
     /// authorization failure, which an ACL change clears. librdkafka retries
     /// every other retriable failure itself until the timeout, so any other
-    /// code is a refusal no resend clears.
+    /// code is a refusal no resend clears, and the record goes to the DLQ.
     fn give_up(&self, msg: &rdkafka::message::BorrowedMessage<'_>, err: &KafkaError) {
-        if !self.state.resends.load(Ordering::Relaxed)
-            || !(err.rdkafka_error_code() == Some(RDKafkaErrorCode::MessageTimedOut)
-                || topic_missing(err)
-                || authorization_failed(err))
-        {
+        if !self.state.resends.load(Ordering::Relaxed) {
             return;
         }
+        let topic: Box<str> = Box::from(msg.topic());
         let payload = Bytes::copy_from_slice(msg.payload().unwrap_or_default());
-        self.state
-            .given_up
-            .lock()
-            .push_back((Box::from(msg.topic()), payload));
-        metrics::counter!("receiver_kafka_resends_total").increment(1);
-        self.state.resend_wake.notify_one();
+        let resend = err.rdkafka_error_code() == Some(RDKafkaErrorCode::MessageTimedOut)
+            || topic_missing(err)
+            || authorization_failed(err);
+        if resend {
+            self.state.given_up.lock().push_back((topic, payload));
+            metrics::counter!("receiver_kafka_resends_total").increment(1);
+            self.state.resend_wake.notify_one();
+        } else {
+            self.state.condemned.lock().push_back(Condemned {
+                topic,
+                payload,
+                reason: format!("kafka refused the record: {err}").into(),
+            });
+            self.state.condemned_wake.notify_one();
+        }
     }
 }
 
@@ -541,6 +588,41 @@ async fn resend_given_up(
     }
 }
 
+/// How long the dead-letter task waits after the DLQ refuses a record.
+const DLQ_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Dead-letter, oldest first, every record in `condemned`, until the sink is
+/// dropped. A record the DLQ refuses stays listed and is offered again.
+async fn dead_letter_condemned(delivery: Arc<DeliveryState>) {
+    loop {
+        delivery.condemned_wake.notified().await;
+        loop {
+            let Some(record) = delivery.condemned.lock().front().cloned() else {
+                break;
+            };
+            let rejects = delivery.rejects.get_or_init(Rejects::default);
+            match rejects
+                .dispose(&record.topic, &record.payload, &record.reason)
+                .await
+            {
+                Disposal::DeadLettered | Disposal::Dropped => {
+                    delivery.condemned.lock().pop_front();
+                    delivery.dlq_refusing.store(false, Ordering::Relaxed);
+                }
+                Disposal::Refused => {
+                    delivery.dlq_refusing.store(true, Ordering::Relaxed);
+                    tokio::time::sleep(DLQ_BACKOFF).await;
+                }
+            }
+        }
+    }
+}
+
+/// The refusal while records the broker refused wait for the DLQ.
+fn dead_lettering() -> Error {
+    Error::Transport("kafka is waiting for the DLQ to take records a broker refused".into())
+}
+
 /// The refusal while records librdkafka gave up on wait to be queued again.
 fn queuing_again() -> Error {
     Error::Transport("kafka is queuing again records no broker confirmed".into())
@@ -554,6 +636,9 @@ pub struct KafkaSink {
     /// Queues again the records answered at enqueue that librdkafka gave up
     /// on. Absent where the sink was built outside a Tokio runtime.
     _resender: Option<AbortOnDropHandle<()>>,
+
+    /// Dead-letters the records answered at enqueue that the broker refused.
+    _dead_letterer: Option<AbortOnDropHandle<()>>,
 
     /// The `message.timeout.ms` this producer runs with for held answers,
     /// `None` for librdkafka's own.
@@ -606,20 +691,36 @@ impl KafkaSink {
             "Kafka producer initialised"
         );
 
-        let resender = tokio::runtime::Handle::try_current().ok().map(|runtime| {
-            delivery.resends.store(true, Ordering::Relaxed);
-            AbortOnDropHandle::new(
-                runtime.spawn(resend_given_up(producer.clone(), Arc::clone(&delivery))),
-            )
-        });
+        let (resender, dead_letterer) = tokio::runtime::Handle::try_current()
+            .ok()
+            .map(|runtime| {
+                delivery.resends.store(true, Ordering::Relaxed);
+                let resender = resend_given_up(producer.clone(), Arc::clone(&delivery));
+                let dead_letterer = dead_letter_condemned(Arc::clone(&delivery));
+                (
+                    AbortOnDropHandle::new(runtime.spawn(resender)),
+                    AbortOnDropHandle::new(runtime.spawn(dead_letterer)),
+                )
+            })
+            .unzip();
 
         Ok(Self {
             producer,
             delivery,
             _resender: resender,
+            _dead_letterer: dead_letterer,
             #[cfg(test)]
             held_message_timeout,
         })
+    }
+
+    /// Dead-letter to `rejects` the records answered at enqueue that the broker
+    /// refuses. Without it they are dropped and counted.
+    #[must_use]
+    pub fn with_rejects(self, rejects: Rejects) -> Self {
+        // Set once, on the sink just built.
+        let _ = self.delivery.rejects.set(rejects);
+        self
     }
 
     /// The `message.timeout.ms` this producer was built with for held answers.
@@ -658,10 +759,10 @@ impl KafkaSink {
     }
 
     /// Records the producer holds that no broker has confirmed yet: queued
-    /// or in flight, and those waiting to be queued again.
+    /// or in flight, and those waiting to be queued again or for the DLQ.
     #[must_use]
     pub fn outstanding(&self) -> u64 {
-        self.delivery.awaiting_report.load(Ordering::Relaxed) + self.delivery.given_up_len() as u64
+        self.delivery.awaiting_report.load(Ordering::Relaxed) + self.delivery.unsettled_len() as u64
     }
 
     /// [`Sink::flush`] with the timeout as a parameter.
@@ -679,14 +780,18 @@ impl KafkaSink {
         // A clone shares the producer; only the last one dropped stops the
         // polling thread, so the sink keeps its producer while this runs.
         let producer = self.producer.clone();
-        let delivery = Arc::clone(&self.delivery);
-        let remaining = tokio::task::spawn_blocking(move || {
+        let deadline = tokio::time::Instant::now() + timeout;
+        tokio::task::spawn_blocking(move || {
             // An Err only says the timeout expired, so the count says how many records it stranded.
             let _ = producer.flush(Timeout::After(timeout));
-            delivery.awaiting_report.load(Ordering::Relaxed) + delivery.given_up_len() as u64
         })
         .await
         .map_err(|e| Error::Transport(format!("kafka flush task failed: {e}")))?;
+        // The reports the flush delivered may have listed records for the DLQ.
+        while !self.delivery.condemned.lock().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let remaining = self.outstanding();
 
         if remaining > 0 {
             error!(remaining, "Kafka flush timed out with messages in flight");
@@ -712,10 +817,14 @@ impl Sink for KafkaSink {
     ///
     /// [`Error::Transport`] while records librdkafka gave up on wait to be
     /// queued again, so the buffer in front holds new ones and the two cannot
-    /// outgrow librdkafka's queue together. The enqueue error otherwise.
+    /// outgrow librdkafka's queue together, and while the DLQ is behind. The
+    /// enqueue error otherwise.
     async fn send(&self, topic: &str, payload: Bytes) -> Result<()> {
         if self.delivery.given_up_len() > 0 {
             return Err(queuing_again());
+        }
+        if self.delivery.dlq_behind() {
+            return Err(dead_lettering());
         }
         enqueue(
             &self.producer,
@@ -1136,6 +1245,13 @@ mod tests {
         assert!(state.failures.is_tripped());
 
         observer.delivered("events");
+        assert!(!state.failures.is_tripped());
+
+        // A refusal of one record says nothing about the next.
+        observer.failed(
+            "events",
+            &KafkaError::MessageProduction(RDKafkaErrorCode::InvalidRecord),
+        );
         assert!(!state.failures.is_tripped());
     }
 

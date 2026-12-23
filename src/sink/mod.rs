@@ -25,11 +25,30 @@ use tokio::sync::oneshot;
 
 use crate::error::{Error, RETRY_AFTER_SECS, Result};
 
+/// What a sink did with a record it answered without an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// Delivered, queued or spooled.
+    Taken,
+    /// Refused for good and held by the DLQ, so it was not ingested.
+    DeadLettered,
+}
+
 /// Trait for message sinks (Kafka, gRPC, file).
 #[async_trait]
 pub trait Sink: Send + Sync {
     /// Send a message to the sink.
     async fn send(&self, topic: &str, payload: Bytes) -> Result<()>;
+
+    /// [`send`](Self::send), saying whether the record was taken or
+    /// dead-lettered. The default never dead-letters.
+    ///
+    /// # Errors
+    ///
+    /// As [`send`](Self::send).
+    async fn offer(&self, topic: &str, payload: Bytes) -> Result<Sent> {
+        self.send(topic, payload).await.map(|()| Sent::Taken)
+    }
 
     /// Send `payloads` to `topic` together. The default sends each in turn and
     /// stops at the first failure.

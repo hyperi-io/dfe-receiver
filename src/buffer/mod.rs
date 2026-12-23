@@ -26,7 +26,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
-use crate::sink::Sink as ReceiverSink;
+use crate::error::Error;
+use crate::sink::{Sent, Sink as ReceiverSink};
 
 /// Backend for message delivery -- in-memory only or with disk spillover.
 pub enum SinkBackend<S: ReceiverSink + 'static> {
@@ -40,8 +41,12 @@ pub enum SinkBackend<S: ReceiverSink + 'static> {
 #[async_trait]
 impl<S: ReceiverSink + 'static> ReceiverSink for SinkBackend<S> {
     async fn send(&self, topic: &str, payload: Bytes) -> crate::error::Result<()> {
+        self.offer(topic, payload).await.map(drop)
+    }
+
+    async fn offer(&self, topic: &str, payload: Bytes) -> crate::error::Result<Sent> {
         match self {
-            SinkBackend::InMemory(buf) => buf.send(topic, payload).await,
+            SinkBackend::InMemory(buf) => buf.offer(topic, payload).await,
             SinkBackend::Tiered(tiered) => {
                 // Record-native spill: carry the topic as the routing key so the
                 // TieredSink spills the whole Record (key + payload) and replays
@@ -57,9 +62,12 @@ impl<S: ReceiverSink + 'static> ReceiverSink for SinkBackend<S> {
                     },
                 };
                 // Every sender of this path is answered once its record is queued.
-                adapter::answered_at_enqueue(tiered.send(&record))
-                    .await
-                    .map_err(|e| crate::error::Error::Transport(e.to_string()))
+                let (sent, refused) = adapter::answered_at_enqueue(tiered.send(&record)).await;
+                sent.map_err(|e| Error::Transport(e.to_string()))?;
+                match refused {
+                    Some((disposal, reason)) => disposal.answer(reason),
+                    None => Ok(Sent::Taken),
+                }
             }
         }
     }
@@ -70,7 +78,11 @@ impl<S: ReceiverSink + 'static> ReceiverSink for SinkBackend<S> {
             // TieredSink decides hot path or spool per record.
             SinkBackend::Tiered(_) => {
                 for payload in payloads {
-                    self.send(topic, payload.clone()).await?;
+                    match self.send(topic, payload.clone()).await {
+                        // `Rejects` has settled and counted it, so the rest still go.
+                        Ok(()) | Err(Error::Rejected(_)) => {}
+                        Err(e) => return Err(e),
+                    }
                 }
                 Ok(())
             }
@@ -191,6 +203,63 @@ mod tests {
 
         fn is_healthy(&self) -> bool {
             true
+        }
+    }
+
+    /// Refuses every record for good.
+    struct Refuses;
+
+    #[async_trait]
+    impl ReceiverSink for Refuses {
+        async fn send(&self, _topic: &str, _payload: Bytes) -> crate::error::Result<()> {
+            Err(Error::Rejected("too large".into()))
+        }
+
+        async fn flush(&self) -> crate::error::Result<()> {
+            Ok(())
+        }
+
+        fn is_healthy(&self) -> bool {
+            true
+        }
+    }
+
+    /// A spool's hot path answers a refused record as the in-memory buffer does,
+    /// and a batch with one in it still goes through.
+    #[tokio::test]
+    async fn a_spilling_backend_answers_a_refused_record_as_refused() {
+        let dir = tempfile::tempdir().expect("dirs");
+        let dlq = Rejects::new(
+            Some(rejects::test_dlq::file_dlq(&dir.path().join("dlq"))),
+            None,
+        );
+        let record = Bytes::from_static(b"{}");
+
+        for (spool, rejects, dead_lettered) in
+            [("dropped", Rejects::default(), false), ("kept", dlq, true)]
+        {
+            let tiered = scalo::tiered_sink::TieredSink::new(
+                adapter::ScaloSinkAdapter::new(Arc::new(Refuses), rejects),
+                scalo::tiered_sink::TieredSinkConfig::new(dir.path().join(spool)),
+            )
+            .await
+            .expect("tiered sink");
+            let backend = SinkBackend::Tiered(Box::new(tiered));
+
+            let offered = backend.offer("events", record.clone()).await;
+
+            if dead_lettered {
+                assert!(matches!(offered, Ok(Sent::DeadLettered)), "{offered:?}");
+            } else {
+                assert!(matches!(offered, Err(Error::Rejected(_))), "{offered:?}");
+            }
+            backend
+                .send_batch("events", &[record.clone(), record.clone()])
+                .await
+                .expect("a refused record does not fail the batch");
+            if let SinkBackend::Tiered(tiered) = backend {
+                (*tiered).shutdown().await;
+            }
         }
     }
 

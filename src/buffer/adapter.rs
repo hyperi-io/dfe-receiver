@@ -32,6 +32,7 @@
 //! not confirmed reports `Backpressured`, so the record stays spilled and is
 //! offered again.
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -44,16 +45,25 @@ use crate::buffer::{Disposal, Rejects};
 use crate::error::Error;
 use crate::sink::Sink as ReceiverSink;
 
+/// How a record refused for good left the hot path, with the reason.
+type Refused = Option<(Disposal, String)>;
+
 tokio::task_local! {
     /// Set while a TieredSink hot path sends for a sender answered at enqueue.
-    static AT_ENQUEUE: ();
+    static AT_ENQUEUE: RefCell<Refused>;
 }
 
 /// Run `send`, a `TieredSink::send`, for a sender answered once its record is
 /// queued: a record it takes on the hot path is answered at the inner sink's
-/// enqueue, not its confirmation.
-pub(crate) async fn answered_at_enqueue<F: Future>(send: F) -> F::Output {
-    AT_ENQUEUE.scope((), send).await
+/// enqueue, not its confirmation. Also returns what became of a record the
+/// inner sink refused for good.
+pub(crate) async fn answered_at_enqueue<F: Future>(send: F) -> (F::Output, Refused) {
+    AT_ENQUEUE
+        .scope(RefCell::new(None), async {
+            let output = send.await;
+            (output, AT_ENQUEUE.with(RefCell::take))
+        })
+        .await
 }
 
 /// Adapts a receiver [`Sink`](ReceiverSink) to scalo's [`TransportSender`], so it
@@ -79,7 +89,7 @@ impl<S: ReceiverSink + 'static> ScaloSinkAdapter<S> {
         &self,
         records: impl IntoIterator<Item = (&'r str, &'r Bytes)> + Send,
     ) -> SendResult {
-        if AT_ENQUEUE.try_with(|()| ()).is_ok() {
+        if AT_ENQUEUE.try_with(|_| ()).is_ok() {
             self.queue(records).await
         } else {
             self.confirm(records).await
@@ -148,7 +158,12 @@ impl<S: ReceiverSink + 'static> ScaloSinkAdapter<S> {
     /// stays spilled.
     async fn settle_refused(&self, key: &str, payload: &Bytes, reason: &str) -> bool {
         match self.rejects.dispose(key, payload, reason).await {
-            Disposal::DeadLettered | Disposal::Dropped => true,
+            disposal @ (Disposal::DeadLettered | Disposal::Dropped) => {
+                // Errs off the hot path, where no sender is waiting on the answer.
+                let _ = AT_ENQUEUE
+                    .try_with(|refused| refused.replace(Some((disposal, reason.to_string()))));
+                true
+            }
             Disposal::Refused => false,
         }
     }
@@ -295,7 +310,8 @@ mod tests {
         // A transient failure must spill (Backpressured), never drop (Fatal).
         let result = adapter.send("orders", Bytes::from_static(b"body")).await;
         assert!(matches!(result, SendResult::Backpressured));
-        let queued = answered_at_enqueue(adapter.send("orders", Bytes::from_static(b"body"))).await;
+        let (queued, _) =
+            answered_at_enqueue(adapter.send("orders", Bytes::from_static(b"body"))).await;
         assert!(
             matches!(queued, SendResult::Backpressured),
             "got {queued:?}"
@@ -310,7 +326,8 @@ mod tests {
         // Backpressured would spill it and replay it forever.
         let result = adapter.send("orders", Bytes::from_static(b"bad")).await;
         assert!(matches!(result, SendResult::Ok), "got {result:?}");
-        let queued = answered_at_enqueue(adapter.send("orders", Bytes::from_static(b"bad"))).await;
+        let (queued, _) =
+            answered_at_enqueue(adapter.send("orders", Bytes::from_static(b"bad"))).await;
         assert!(matches!(queued, SendResult::Ok), "got {queued:?}");
         assert!(fake.received.lock().is_empty());
     }
@@ -417,7 +434,7 @@ mod tests {
         fake.hold.store(true, Ordering::SeqCst);
         let adapter = ScaloSinkAdapter::new(Arc::clone(&fake), Rejects::default());
 
-        let result = tokio::time::timeout(
+        let (result, _) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             answered_at_enqueue(adapter.send_batch(&[record("orders", b"one")])),
         )
