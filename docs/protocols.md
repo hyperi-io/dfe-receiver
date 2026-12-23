@@ -64,6 +64,8 @@ The gRPC listener speaks Vector's sink protocol. A Vector metric becomes a recor
 
 Each OTLP data point is one record. An exponential histogram has its buckets either side of zero as `positive_offset` and `positive_bucket_counts` and the `negative_` pair (`PositiveOffset`, `PositiveBucketCounts` and so on in `hyperdx` mode), with `zero_threshold` in `generic`. A data point's exemplars ride on its record: `exemplars` in `generic`, the `Exemplars.*` arrays in `hyperdx`, trace and span ids as hex. Remote write builds its records the same way, and both modes hold every OTLP exemplar and bucket.
 
+A record also has its start time, flags, description and unit, and a sum or histogram its aggregation temporality (1 delta, 2 cumulative), a sum its monotonicity too. In `hyperdx` mode the keys are the columns of the `otel_metrics_*` tables, with the service name, scope and schema URLs. An unset value is left out, so the column default applies.
+
 ## Prometheus Remote Write records
 
 `prometheus_rw.mode: native` (default) writes each sample, each exemplar (`_type: "exemplar"`) and each native histogram (`_type: "histogram"`) as a separate record, with the series labels as top-level fields. A histogram record has `count`, `sum`, `schema`, `zero_threshold`, `zero_count`, `reset_hint`, its buckets as `positive_offset` and `positive_bucket_counts` (and the `negative_` pair), the Prometheus index of the first bucket and every count from there with gaps filled, and `custom_values` for a custom-bucket histogram.

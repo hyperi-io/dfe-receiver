@@ -697,6 +697,44 @@ pub async fn shared_openbao() -> (SharedContainer, String) {
     (container, url)
 }
 
+/// The ClickHouse line the DFE stack runs.
+///
+/// renovate: datasource=docker depName=clickhouse/clickhouse-server
+pub const CLICKHOUSE_IMAGE: &str = "clickhouse/clickhouse-server:26.3.17.56@sha256:422be85ae7344058369cdd366ac0efea9daa8428b55c9cf50258e83a7d12fcb3";
+
+/// The run's shared ClickHouse server and its HTTP URL, open to the default
+/// user.
+///
+/// # Panics
+///
+/// When no Docker daemon answers, or the server cannot be started or joined.
+pub async fn shared_clickhouse() -> (SharedContainer, String) {
+    static SHARED: std::sync::OnceLock<SharedContainer> = std::sync::OnceLock::new();
+    let spec = ServiceSpec {
+        ports: vec![8123],
+        env: vec![("CLICKHOUSE_SKIP_USER_SETUP".to_string(), "1".to_string())],
+        ready: Ready::Http {
+            port: 8123,
+            path: "/ping",
+            body: "Ok.",
+        },
+        ..ServiceSpec::new(
+            "clickhouse",
+            CLICKHOUSE_IMAGE,
+            std::time::Duration::from_secs(120),
+        )
+    };
+    let container = tokio::task::spawn_blocking(move || {
+        SHARED
+            .get_or_init(|| shared_service::acquire(&SUITE, &spec))
+            .clone()
+    })
+    .await
+    .unwrap_or_else(|e| panic!("acquire the shared ClickHouse server: {e}"));
+    let url = format!("http://{}", container.addr(8123));
+    (container, url)
+}
+
 /// A Kafka broker one test holds alone, for a test that pauses it. Removed
 /// when it drops.
 pub struct OwnedBroker(OwnedContainer);
