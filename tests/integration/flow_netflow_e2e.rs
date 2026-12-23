@@ -85,6 +85,80 @@ fn build_netflow_v5_packet() -> Vec<u8> {
     pkt
 }
 
+/// The v5 datagram with a second flow record, from `10.0.0.3`.
+fn build_netflow_v5_packet_with_two_flows() -> Vec<u8> {
+    let mut pkt = build_netflow_v5_packet();
+    pkt[2..4].copy_from_slice(&2u16.to_be_bytes());
+    let mut second = pkt[24..].to_vec();
+    second[3] = 3;
+    pkt.extend(second);
+    pkt
+}
+
+/// A packet over `flow.output.max_records_per_packet` is cut at the cap, not
+/// dropped whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_netflow_packet_over_the_record_cap_is_cut_at_it() {
+    let Some((_kafka_handle, kf)) = kafka_backend().await else {
+        eprintln!("Skipping: no Kafka backend available");
+        return;
+    };
+    let topic_suffix = test_topic_suffix();
+    let topic = format!("netflow{topic_suffix}");
+    create_topic(&kf, &topic, &[]).await;
+    let consumer = kafka_consumer(&kf, &topic).expect("kafka consumer setup");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let mut config = flow_kafka_config(&kf, &topic_suffix);
+    config.flow.output.max_records_per_packet = 1;
+    let pipeline = Arc::new(
+        PipelineState::new(SharedConfig::new(config.clone()), CancellationToken::new())
+            .await
+            .expect("pipeline init"),
+    );
+    let handler = FlowHandler::new(
+        config.flow.clone(),
+        config.raw_capture_for(&config.flow.raw_capture),
+        flow_metrics_for_test(),
+        pipeline,
+    )
+    .expect("flow handler new");
+    let shutdown = CancellationToken::new();
+    let handler_shutdown = shutdown.clone();
+    let bound = handler
+        .bound_addrs()
+        .into_iter()
+        .next()
+        .expect("one listener for the one configured port");
+    let mut handler_task = tokio::spawn(async move { handler.start(handler_shutdown).await });
+    let flow = crate::common::bound_addr("flow", &bound, &mut handler_task).await;
+
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind client UDP");
+    let pkt = build_netflow_v5_packet_with_two_flows();
+    for _ in 0..3 {
+        sock.send_to(&pkt, flow).await.expect("udp send");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let received = kafka_consume_next(&consumer, Duration::from_secs(30))
+        .await
+        .expect("the whole packet was dropped");
+    let text = String::from_utf8_lossy(&received);
+    assert!(
+        text.contains("\"src_ip\":\"10.0.0.1\""),
+        "the first record is kept: {text}"
+    );
+    assert!(
+        !text.contains("\"src_ip\":\"10.0.0.3\""),
+        "the record past the cap was kept: {text}"
+    );
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), handler_task).await;
+}
+
 /// Construct a Config wired for Kafka delivery, with a row that routes by the
 /// flow envelope's own `_source: "netflow"`, to topic `netflow_land`.
 fn flow_kafka_config(kf: &crate::common::KafkaTestConfig, topic_suffix: &str) -> Config {

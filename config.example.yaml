@@ -678,7 +678,7 @@ flow:
   ports: [2055, 4739, 6343]   # all three common ports, all autosense (v5/v9/IPFIX/sFlow)
   output:
     mode: canonical           # canonical (one event per packet) | exploded (one per record)
-    max_records_per_packet: 200
+    max_records_per_packet: 200   # records past this in one packet are dropped and counted
   # BREAKING (was `output.mode: canonical_with_raw`, removed): raw record
   # retention is now a raw_capture override, and composes with either mode.
   # raw_capture:
