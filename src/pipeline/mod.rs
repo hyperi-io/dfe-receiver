@@ -1683,7 +1683,7 @@ impl PipelineState {
         // Kafka sink stats: the records each producer holds unconfirmed, held
         // answers' included, plus what the buffer in front of them holds.
         let mut total_queue = 0u64;
-        let (mut spilled, mut drained) = (0u64, 0u64);
+        let (mut spilled, mut drained, mut held) = (0u64, 0u64, 0u64);
         if let Some(ref kafka) = self.kafka {
             total_queue += kafka.primary.outstanding();
             if let Some(ref enqueue_sink) = kafka.enqueue_sink {
@@ -1691,6 +1691,7 @@ impl PipelineState {
             }
             if let Some(stats) = kafka.stats().await {
                 total_queue += stats.queue_size as u64;
+                held += stats.queue_size as u64;
                 spilled += stats.queued_total;
                 drained += stats.drained_total;
                 metrics.set_circuit_state(stats.circuit_state, stats.consecutive_failures);
@@ -1706,6 +1707,7 @@ impl PipelineState {
             };
             if let Some(stats) = stats {
                 total_queue += stats.queue_size as u64;
+                held += stats.queue_size as u64;
                 spilled += stats.queued_total;
                 drained += stats.drained_total;
             }
@@ -1713,6 +1715,7 @@ impl PipelineState {
 
         metrics.set_batch_queue_size(total_queue);
         metrics.set_buffered_totals(spilled, drained);
+        metrics.set_records_held(held);
 
         // EPS gauge -- events per second from the rate window
         metrics::gauge!("receiver_events_per_second").set(metrics.request_rate());
@@ -4479,6 +4482,32 @@ mod tests {
         assert_eq!(outcome.accepted, 2, "taken into the buffer: {outcome:?}");
         assert_eq!(totals.total("receiver_messages_spilled_total"), 2);
         assert_eq!(totals.total("receiver_messages_drained_total"), 0);
+        assert_eq!(metrics.scaling_component("spill"), Some(2.0));
+    }
+
+    /// A spool keeps its records across a restart, so the `spill` component
+    /// counts what it holds and not only what this process spooled.
+    #[tokio::test]
+    async fn records_a_spool_kept_from_before_feed_the_spill_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        grpc_destinations(&mut config, &["alpha"]);
+        spill_to(&mut config, dir.path());
+        config.server.acknowledgements = AcknowledgementsConfig::new(false);
+        let records = [Bytes::from(r#"{"a":1}"#), Bytes::from(r#"{"a":2}"#)];
+
+        let first = test_state_with(config.clone()).await;
+        let outcome = first.process_batch(&records, &http()).await;
+        assert_eq!(outcome.accepted, 2, "{outcome:?}");
+        let routes = first.routes();
+        drop(first);
+        let alpha = routes.destinations.get("alpha").cloned().expect("alpha");
+        drop(routes);
+        close_spool(alpha).await;
+
+        let (state, metrics) = Box::pin(counting_state(config, None)).await;
+        state.update_metrics(&metrics).await;
+
         assert_eq!(metrics.scaling_component("spill"), Some(2.0));
     }
 
