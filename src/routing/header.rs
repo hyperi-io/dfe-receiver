@@ -10,11 +10,13 @@
 //!
 //! A record that lacks every field it needs takes them by a byte append before
 //! its closing brace, with no parse. One that already carries a field holding
-//! another value, or spells its key twice or with an escape, is rewritten
-//! through a parse, because a second top-level key of the same name makes the
-//! loader's ClickHouse JSON column reject the whole record.
+//! another value, or spells its key twice or with an escape, has that key
+//! spliced on its bytes, because a second top-level key of the same name makes
+//! the loader's ClickHouse JSON column reject the whole record. Every other
+//! member keeps its bytes.
 
 use bytes::Bytes;
+use scalo::grippo::json::{Edit, KeyError, KeyIndex, Park, Spliced, Text};
 use scalo::rules::Lookup;
 use sonic_rs::get_from_slice;
 
@@ -22,6 +24,9 @@ use super::{ORG_FIELD, RECEIVED_FIELD, SOURCE_FIELD};
 use crate::error::{Error, Result};
 use crate::metrics::count_header_replaced;
 use crate::validation::NOT_AN_OBJECT;
+
+/// What a replaced value's key takes to keep it beside the new one.
+const PARK: &str = "_original";
 
 /// Room for the keys and punctuation an append adds, beside the values.
 const APPEND_RESERVE: usize = 80;
@@ -164,7 +169,7 @@ pub(super) fn value_span(raw: &[u8], field: &str) -> Option<(usize, usize)> {
 /// Swap the value at `at` for `ms` in the record's bytes, keep the value it
 /// held as `_timestamp_received_original`, and append the rest. Falls back to
 /// the parse when `at` is not a value inside the record's braces.
-fn swap(raw: &[u8], header: &Header<'_>, ms: u128, (start, end): (usize, usize)) -> Result<Bytes> {
+fn swap(raw: &Bytes, header: &Header<'_>, ms: u128, (start, end): (usize, usize)) -> Result<Bytes> {
     let close = raw.iter().rposition(|&b| b == b'}');
     let (Some(close), Some(held)) = (close, raw.get(start..end)) else {
         return rewrite(raw, header);
@@ -256,69 +261,47 @@ impl Appender {
     }
 }
 
-/// Rewrite the record through a parse, for a field it holds with another value.
-fn rewrite(payload: &[u8], header: &Header<'_>) -> Result<Bytes> {
-    let mut value: serde_json::Value = serde_json::from_slice(payload)
-        .map_err(|e| Error::Validation(format!("record header cannot be rewritten: {e}")))?;
-    let Some(map) = value.as_object_mut() else {
-        return Err(Error::Validation(NOT_AN_OBJECT.into()));
-    };
+/// Splice the fields into a record that holds one with another value.
+fn rewrite(payload: &Bytes, header: &Header<'_>) -> Result<Bytes> {
+    let failed = |e: KeyError| Error::Validation(format!("record header cannot be rewritten: {e}"));
+    let mut received = Vec::new();
     if let Some(ms) = header.received.ms() {
-        let own = serde_json::Value::from(u64::try_from(ms).unwrap_or(u64::MAX));
-        let held = map.insert(RECEIVED_FIELD.to_string(), own.clone());
-        if let Some(held) = held
-            && held != own
-        {
-            park_original(map, RECEIVED_FIELD, held);
-        }
+        push_decimal(&mut received, ms);
     }
-    apply(map, SOURCE_FIELD, header.source);
-    apply(map, ORG_FIELD, header.org);
-    serde_json::to_vec(&value)
-        .map(Bytes::from)
-        .map_err(|e| Error::Validation(format!("record header cannot be rewritten: {e}")))
-}
-
-fn apply(map: &mut serde_json::Map<String, serde_json::Value>, field: &str, write: Write<'_>) {
-    match write {
-        Write::Keep => {}
-        Write::Append(value) => {
-            map.insert(field.to_string(), serde_json::Value::from(value));
-        }
-        Write::Replace { value, park } => {
-            let held = map.insert(field.to_string(), serde_json::Value::from(value));
+    let mut edits = Vec::with_capacity(3);
+    if !received.is_empty() {
+        let digits = std::str::from_utf8(&received).unwrap_or_default();
+        let value = Text::json(digits).map_err(failed)?;
+        edits.push(Edit::set(RECEIVED_FIELD, value, Park::IfChanged(PARK)));
+    }
+    for (field, write) in [(SOURCE_FIELD, header.source), (ORG_FIELD, header.org)] {
+        let (value, park) = match write {
+            Write::Keep => continue,
+            Write::Append(value) => (value, Park::Never),
             // A second copy of the same value is collapsed, not parked.
-            if park
-                && let Some(held) = held
-                && held.as_str() != Some(value)
-            {
-                park_original(map, field, held);
-            }
-        }
+            Write::Replace { value, park: true } => (value, Park::IfChanged(PARK)),
+            Write::Replace { value, park: false } => (value, Park::Never),
+        };
+        edits.push(Edit::set(field, Text::string(value), park));
     }
+    splice(payload, &edits).map_err(|e| match e {
+        KeyError::NotAnObject(_) => Error::Validation(NOT_AN_OBJECT.into()),
+        e => failed(e),
+    })
 }
 
-/// Keep a replaced value as `<field>_original`, or the first free
-/// `<field>_original_<n>` from 2 when the record already carries that name.
-fn park_original(
-    map: &mut serde_json::Map<String, serde_json::Value>,
-    field: &str,
-    held: serde_json::Value,
-) {
-    let preferred = format!("{field}_original");
-    if !map.contains_key(&preferred) {
-        map.insert(preferred, held);
-        return;
-    }
-    let mut n = 2u32;
-    loop {
-        let numbered = format!("{preferred}_{n}");
-        if !map.contains_key(&numbered) {
-            map.insert(numbered, held);
-            return;
-        }
-        n += 1;
-    }
+/// `payload`, a JSON object, with `edits` made to its top-level members and
+/// every other byte kept, or `payload` itself where they change nothing.
+pub(super) fn splice(payload: &Bytes, edits: &[Edit<'_>]) -> std::result::Result<Bytes, KeyError> {
+    let mut index = KeyIndex::new();
+    let mut members = index.read(payload)?;
+    // A read checks a value's extent only, and a record that does not parse is rejected.
+    members.check()?;
+    let mut out = Vec::new();
+    Ok(match members.splice(edits, &mut out)? {
+        Spliced::Unchanged(_) => payload.clone(),
+        Spliced::Written(_) => Bytes::from(out),
+    })
 }
 
 /// Append `n` in decimal, with no allocation.
@@ -613,5 +596,104 @@ mod tests {
         buf.push(b' ');
         push_decimal(&mut buf, 1_760_000_000_123);
         assert_eq!(buf, b"0 1760000000123");
+    }
+
+    /// A replaced field is spliced: every other member keeps its bytes, so a
+    /// big integer stays one, and each value a duplicate key held is kept.
+    #[test]
+    fn a_replaced_field_leaves_every_other_member_as_written() {
+        use std::fmt::Write as _;
+
+        let replace = Header {
+            received: Received::Skip,
+            source: Write::Replace {
+                value: "web",
+                park: true,
+            },
+            org: Write::Keep,
+        };
+        for (record, want) in [
+            (
+                r#"{"n":18446744073709551616123,"f":1.50,"_source":"x"}"#,
+                r#"{"n":18446744073709551616123,"f":1.50,"_source":"web","_source_original":"x"}"#,
+            ),
+            (
+                r#"{"_sourc\u0065":"x","k":-9223372036854775809}"#,
+                r#"{"_sourc\u0065":"web","k":-9223372036854775809,"_source_original":"x"}"#,
+            ),
+            (
+                r#"{"_source":"a","k":1,"_source":"b"}"#,
+                r#"{"_source":"web","k":1,"_source_original":"a","_source_original_2":"b"}"#,
+            ),
+            (
+                r#"{"a":{"_source":"in"},"_source":"x","_source_original":"y"}"#,
+                r#"{"a":{"_source":"in"},"_source":"web","_source_original":"y","_source_original_2":"x"}"#,
+            ),
+        ] {
+            assert_eq!(written(record, &replace), want, "{record}");
+        }
+
+        // Every header field sent twice over, in two spellings, beside a sender's
+        // own `_timestamp_received_original`: one of each is left, the
+        // receiver's, and no sender value is overwritten.
+        let all = Header {
+            received: Received::Replace(1700),
+            source: Write::Replace {
+                value: "web",
+                park: true,
+            },
+            org: Write::Replace {
+                value: "acme",
+                park: true,
+            },
+        };
+        let out = written(
+            concat!(
+                r#"{"_timestamp_received_original":3,"_timestamp_received":5,"_org_id":"a","#,
+                r#""\u005ftimestamp_received":6,"_source":"x","_org\u005fid":"b","_sourc\u0065":"y"}"#,
+            ),
+            &all,
+        );
+        let members: Vec<(String, String)> = sonic_rs::to_object_iter(out.as_str())
+            .map(|pair| pair.unwrap())
+            .map(|(name, value)| (name.to_string(), value.as_raw_str().to_string()))
+            .collect();
+        for (field, own) in [
+            ("_timestamp_received", "1700"),
+            ("_source", r#""web""#),
+            ("_org_id", r#""acme""#),
+        ] {
+            let held: Vec<&str> = members
+                .iter()
+                .filter(|(name, _)| name == field)
+                .map(|(_, value)| value.as_str())
+                .collect();
+            assert_eq!(held, [own], "{field}: {out}");
+        }
+        for sent in ["3", "5", "6", r#""a""#, r#""b""#, r#""x""#, r#""y""#] {
+            let kept = members.iter().filter(|(_, value)| value == sent).count();
+            assert_eq!(kept, 1, "{sent}: {out}");
+        }
+
+        // A record at the body size limit made of one repeated header key.
+        let mut record = String::from("{\"_timestamp_received\":0");
+        let mut sent = 1;
+        while record.len() < 10 * 1024 * 1024 {
+            write!(record, ",\"_timestamp_received\":{sent}").unwrap();
+            sent += 1;
+        }
+        record.push('}');
+        let out = Header {
+            // Above every value sent, so none is dropped as equal to it.
+            received: Received::Replace(1_700_000_000_000),
+            source: Write::Keep,
+            org: Write::Keep,
+        }
+        .write(Bytes::from(record))
+        .unwrap();
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(text.starts_with("{\"_timestamp_received\":1700000000000,"));
+        let last = format!("\"_timestamp_received_original_{sent}\":{}}}", sent - 1);
+        assert!(text.ends_with(&last), "{sent} values kept");
     }
 }

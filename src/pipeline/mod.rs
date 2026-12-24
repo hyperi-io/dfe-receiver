@@ -4744,6 +4744,48 @@ mod tests {
         assert!(outcome.unavailable.is_none(), "{:?}", outcome.unavailable);
     }
 
+    /// A record the header rewrite grows past its destination's size limit is
+    /// rejected by itself, and the records around it are delivered.
+    #[tokio::test]
+    async fn a_record_grown_past_the_next_hop_limit_is_rejected_alone() {
+        let alpha = crate::sink::grpc::test_destination::TestDestination::start();
+        let mut config = test_config();
+        grpc_destinations(&mut config, &["alpha"]);
+        if let Some(grpc) = config
+            .destinations
+            .named
+            .get_mut("alpha")
+            .and_then(|spec| spec.grpc.as_mut())
+        {
+            grpc.endpoint = alpha.endpoint().to_string();
+        }
+        config.routing.dlq.enabled = false;
+        let state = test_state_with(config).await;
+
+        // Each repeat of the sender's receive time is kept under a longer key.
+        let limit = scalo::transport::grpc::GrpcConfig::client(alpha.endpoint()).max_message_size;
+        let repeat = r#","_timestamp_received":1"#;
+        let mut grown = String::from(r#"{"a":1"#);
+        while grown.len() < limit * 3 / 4 {
+            grown.push_str(repeat);
+        }
+        grown.push('}');
+        assert!(grown.len() < limit, "it arrives within the limit");
+        let payloads = [
+            Bytes::from(r#"{"ok":1}"#),
+            Bytes::from(grown),
+            Bytes::from(r#"{"ok":2}"#),
+        ];
+
+        let outcome = state
+            .process_batch_acked(&payloads, &holding(&state), None, &http())
+            .await;
+
+        assert_eq!(outcome.accepted, 2, "{outcome:?}");
+        assert_eq!(outcome.rejected, 1, "{outcome:?}");
+        assert_eq!(alpha.records(), 2);
+    }
+
     /// Held, a dead letter no DLQ backend started to hold is a retryable
     /// failure, and the sender resends the whole batch.
     #[tokio::test]
