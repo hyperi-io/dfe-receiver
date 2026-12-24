@@ -870,7 +870,7 @@
       }
     },
     "ConnectionsConfig": {
-      "description": "Connection limits for every TCP listener the receiver owns an accept loop\nfor: the HTTP listeners (ingest, webhook, Splunk HEC, remote write, OTLP\nHTTP), and syslog TCP and TLS, Lumberjack, Fluent Forward and GELF. The two\ngRPC listeners (gRPC, OTLP gRPC) take the cap and the HTTP/2 settings.",
+      "description": "Connection limits for every TCP listener the receiver accepts on: the HTTP\nlisteners (ingest, webhook, Splunk HEC, remote write, OTLP HTTP), the gRPC\nlisteners (gRPC, OTLP gRPC), and syslog TCP and TLS, Lumberjack, Fluent\nForward and GELF. A setting that covers only some of them names them.",
       "type": "object",
       "properties": {
         "max_per_listener": {

@@ -94,7 +94,7 @@ server:
   ip_filter:
     mode: "disabled"         # disabled, allowlist, denylist
     cidrs: []                # e.g., ["10.0.0.0/8", "172.16.0.0/12"]
-  # Every TCP listener; the gRPC listeners take the cap and the HTTP/2 settings.
+  # Every TCP listener, the gRPC ports included.
   connections:
     max_per_listener: 10000             # open connections per listener; 0 = no cap
     first_byte_timeout_ms: 30000        # a connection that has sent nothing by then is closed

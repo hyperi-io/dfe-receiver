@@ -22,11 +22,12 @@
 #![allow(clippy::large_futures)]
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dfe_receiver::config::AuthMode;
-use dfe_receiver::config::{Config, SharedConfig};
+use dfe_receiver::config::{Config, SharedConfig, TlsConfig};
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
 use dfe_receiver::server::fluent::FluentHandler;
@@ -592,45 +593,69 @@ impl GrpcPort {
         }
     }
 
-    /// One RPC the listener answers when it admits the caller, `Err` with the
-    /// failure when the call does not complete.
-    async fn call(self, addr: SocketAddr) -> Result<(), String> {
+    fn set_tls(self, config: &mut Config, tls: TlsConfig) {
         match self {
-            Self::Vector => vector_health_check(addr).await,
+            Self::Vector => config.grpc.tls = tls,
             #[cfg(feature = "otlp")]
-            Self::Otlp => otlp_empty_export(addr).await,
+            Self::Otlp => config.otlp.tls = tls,
+        }
+    }
+
+    /// One push the listener answers when it admits the caller, over TLS when
+    /// `ca` names the certificate to trust, `Err` with the failure when the
+    /// call does not complete.
+    async fn push(self, addr: SocketAddr, ca: Option<&Path>) -> Result<(), String> {
+        let channel = grpc_channel(addr, ca).await.map_err(|e| e.to_string())?;
+        match self {
+            Self::Vector => vector_empty_push(channel).await,
+            #[cfg(feature = "otlp")]
+            Self::Otlp => otlp_empty_export(channel).await,
         }
     }
 }
 
-async fn vector_health_check(addr: SocketAddr) -> Result<(), String> {
-    use dfe_receiver::server::grpc::pb::vector::{HealthCheckRequest, HealthCheckResponse};
+async fn grpc_channel(
+    addr: SocketAddr,
+    ca: Option<&Path>,
+) -> Result<tonic::transport::Channel, tonic::transport::Error> {
+    let scheme = if ca.is_some() { "https" } else { "http" };
+    let mut endpoint =
+        tonic::transport::Channel::from_shared(format!("{scheme}://{addr}")).unwrap();
+    if let Some(ca) = ca {
+        let ca = tonic::transport::Certificate::from_pem(std::fs::read(ca).unwrap());
+        endpoint = endpoint.tls_config(
+            tonic::transport::ClientTlsConfig::new()
+                .ca_certificate(ca)
+                .domain_name("localhost"),
+        )?;
+    }
+    endpoint.connect().await
+}
 
-    let channel = tonic::transport::Channel::from_shared(format!("http://{addr}"))
-        .unwrap()
-        .connect()
-        .await
-        .map_err(|e| e.to_string())?;
+async fn vector_empty_push(channel: tonic::transport::Channel) -> Result<(), String> {
+    use dfe_receiver::server::grpc::pb::vector::{PushEventsRequest, PushEventsResponse};
+
     let mut client = tonic::client::Grpc::new(channel);
     client.ready().await.map_err(|e| e.to_string())?;
-    let codec = tonic_prost::ProstCodec::<HealthCheckRequest, HealthCheckResponse>::default();
-    let path = http::uri::PathAndQuery::from_static("/vector.Vector/HealthCheck");
+    let codec = tonic_prost::ProstCodec::<PushEventsRequest, PushEventsResponse>::default();
+    let path = http::uri::PathAndQuery::from_static("/vector.Vector/PushEvents");
     client
-        .unary(tonic::Request::new(HealthCheckRequest {}), path, codec)
+        .unary(
+            tonic::Request::new(PushEventsRequest { events: vec![] }),
+            path,
+            codec,
+        )
         .await
         .map(|_| ())
         .map_err(|status| status.to_string())
 }
 
 #[cfg(feature = "otlp")]
-async fn otlp_empty_export(addr: SocketAddr) -> Result<(), String> {
+async fn otlp_empty_export(channel: tonic::transport::Channel) -> Result<(), String> {
     use dfe_receiver::server::otlp::pb::collector::logs::v1::ExportLogsServiceRequest;
     use dfe_receiver::server::otlp::pb::collector::logs::v1::logs_service_client::LogsServiceClient;
 
-    let mut client = LogsServiceClient::connect(format!("http://{addr}"))
-        .await
-        .map_err(|e| e.to_string())?;
-    client
+    LogsServiceClient::new(channel)
         .export(ExportLogsServiceRequest::default())
         .await
         .map(|_| ())
@@ -687,7 +712,7 @@ async fn grpc_honours_the_shared_ip_filter(port: GrpcPort) {
         let pipeline = pipeline_for(&config).await;
         let (handler, bound) = port.build(&config, pipeline, metrics.clone());
         let (shutdown, addr) = spawn(handler, bound).await;
-        let answer = tokio::time::timeout(Duration::from_secs(5), port.call(addr))
+        let answer = tokio::time::timeout(Duration::from_secs(5), port.push(addr, None))
             .await
             .unwrap_or_else(|_| {
                 panic!(
@@ -721,6 +746,94 @@ async fn grpc_applies_the_configured_ip_filter() {
 #[tokio::test]
 async fn otlp_grpc_applies_the_configured_ip_filter() {
     grpc_honours_the_shared_ip_filter(GrpcPort::Otlp).await;
+}
+
+/// While a peer that sends nothing waits, a gRPC listener serves another at
+/// once. The silent one is closed at the first byte timeout, or as soon as the
+/// listener stops, and its place under the cap is free again.
+async fn grpc_closes_a_silent_peer(port: GrpcPort) {
+    const FIRST_BYTE: Duration = Duration::from_secs(2);
+    let certs = tempfile::tempdir().unwrap();
+    let (cert, key) = (certs.path().join("cert.pem"), certs.path().join("key.pem"));
+    let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    let leaf = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+        .unwrap()
+        .self_signed(&pair)
+        .unwrap();
+    std::fs::write(&cert, leaf.pem()).unwrap();
+    std::fs::write(&key, pair.serialize_pem()).unwrap();
+    let mut wrong = Vec::new();
+    for ca in [None, Some(cert.as_path())] {
+        let tls = ca.is_some();
+        let mut config = base_config();
+        port.configure(&mut config);
+        config.server.connections.first_byte_timeout_ms =
+            u64::try_from(FIRST_BYTE.as_millis()).unwrap();
+        if tls {
+            port.set_tls(
+                &mut config,
+                TlsConfig {
+                    enabled: true,
+                    cert_file: Some(cert.display().to_string()),
+                    key_file: Some(key.display().to_string()),
+                    ..TlsConfig::default()
+                },
+            );
+        }
+        let metrics = Arc::new(Metrics::default());
+        let pipeline = pipeline_for(&config).await;
+        let (handler, bound) = port.build(&config, pipeline, metrics.clone());
+        let (shutdown, addr) = spawn(handler, bound).await;
+
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        assert!(open_connections(&metrics, 1).await, "tls {tls}: not taken");
+        let served = tokio::time::timeout(FIRST_BYTE / 2, port.push(addr, ca)).await;
+        if !matches!(served, Ok(Ok(()))) {
+            wrong.push(format!("tls {tls}: a push beside it returned {served:?}"));
+        }
+        if !closed_within(&mut silent, FIRST_BYTE * 2).await {
+            wrong.push(format!("tls {tls}: kept past the first byte timeout"));
+        }
+        drop(silent);
+        if !open_connections(&metrics, 0).await {
+            wrong.push(format!("tls {tls}: its place was not freed"));
+        }
+
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        assert!(open_connections(&metrics, 1).await, "tls {tls}: not taken");
+        shutdown.cancel();
+        if !closed_within(&mut silent, FIRST_BYTE / 2).await {
+            wrong.push(format!("tls {tls}: outlived its listener"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}: {wrong:#?}", port.name());
+}
+
+/// Whether the listener reporting to `metrics` comes to hold `want` connections.
+async fn open_connections(metrics: &Metrics, want: u64) -> bool {
+    crate::common::eventually(Duration::from_secs(1), || {
+        metrics.get_active_connections() == want
+    })
+    .await
+}
+
+/// Whether the listener closes `stream` within `wait`, whatever it sends first.
+async fn closed_within(stream: &mut TcpStream, wait: Duration) -> bool {
+    let mut sent = Vec::new();
+    tokio::time::timeout(wait, stream.read_to_end(&mut sent))
+        .await
+        .is_ok()
+}
+
+#[tokio::test]
+async fn grpc_closes_a_peer_that_sends_nothing() {
+    grpc_closes_a_silent_peer(GrpcPort::Vector).await;
+}
+
+#[cfg(feature = "otlp")]
+#[tokio::test]
+async fn otlp_grpc_closes_a_peer_that_sends_nothing() {
+    grpc_closes_a_silent_peer(GrpcPort::Otlp).await;
 }
 
 /// Start a syslog handler on `config` and wait for its UDP listener to bind.

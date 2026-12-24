@@ -1220,10 +1220,10 @@ impl Default for ServerConfig {
     }
 }
 
-/// Connection limits for every TCP listener the receiver owns an accept loop
-/// for: the HTTP listeners (ingest, webhook, Splunk HEC, remote write, OTLP
-/// HTTP), and syslog TCP and TLS, Lumberjack, Fluent Forward and GELF. The two
-/// gRPC listeners (gRPC, OTLP gRPC) take the cap and the HTTP/2 settings.
+/// Connection limits for every TCP listener the receiver accepts on: the HTTP
+/// listeners (ingest, webhook, Splunk HEC, remote write, OTLP HTTP), the gRPC
+/// listeners (gRPC, OTLP gRPC), and syslog TCP and TLS, Lumberjack, Fluent
+/// Forward and GELF. A setting that covers only some of them names them.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ConnectionsConfig {

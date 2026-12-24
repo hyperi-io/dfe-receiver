@@ -353,7 +353,13 @@ mod tests {
             // Long enough for the connection to be accepted and to reach its wait.
             tokio::time::sleep(Duration::from_millis(500)).await;
             shutdown.cancel();
-            let Ok(stopped) = tokio::time::timeout(Duration::from_secs(10), server).await else {
+            // A silent connection has nothing to finish, so it takes none of the drain.
+            let within = if state == "silent" {
+                CONNECTION_DRAIN
+            } else {
+                Duration::from_secs(10)
+            };
+            let Ok(stopped) = tokio::time::timeout(within, server).await else {
                 left.push((name, state));
                 continue;
             };

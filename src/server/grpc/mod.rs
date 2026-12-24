@@ -32,6 +32,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::server::TlsStream;
 use tokio_stream::Stream;
+use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::server::{Connected, TcpConnectInfo, TcpIncoming};
@@ -286,7 +287,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountedConnection<S> {
 /// The filter runs before the slot is taken and before any TLS handshake, so a
 /// barred peer costs one lookup. A socket already reset has no peer to check
 /// and is dropped.
-pub(crate) fn count_connections(
+fn count_connections(
     incoming: TcpIncoming,
     accept: Accept,
     cut: &Cutter,
@@ -308,22 +309,66 @@ pub(crate) fn count_connections(
     })
 }
 
-/// How many handshaken connections wait for tonic to take them.
-const HANDSHAKED_BACKLOG: usize = 1024;
+/// How many opened connections wait for tonic to take them.
+const OPENED_BACKLOG: usize = 1024;
 
-/// `connections` after their TLS handshake on `tls`.
-///
-/// Each handshake runs in its own task, bounded by the handshake timeout, so a
-/// slow client holds up nobody else. A connection is counted open and holds its
-/// place under the listener's cap from before its handshake, and one whose
-/// handshake fails is dropped and counted. Accepting stops once tonic drops
-/// the stream.
-pub(crate) fn handshake_connections(
-    connections: impl Stream<Item = io::Result<CountedConnection<TcpStream>>> + Send + 'static,
+/// The stream of opened connections tonic serves.
+type Opened<S> = ReceiverStream<io::Result<CountedConnection<S>>>;
+
+/// The connections `accept` admits from `incoming`, each once its peer has
+/// sent a first byte.
+pub(crate) fn plain_connections(
+    incoming: TcpIncoming,
+    accept: Accept,
+    cut: &Cutter,
+    shutdown: &CancellationToken,
+) -> Opened<TcpStream> {
+    opened_connections(incoming, accept, cut, shutdown, |connection| {
+        std::future::ready(Some(connection))
+    })
+}
+
+/// [`plain_connections`] after their TLS handshake on `tls`.
+pub(crate) fn tls_connections(
+    incoming: TcpIncoming,
+    accept: Accept,
+    cut: &Cutter,
+    shutdown: &CancellationToken,
     tls: ServerTls,
-    metrics: Arc<Metrics>,
-) -> impl Stream<Item = io::Result<CountedConnection<TlsStream<TcpStream>>>> {
-    let (sender, receiver) = mpsc::channel(HANDSHAKED_BACKLOG);
+) -> Opened<TlsStream<TcpStream>> {
+    let metrics = Arc::clone(&accept.metrics);
+    opened_connections(
+        incoming,
+        accept,
+        cut,
+        shutdown,
+        move |connection| async move { connection.handshake(&tls, &metrics).await },
+    )
+}
+
+/// The connections `accept` admits from `incoming`, each as `secure` returns
+/// it once its peer has sent a first byte.
+///
+/// Each connection opens in its own task, bounded by the first byte timeout
+/// and by `secure`'s own, so a slow client holds up nobody else. It is counted
+/// open and holds its place under the listener's cap from before that task,
+/// and one that does not open is dropped. `shutdown` drops those still
+/// opening, and accepting stops once tonic drops the stream.
+fn opened_connections<S, Secure, Secured>(
+    incoming: TcpIncoming,
+    accept: Accept,
+    cut: &Cutter,
+    shutdown: &CancellationToken,
+    secure: Secure,
+) -> Opened<S>
+where
+    S: Send + 'static,
+    Secure: FnOnce(CountedConnection<TcpStream>) -> Secured + Clone + Send + 'static,
+    Secured: Future<Output = Option<CountedConnection<S>>> + Send + 'static,
+{
+    let connections = count_connections(incoming, accept.clone(), cut);
+    let shutdown = shutdown.clone();
+    let (sender, receiver) = mpsc::channel(OPENED_BACKLOG);
     tokio::spawn(async move {
         let mut connections = std::pin::pin!(connections);
         loop {
@@ -339,18 +384,22 @@ pub(crate) fn handshake_connections(
                     }
                 }
                 Some(Ok(connection)) => {
-                    let (tls, metrics, sender) = (tls.clone(), metrics.clone(), sender.clone());
+                    let (accept, shutdown) = (accept.clone(), shutdown.clone());
+                    let (secure, sender) = (secure.clone(), sender.clone());
                     tokio::spawn(async move {
-                        let secured = connection.handshake(&tls, &metrics).await;
-                        if let Some(secured) = secured {
-                            let _ = sender.send(Ok(secured)).await;
+                        if !accept.first_byte(&connection.stream, &shutdown).await {
+                            return;
+                        }
+                        let opened = shutdown.run_until_cancelled(secure(connection)).await;
+                        if let Some(Some(opened)) = opened {
+                            let _ = sender.send(Ok(opened)).await;
                         }
                     });
                 }
             }
         }
     });
-    tokio_stream::wrappers::ReceiverStream::new(receiver)
+    ReceiverStream::new(receiver)
 }
 
 impl CountedConnection<TcpStream> {
@@ -586,7 +635,7 @@ async fn serve(
         .max_decoding_message_size(config.grpc.max_message_size);
 
     let router = if let Some(auth) = auth_state {
-        let interceptor = grpc_auth_interceptor(auth, metrics.clone(), TRANSPORT);
+        let interceptor = grpc_auth_interceptor(auth, metrics, TRANSPORT);
         builder.add_service(InterceptedService::new(vector_server, interceptor))
     } else {
         builder.add_service(vector_server)
@@ -602,21 +651,16 @@ async fn serve(
     info!(addr = %addr, tls = tls.is_some(), "gRPC server listening");
 
     let cut = Cutter::default();
-    let connections = count_connections(incoming, accept, &cut);
+    let stop = shutdown.clone().cancelled_owned();
     let serving = async {
         match tls {
             Some(tls) => {
-                router
-                    .serve_with_incoming_shutdown(
-                        handshake_connections(connections, tls, metrics),
-                        shutdown.clone().cancelled_owned(),
-                    )
-                    .await
+                let connections = tls_connections(incoming, accept, &cut, &shutdown, tls);
+                router.serve_with_incoming_shutdown(connections, stop).await
             }
             None => {
-                router
-                    .serve_with_incoming_shutdown(connections, shutdown.clone().cancelled_owned())
-                    .await
+                let connections = plain_connections(incoming, accept, &cut, &shutdown);
+                router.serve_with_incoming_shutdown(connections, stop).await
             }
         }
     };
