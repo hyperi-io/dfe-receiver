@@ -43,6 +43,7 @@ use crate::metrics::Metrics;
 use crate::pipeline::{Acks, BatchOutcome, PipelineState};
 use crate::server::auth::{TokenAuth, grpc_auth_interceptor, principal_or_listener};
 use crate::server::content_encoding;
+use crate::server::drain::{Cutter, drain_or_cut};
 use crate::server::grpc::{
     count_connections, count_oversize, count_unsupported_encoding, handshake_connections,
 };
@@ -432,22 +433,26 @@ async fn run_grpc_server(
 
     info!(addr = %addr, mode = ?mode, tls = tls.is_some(), "OTLP gRPC server listening");
 
-    let connections = count_connections(incoming, accept);
-    let served = match tls {
-        Some(tls) => {
-            router
-                .serve_with_incoming_shutdown(
-                    handshake_connections(connections, tls, metrics),
-                    shutdown.cancelled_owned(),
-                )
-                .await
-        }
-        None => {
-            router
-                .serve_with_incoming_shutdown(connections, shutdown.cancelled_owned())
-                .await
+    let cut = Cutter::default();
+    let connections = count_connections(incoming, accept, &cut);
+    let serving = async {
+        match tls {
+            Some(tls) => {
+                router
+                    .serve_with_incoming_shutdown(
+                        handshake_connections(connections, tls, metrics),
+                        shutdown.clone().cancelled_owned(),
+                    )
+                    .await
+            }
+            None => {
+                router
+                    .serve_with_incoming_shutdown(connections, shutdown.clone().cancelled_owned())
+                    .await
+            }
         }
     };
+    let served = drain_or_cut(serving, &shutdown, &cut, TRANSPORT).await;
     served.map_err(|e| Error::Server(format!("OTLP gRPC server error: {e}")))?;
 
     info!("OTLP gRPC server stopped");

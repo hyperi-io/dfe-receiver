@@ -111,7 +111,7 @@ Each listener's answer, and the protocol rule behind it, is in [internals.md](in
 
 A listener with an answer in its protocol holds it until every destination confirmed the request's records: a Kafka delivery report, a gRPC destination's answer, or a dead-letter write the DLQ confirmed. That is `acknowledgements.enabled`, default on, per listener: `server`, `grpc`, `otlp`, `splunk_hec`, `lumberjack`, `fluent`, `webhook`, `prometheus_rw`. Syslog, GELF and flow have no answer to hold.
 
-A held answer waits for the destination and bypasses the buffer, and an enqueue answer is given at once. At shutdown, a request still held 2 s after it started is answered with the retryable refusal. Each HTTP and raw TCP listener gives its connections 3 s to finish, then closes the rest unanswered.
+A held answer waits for the destination and bypasses the buffer, and an enqueue answer is given at once. At shutdown, a request still held 2 s after it started is answered with the retryable refusal. Each HTTP, gRPC and raw TCP listener gives its connections 3 s to finish, then closes the rest unanswered.
 
 ```mermaid
 ---
