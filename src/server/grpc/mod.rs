@@ -257,8 +257,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountedConnection<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.cut
-            .guard(cx, |cx| Pin::new(&mut this.stream).poll_write_vectored(cx, bufs))
+        this.cut.guard(cx, |cx| {
+            Pin::new(&mut this.stream).poll_write_vectored(cx, bufs)
+        })
     }
 
     fn is_write_vectored(&self) -> bool {

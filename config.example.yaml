@@ -187,6 +187,8 @@ otlp:
 lumberjack:
   enabled: false
   bind_address: "0.0.0.0:5044"
+  idle_timeout_ms: 0                  # close a connection quiet this long, 0 keeps it
+  tcp_keepalive_secs: 60              # 0 disables
   acknowledgements:
     enabled: true  # a window's ACK waits for its events to be confirmed
 
@@ -382,6 +384,8 @@ webhook:
 fluent:
   enabled: false
   bind_address: "0.0.0.0:24224"
+  idle_timeout_ms: 0                  # close a connection quiet this long, 0 keeps it
+  tcp_keepalive_secs: 60              # 0 disables
   max_message_size: 33554432  # 32MB
   accept_unauthenticated: false
   acknowledgements:
@@ -407,6 +411,8 @@ fluent:
 gelf:
   enabled: false
   bind_address: "0.0.0.0:12201"
+  idle_timeout_ms: 0                  # close a connection quiet this long, 0 keeps it
+  tcp_keepalive_secs: 60              # 0 disables
   max_message_size: 1048576  # 1MB
   accept_unauthenticated: false
 

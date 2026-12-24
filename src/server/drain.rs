@@ -141,6 +141,7 @@ pub(crate) async fn drain_or_cut<F: Future>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tokio::net::tcp::OwnedWriteHalf;
@@ -182,9 +183,17 @@ mod tests {
         frame
     }
 
-    fn listener(name: &str, pipeline: Arc<PipelineState>) -> (Box<dyn ProtocolHandler>, BoundAddr) {
-        let metrics = Arc::new(Metrics::default());
+    /// The listener `name` asks for: `-idle` closes after 200 ms, `-small`
+    /// takes messages under 40 bytes.
+    fn listener(
+        name: &str,
+        pipeline: Arc<PipelineState>,
+        metrics: Arc<Metrics>,
+    ) -> (Box<dyn ProtocolHandler>, BoundAddr) {
         let any = "127.0.0.1:0".to_string();
+        let (name, variant) = name.split_once('-').unwrap_or((name, ""));
+        let idle_timeout_ms = if variant == "idle" { 200 } else { 0 };
+        let small = variant == "small";
         match name {
             "grpc" => {
                 let config = Config {
@@ -222,6 +231,7 @@ mod tests {
             "gelf" => {
                 let config = GelfConfig {
                     bind_address: any,
+                    idle_timeout_ms,
                     ..GelfConfig::default()
                 };
                 let handler = GelfHandler::new(config, pipeline, metrics);
@@ -231,6 +241,8 @@ mod tests {
             "fluent" => {
                 let config = FluentConfig {
                     bind_address: any,
+                    idle_timeout_ms,
+                    max_message_size: if small { 40 } else { 32 * 1024 * 1024 },
                     ..FluentConfig::default()
                 };
                 let handler = FluentHandler::new(config, pipeline, metrics);
@@ -240,6 +252,7 @@ mod tests {
             _ => {
                 let config = LumberjackConfig {
                     bind_address: any,
+                    idle_timeout_ms,
                     ..LumberjackConfig::default()
                 };
                 let handler = LumberjackHandler::new(config, pipeline, metrics);
@@ -273,6 +286,18 @@ mod tests {
         let mut frame = vec![0, 0x40, 0, 0xfa, 0, 0, 0, 0, 0];
         frame.resize(9 + 0x4000, 0);
         while client.write_all(&frame).await.is_ok() {}
+    }
+
+    /// A stream that never waits on its socket is still ended by the cut.
+    #[test]
+    fn a_stream_that_is_always_ready_is_cut() {
+        let cutter = Cutter::default();
+        let mut cut = cutter.connection();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let ready = |_: &mut Context<'_>| Poll::Ready(Ok(()));
+        assert!(matches!(cut.guard(&mut cx, ready), Poll::Ready(Ok(()))));
+        cutter.cut();
+        assert!(matches!(cut.guard(&mut cx, ready), Poll::Ready(Err(_))));
     }
 
     /// Once a listener has returned from a shutdown, none of its connections is
@@ -309,7 +334,7 @@ mod tests {
                     .await
                     .unwrap(),
             );
-            let (handler, bound) = listener(name, pipeline);
+            let (handler, bound) = listener(name, pipeline, Arc::default());
             let server = tokio::spawn({
                 let shutdown = shutdown.clone();
                 async move { handler.start(shutdown).await }
@@ -351,5 +376,122 @@ mod tests {
             }
         }
         assert_eq!(left, [], "connections still open");
+    }
+
+    /// A listener on a pipeline whose memory guard counts reservations alone,
+    /// `taken` of its million bytes already leased.
+    async fn serving(name: &str, taken: u64) -> (TcpStream, Arc<Metrics>, CancellationToken) {
+        let mut config = Config::default();
+        config.destinations.default = "loader".into();
+        config.loader.transport = "memory".to_string();
+        let guard = MemoryGuard::with_usage_source(
+            MemoryGuardConfig {
+                limit_bytes: 1_000_000,
+                pressure_threshold: 0.8,
+                ..Default::default()
+            },
+            UsageSource::Reservations,
+        );
+        guard.add_bytes(taken);
+        let shutdown = CancellationToken::new();
+        let pipeline = Arc::new(
+            PipelineState::with_governor(
+                SharedConfig::new(config),
+                shutdown.clone(),
+                None,
+                Some(Arc::new(guard)),
+            )
+            .await
+            .unwrap(),
+        );
+        let metrics = Arc::new(Metrics::default());
+        let (handler, bound) = listener(name, pipeline, Arc::clone(&metrics));
+        tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move { handler.start(shutdown).await }
+        });
+        let client = TcpStream::connect(bound.wait().await).await.unwrap();
+        (client, metrics, shutdown)
+    }
+
+    /// What the listener sends until it closes, or `None` if it keeps the
+    /// connection.
+    async fn closed(client: &mut TcpStream) -> Option<Vec<u8>> {
+        let mut answer = Vec::new();
+        let read = client.read_to_end(&mut answer);
+        tokio::time::timeout(Duration::from_secs(2), read)
+            .await
+            .ok()?
+            .ok()?;
+        Some(answer)
+    }
+
+    /// A frame its connection ends part way through is counted as dropped.
+    #[tokio::test]
+    async fn a_cut_frame_is_counted_as_dropped() {
+        let cases: [(&str, &[u8]); 4] = [
+            ("syslog", b"40 <14>cut short"),
+            ("syslog", b"<14>no newline yet"),
+            ("gelf", br#"{"short_message":"no delimiter"}"#),
+            ("fluent", b"\x93\xa3tag"),
+        ];
+        let mut got = Vec::new();
+        for (name, sent) in cases {
+            let (mut client, metrics, _shutdown) = serving(name, 0).await;
+            client.write_all(sent).await.unwrap();
+            client.shutdown().await.unwrap();
+            closed(&mut client).await;
+            got.push(metrics.get_records_dropped());
+        }
+        // The line with no newline is still a record.
+        assert_eq!(got, [1, 0, 1, 1]);
+    }
+
+    /// Whole messages read along with another are not held against the limit.
+    #[tokio::test]
+    async fn pipelined_fluent_messages_each_fit_the_limit() {
+        let (mut client, _metrics, _shutdown) = serving("fluent-small", 0).await;
+        let two = [fluent_chunk(), fluent_chunk()].concat();
+        assert!(two.len() > 40 && fluent_chunk().len() < 40);
+        client.write_all(&two).await.unwrap();
+
+        let mut acks = [0_u8; 16];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut acks))
+            .await
+            .expect("both chunks acknowledged")
+            .unwrap();
+    }
+
+    /// Bytes a connection buffers are held against the memory guard, and one
+    /// that does not fit is closed.
+    #[tokio::test]
+    async fn a_buffer_past_the_memory_limit_closes_its_connection() {
+        let part = [&[0x93_u8, 0xdb, 0, 0, 0x20, 0][..], &[b'a'; 4096]].concat();
+        let mut window = b"2W\0\0\0\x022J\0\0\0\x01\0\0\x10\0".to_vec();
+        window.extend_from_slice(&[b'a'; 4096]);
+        for (name, sent) in [("fluent", part), ("lumberjack", window)] {
+            let (mut client, _metrics, _shutdown) = serving(name, 999_000).await;
+            client.write_all(&sent).await.unwrap();
+            assert!(
+                closed(&mut client).await.is_some(),
+                "{name} kept the buffer"
+            );
+        }
+    }
+
+    /// A connection with nothing more to say is closed after its idle limit.
+    /// The first byte timeout covers one that never spoke.
+    #[tokio::test]
+    async fn a_quiet_connection_is_closed() {
+        let cases = [
+            ("gelf-idle", b"{\"short_message\":\"a\"}\0".to_vec()),
+            ("fluent-idle", fluent_chunk()),
+            ("lumberjack-idle", lumberjack_window()),
+        ];
+        for (name, frame) in cases {
+            let (mut client, _metrics, _shutdown) = serving(name, 0).await;
+            client.write_all(&frame).await.unwrap();
+            assert!(closed(&mut client).await.is_some(), "{name} kept it");
+        }
     }
 }
