@@ -25,8 +25,9 @@ static RESOURCE: Shape = Shape::shared(&[(1, &KEY_VALUE)]);
 static SCOPE: Shape = Shape::shared(&[(3, &KEY_VALUE)]);
 
 static LOG_RECORD: Shape = Shape::record(&[(5, &ANY_VALUE), (6, &KEY_VALUE)]);
-static SCOPE_LOGS: Shape = Shape::of(&[(1, &SCOPE), (2, &LOG_RECORD)]);
-static RESOURCE_LOGS: Shape = Shape::of(&[(1, &RESOURCE), (2, &SCOPE_LOGS)]);
+// Each level's schema URL is copied into every log row.
+static SCOPE_LOGS: Shape = Shape::copying(&[(1, &SCOPE), (2, &LOG_RECORD)]);
+static RESOURCE_LOGS: Shape = Shape::copying(&[(1, &RESOURCE), (2, &SCOPE_LOGS)]);
 static LOGS: Shape = Shape::of(&[(1, &RESOURCE_LOGS)]);
 
 static SPAN_EVENT: Shape = Shape::of(&[(3, &KEY_VALUE)]);
@@ -157,14 +158,29 @@ mod tests {
         );
         // One 1 MiB resource attribute over 100 records is 100 MiB of copies.
         let resource = field(1, &field(1, &vec![b'x'; 1 << 20]));
-        let shared = field(1, &[resource, field(2, &empties(2, 100))].concat());
+        let records = field(2, &empties(2, 100));
+        let shared = field(1, &[resource, records.clone()].concat());
         const { assert!(100 << 20 > MAX_COPIED_BYTES) };
-        // One 1 MiB schema URL over 100 data points, at either level above them.
+        // One 1 MiB schema URL over 100 records, at either level above them.
         let url = field(3, &vec![b'x'; 1 << 20]);
         let gauges = field(2, &field(5, &empties(1, 100)));
         let resource_url = field(1, &[url.clone(), field(2, &gauges)].concat());
-        let scope_url = field(1, &field(2, &[url, gauges].concat()));
-        let cases: [(&str, Vec<u8>, Admit, Option<&str>); 10] = [
+        let scope_url = field(1, &field(2, &[url.clone(), gauges].concat()));
+        let logs_resource_url = field(1, &[url.clone(), records].concat());
+        let logs_scope_url = field(1, &field(2, &[url, empties(2, 100)].concat()));
+        let cases: [(&str, Vec<u8>, Admit, Option<&str>); 12] = [
+            (
+                "a logs resource schema url copied past the cap",
+                logs_resource_url,
+                logs_admit,
+                Some("shared bytes"),
+            ),
+            (
+                "a logs scope schema url copied past the cap",
+                logs_scope_url,
+                logs_admit,
+                Some("shared bytes"),
+            ),
             (
                 "a resource schema url copied past the cap",
                 resource_url,

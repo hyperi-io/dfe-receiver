@@ -58,6 +58,12 @@ The pipeline refuses JSON nested past 64 levels, and `arrays: always` makes each
 
 `syslog.message_xml: true` (default `false`) adds a message that begins with `<` as one JSON document in `message_xml`, beside `message`. It is never split and a SOAP envelope is left whole. A message the reader refuses is counted on `receiver_parse_failures_total{transport="syslog"}` and lands without the field.
 
+## OTLP log records
+
+In `hyperdx` mode an OTLP log record is one row of the `otel_logs` table, with the columns and values the OpenTelemetry Collector's ClickHouse exporter writes. scalo's `log_rows` makes it. The one departure is `SeverityText`: the exporter leaves it empty when the sender did, and the receiver names it from `SeverityNumber` (`TRACE` to `FATAL`). A record with no event time takes its observed time as `Timestamp`, and `ObservedTimestamp` isn't sent because the table has no such column.
+
+In `generic` mode it is a JSON envelope with both times, the body as native JSON, and bytes as hex.
+
 ## Vector and OTLP metric records
 
 The gRPC listener speaks Vector's sink protocol. A Vector metric becomes a record with `_vector_type: "metric"`, its name, namespace, kind, tags (`tags_v2` where sent, a multi-valued tag as an array) and `interval_ms`, and its value under its kind: `counter`, `gauge`, `set`, `distribution`, `aggregated_histogram`, `aggregated_summary` or `sketch`. One with no value is refused with `INVALID_ARGUMENT`.

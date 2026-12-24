@@ -106,6 +106,8 @@ tonic = { version = "0.14.11", features = ["tls-aws-lc"] }
 tonic-prost = "0.14.11"
 prost = "0.14.6"
 prost-types = "0.14.6"
+# The OTLP log messages scalo's `log_rows` reads, on the line scalo locks.
+opentelemetry-proto = { version = ">=0.33.1, <0.34", default-features = false, features = ["gen-tonic-messages", "logs"], optional = true }
 
 tokio-rustls = "0.26.6"
 
@@ -196,7 +198,7 @@ bench-harness = { git = "https://github.com/hyperi-io/bench-harness-rs", rev = "
 
 [features]
 default = ["otlp"]
-otlp = []
+otlp = ["dep:opentelemetry-proto", "scalo/transport-otlp"]
 jemalloc = ["dep:tikv-jemallocator"]
 # PGO workload driver (scripts/pgo-workload.sh). It sends OTLP logs, so it needs otlp.
 pgo-driver = ["dep:reqwest", "dep:snap", "otlp"]
@@ -251,13 +253,13 @@ harness = false
 name = "instr"
 path = "benches/instr/main.rs"
 harness = false
-required-features = ["jemalloc", "bench-internals"]
+required-features = ["jemalloc", "bench-internals", "otlp"]
 
 # The instr bench's committed digests against its fixtures. Linux only, like the harness.
 [[test]]
 name = "instr_digests"
 path = "tests/instr_digests.rs"
-required-features = ["bench-internals"]
+required-features = ["bench-internals", "otlp"]
 
 [[bin]]
 name = "pgo-driver"

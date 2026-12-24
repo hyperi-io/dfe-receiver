@@ -24,3 +24,5 @@ mod w1;
 mod w2;
 #[path = "../benches/instr/w3.rs"]
 mod w3;
+#[path = "../benches/instr/w4.rs"]
+mod w4;
