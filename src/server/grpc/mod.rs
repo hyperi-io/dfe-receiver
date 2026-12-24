@@ -43,6 +43,7 @@ use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::pipeline::{Acks, BatchOutcome, PipelineState};
 use crate::server::auth::{AuthState, grpc_auth_interceptor, principal_or_listener};
+use crate::server::drain::{Cut, drain_or_cut};
 use crate::server::http::{Accept, Admitted, ConnectionLimits, create_auth_state};
 use crate::server::tls::{Handshake, grpc_options, handshake, load_server_tls};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
@@ -215,6 +216,7 @@ fn push_answer(
 pub(crate) struct CountedConnection<S> {
     stream: S,
     info: TcpConnectInfo,
+    cut: Cut,
     _admitted: Admitted,
 }
 
@@ -232,7 +234,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountedConnection<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+        let this = self.get_mut();
+        this.cut.check(cx)?;
+        Pin::new(&mut this.stream).poll_read(cx, buf)
     }
 }
 
@@ -242,7 +246,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountedConnection<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+        let this = self.get_mut();
+        this.cut.check(cx)?;
+        Pin::new(&mut this.stream).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -250,7 +256,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountedConnection<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        this.cut.check(cx)?;
+        Pin::new(&mut this.stream).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -258,11 +266,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountedConnection<S> {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+        let this = self.get_mut();
+        this.cut.check(cx)?;
+        Pin::new(&mut this.stream).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+        let this = self.get_mut();
+        this.cut.check(cx)?;
+        Pin::new(&mut this.stream).poll_shutdown(cx)
     }
 }
 
@@ -276,7 +288,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountedConnection<S> {
 pub(crate) fn count_connections(
     incoming: TcpIncoming,
     accept: Accept,
-) -> impl Stream<Item = io::Result<CountedConnection<TcpStream>>> {
+    cut: &CancellationToken,
+) -> impl Stream<Item = io::Result<CountedConnection<TcpStream>>> + use<> {
+    let cut = cut.clone();
     tokio_stream::StreamExt::filter_map(incoming, move |conn| {
         let stream = match conn {
             Ok(stream) => stream,
@@ -287,6 +301,7 @@ pub(crate) fn count_connections(
         Some(Ok(CountedConnection {
             stream,
             info,
+            cut: Cut::new(&cut),
             _admitted: admitted,
         }))
     })
@@ -348,6 +363,7 @@ impl CountedConnection<TcpStream> {
         let Self {
             stream,
             info,
+            cut,
             _admitted: admitted,
         } = self;
         let peer = info.remote_addr()?;
@@ -355,6 +371,7 @@ impl CountedConnection<TcpStream> {
         Some(CountedConnection {
             stream,
             info,
+            cut,
             _admitted: admitted,
         })
     }
@@ -583,22 +600,26 @@ async fn serve(
 
     info!(addr = %addr, tls = tls.is_some(), "gRPC server listening");
 
-    let connections = count_connections(incoming, accept);
-    let served = match tls {
-        Some(tls) => {
-            router
-                .serve_with_incoming_shutdown(
-                    handshake_connections(connections, tls, metrics),
-                    shutdown.cancelled_owned(),
-                )
-                .await
-        }
-        None => {
-            router
-                .serve_with_incoming_shutdown(connections, shutdown.cancelled_owned())
-                .await
+    let cut = CancellationToken::new();
+    let connections = count_connections(incoming, accept, &cut);
+    let serving = async {
+        match tls {
+            Some(tls) => {
+                router
+                    .serve_with_incoming_shutdown(
+                        handshake_connections(connections, tls, metrics),
+                        shutdown.clone().cancelled_owned(),
+                    )
+                    .await
+            }
+            None => {
+                router
+                    .serve_with_incoming_shutdown(connections, shutdown.clone().cancelled_owned())
+                    .await
+            }
         }
     };
+    let served = drain_or_cut(serving, &shutdown, &cut, "grpc").await;
     served.map_err(|e| Error::Server(format!("gRPC server error: {e}")))?;
 
     info!("gRPC server stopped");
