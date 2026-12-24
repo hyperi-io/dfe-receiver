@@ -1,6 +1,6 @@
 // Project:   dfe-receiver
 // File:      src/server/otlp/convert_metric_detail_tests.rs
-// Purpose:   OTLP exponential-histogram buckets and exemplars reach the record
+// Purpose:   OTLP metric detail reaches the record, under the metric tables' names
 // Language:  Rust
 //
 // License:   BUSL-1.1
@@ -11,9 +11,10 @@ use serde_json::{Value, json};
 use super::convert::{OtlpMode, convert_metrics};
 use super::pb;
 use super::pb::metrics::v1::{
-    Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram,
-    HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
-    exponential_histogram_data_point::Buckets, metric::Data, number_data_point,
+    AggregationTemporality, Exemplar, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge,
+    Histogram, HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
+    Summary, SummaryDataPoint, exponential_histogram_data_point::Buckets, metric::Data,
+    number_data_point, summary_data_point::ValueAtQuantile,
 };
 
 const NOW: u64 = 1_771_459_200_000_000_000;
@@ -188,5 +189,141 @@ fn every_kind_of_data_point_keeps_its_exemplars() {
             json!(["2026-02-19 00:00:00.500000000"]),
             "{kind}"
         );
+    }
+}
+
+/// Every column of the metric tables, for each kind of metric, in the record.
+#[test]
+fn every_kind_of_metric_fills_its_table_columns() {
+    let text = |v: &str| pb::common::v1::KeyValue {
+        key: v.to_string(),
+        value: Some(pb::common::v1::AnyValue {
+            value: Some(pb::common::v1::any_value::Value::StringValue(v.into())),
+        }),
+    };
+    let start = NOW - 60_000_000_000;
+    let number = NumberDataPoint {
+        start_time_unix_nano: start,
+        time_unix_nano: NOW,
+        flags: 1,
+        ..NumberDataPoint::default()
+    };
+    let histogram = HistogramDataPoint {
+        start_time_unix_nano: start,
+        time_unix_nano: NOW,
+        flags: 1,
+        ..HistogramDataPoint::default()
+    };
+    let exponential = ExponentialHistogramDataPoint {
+        start_time_unix_nano: start,
+        time_unix_nano: NOW,
+        flags: 1,
+        ..ExponentialHistogramDataPoint::default()
+    };
+    let summary = SummaryDataPoint {
+        start_time_unix_nano: start,
+        time_unix_nano: NOW,
+        flags: 1,
+        quantile_values: vec![ValueAtQuantile {
+            quantile: 0.5,
+            value: 2.0,
+        }],
+        ..SummaryDataPoint::default()
+    };
+    let delta = AggregationTemporality::Delta as i32;
+    let cumulative = AggregationTemporality::Cumulative as i32;
+    assert_eq!((delta, cumulative), (1, 2), "the OTLP wire values");
+
+    let cases = [
+        (
+            Data::Gauge(Gauge {
+                data_points: vec![number.clone()],
+            }),
+            json!({}),
+        ),
+        (
+            Data::Sum(Sum {
+                data_points: vec![number],
+                aggregation_temporality: delta,
+                is_monotonic: true,
+            }),
+            json!({"AggregationTemporality": 1, "IsMonotonic": true}),
+        ),
+        (
+            Data::Histogram(Histogram {
+                data_points: vec![histogram],
+                aggregation_temporality: cumulative,
+            }),
+            json!({"AggregationTemporality": 2}),
+        ),
+        (
+            Data::ExponentialHistogram(ExponentialHistogram {
+                data_points: vec![exponential],
+                aggregation_temporality: delta,
+            }),
+            json!({"AggregationTemporality": 1}),
+        ),
+        (
+            Data::Summary(Summary {
+                data_points: vec![summary],
+            }),
+            json!({"ValueAtQuantiles.Quantile": [0.5], "ValueAtQuantiles.Value": [2.0]}),
+        ),
+    ];
+
+    for (data, own) in cases {
+        let request = pb::collector::metrics::v1::ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(pb::resource::v1::Resource {
+                    attributes: vec![text("service.name")],
+                    ..Default::default()
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    scope: Some(pb::common::v1::InstrumentationScope {
+                        name: "meter".to_string(),
+                        version: "1.2".to_string(),
+                        attributes: vec![text("team")],
+                        dropped_attributes_count: 3,
+                        ..Default::default()
+                    }),
+                    metrics: vec![Metric {
+                        name: "latency".to_string(),
+                        description: "time taken".to_string(),
+                        unit: "s".to_string(),
+                        data: Some(data),
+                        ..Metric::default()
+                    }],
+                    schema_url: "https://scope.example".to_string(),
+                }],
+                schema_url: "https://resource.example".to_string(),
+            }],
+        };
+        let records = convert_metrics(&request, OtlpMode::HyperDx).expect("converts");
+        let record: Value = serde_json::from_slice(&records[0]).expect("JSON");
+
+        let mut expected = json!({
+            "ServiceName": "service.name",
+            "ResourceSchemaUrl": "https://resource.example",
+            "ScopeName": "meter",
+            "ScopeVersion": "1.2",
+            "ScopeAttributes": {"team": "team"},
+            "ScopeDroppedAttrCount": 3,
+            "ScopeSchemaUrl": "https://scope.example",
+            "MetricName": "latency",
+            "MetricDescription": "time taken",
+            "MetricUnit": "s",
+            "StartTimeUnix": "2026-02-18 23:59:00.000000000",
+            "TimeUnix": "2026-02-19 00:00:00.000000000",
+            "Flags": 1,
+        });
+        let kind = record["_otel_metric_type"].clone();
+        for (column, value) in expected
+            .as_object_mut()
+            .into_iter()
+            .chain(own.clone().as_object_mut())
+            .flatten()
+        {
+            assert_eq!(&record[column.as_str()], value, "{kind}: {column}");
+        }
     }
 }

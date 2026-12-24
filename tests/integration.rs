@@ -75,6 +75,9 @@ mod original_event;
 mod otel_collector;
 #[path = "integration/otlp.rs"]
 mod otlp;
+#[cfg(feature = "otlp")]
+#[path = "integration/otlp_metric_tables.rs"]
+mod otlp_metric_tables;
 #[path = "integration/prometheus_rw.rs"]
 mod prometheus_rw;
 #[path = "integration/protocol_kafka_roundtrip.rs"]
