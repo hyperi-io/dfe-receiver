@@ -2618,8 +2618,12 @@ impl Orchestrator {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::metrics::testing::CounterTotals;
+    use crate::tenancy::Principal;
+
     /// The hold runs from shutdown, so a batch arriving late in it gets only
-    /// what is left, inside the HTTP listeners' drain.
+    /// what is left, inside the listeners' drain.
     #[tokio::test(start_paused = true)]
     async fn a_batch_arriving_late_in_a_shutdown_gets_what_is_left_of_the_hold() {
         let mut config = Config::default();
@@ -2646,10 +2650,6 @@ mod tests {
         let waited = arrived.elapsed();
         assert!(waited < Duration::from_millis(1100), "held {waited:?}");
     }
-
-    use super::*;
-    use crate::metrics::testing::CounterTotals;
-    use crate::tenancy::Principal;
 
     fn test_config() -> Config {
         let mut config = Config::default();

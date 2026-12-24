@@ -37,6 +37,7 @@ use super::{TRANSPORT, decode_lossy, listener_ingest};
 use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::{Acks, PipelineState};
+use crate::server::drain::Connections;
 use crate::server::frame_clock::{Clocked, Framing};
 use crate::server::hold::{Held, hold};
 use crate::server::http::{Accept, ConnectionLimits};
@@ -95,6 +96,7 @@ impl TcpListenerTask {
             limits: ConnectionLimits::new(&self.pipeline.config().server.connections),
         };
 
+        let connections = Connections::default();
         loop {
             let (stream, peer_addr) = tokio::select! {
                 () = shutdown.cancelled() => break,
@@ -127,17 +129,18 @@ impl TcpListenerTask {
             };
             let accept = accept.clone();
             let tls = self.tls.clone();
-            tokio::spawn(async move {
+            let stopping = shutdown.clone();
+            connections.spawn(async move {
                 let _open = open;
-                if !accept.first_byte(&stream).await {
+                if !accept.first_byte(&stream, &stopping).await {
                     return;
                 }
                 let Some(tls) = tls else {
                     reader.read(accept.clock(stream)).await;
                     return;
                 };
-                let Some(tls_stream) = handshake(&tls, stream, peer_addr, &reader.metrics).await
-                else {
+                let secured = handshake(&tls, stream, peer_addr, &reader.metrics);
+                let Some(Some(tls_stream)) = stopping.run_until_cancelled(secured).await else {
                     return;
                 };
                 reader.read(accept.clock(tls_stream)).await;
@@ -145,6 +148,8 @@ impl TcpListenerTask {
         }
 
         info!("Syslog {label} listener stopping");
+        drop(listener);
+        connections.drain(TRANSPORT).await;
         Ok(())
     }
 }

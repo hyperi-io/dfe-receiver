@@ -17,6 +17,7 @@ pub mod autoparse;
 pub mod budget;
 pub mod client_ip;
 pub mod content_encoding;
+mod drain;
 pub mod flow;
 pub mod fluent;
 mod frame_clock;
