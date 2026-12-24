@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
+use scalo::grippo::json::{Edit, KeyError};
 use scalo::rules::{
     Batch, Clamp, CompileOptions, FieldPath, FieldSource, JsonPayload, Lookup, Outcome, RuleConfig,
     RuleSet, SetAction, TargetId,
@@ -156,21 +157,21 @@ pub fn strip_org_id(payload: Bytes) -> Result<Bytes> {
     {
         return Ok(payload);
     }
-    let mut value = serde_json::from_slice::<serde_json::Value>(&payload).map_err(|e| {
+    let failed = |e: KeyError| {
         Error::Validation(format!(
             "record carries an _org_id that cannot be removed: {e}"
         ))
-    })?;
-    let Some(object) = value.as_object_mut() else {
-        return Err(Error::Validation(crate::validation::NOT_AN_OBJECT.into()));
     };
-    if object.remove(ORG_FIELD).is_none() {
-        return Ok(payload);
+    let stripped = header::splice(&payload, &[Edit::strip(ORG_FIELD)]).map_err(|e| match e {
+        KeyError::NotAnObject(_) => Error::Validation(crate::validation::NOT_AN_OBJECT.into()),
+        e => failed(e),
+    })?;
+    // The key was spelled in a value or nested, so nothing was written.
+    if stripped.len() == payload.len() {
+        return Ok(stripped);
     }
     metrics::counter!("receiver_source_org_id_stripped_total").increment(1);
-    serde_json::to_vec(&value)
-        .map(Bytes::from)
-        .map_err(|e| Error::Validation(format!("record cannot be rewritten: {e}")))
+    Ok(stripped)
 }
 
 /// The rule set `config` routes by.
@@ -1005,16 +1006,20 @@ mod tests {
     fn every_spelling_of_a_sender_receive_time_leaves_one_receivers_own() {
         let r = router(&Config::default());
         for (record, parked) in [
-            (r#"{"_timestamp_received":5,"a":1}"#, ("_original", 5)),
+            (
+                r#"{"_timestamp_received":5,"a":1}"#,
+                &[("_original", 5)][..],
+            ),
             (
                 r#"{"_timestamp_received":5,"_timestamp_received_original":3}"#,
-                ("_original_2", 5),
+                &[("_original", 3), ("_original_2", 5)],
             ),
+            // Sent twice, both of the sender's values are kept.
             (
                 r#"{"_timestamp_received":5,"_timestamp_received":6}"#,
-                ("_original", 6),
+                &[("_original", 5), ("_original_2", 6)],
             ),
-            ("{\"\\u005ftimestamp_received\":5}", ("_original", 5)),
+            ("{\"\\u005ftimestamp_received\":5}", &[("_original", 5)]),
         ] {
             let mut tally = r.tally();
             let routed = r
@@ -1027,8 +1032,10 @@ mod tests {
                 .collect();
             assert_eq!(held, [NOW as u64], "{record}");
             let value: serde_json::Value = serde_json::from_slice(&routed.payload).unwrap();
-            let (suffix, sent) = parked;
-            assert_eq!(value[format!("{RECEIVED_FIELD}{suffix}")], sent, "{record}");
+            for (suffix, sent) in parked {
+                let kept = &value[format!("{RECEIVED_FIELD}{suffix}")];
+                assert_eq!(kept, sent, "{record}");
+            }
         }
 
         // The common relayed record is swapped in its bytes, not parsed.
@@ -1843,6 +1850,32 @@ mod tests {
                 matches!(refused, Err(Error::Validation(_))),
                 "{record} was passed on: {refused:?}"
             );
+        }
+    }
+
+    /// The strip leaves every other member's bytes, and reads as the parse it
+    /// replaced did wherever that parse could hold the value.
+    #[test]
+    fn test_strip_org_id_keeps_every_other_member_as_written() {
+        for (record, want) in [
+            (
+                r#"{"n":18446744073709551616123,"_org_id":"a"}"#,
+                r#"{"n":18446744073709551616123}"#,
+            ),
+            (r#"{"_org\u005fid":"a","k\u0065y":1}"#, r#"{"k\u0065y":1}"#),
+            (r#"{"_org_id":"a","x":1,"_org_id":"b"}"#, r#"{"x":1}"#),
+            (
+                r#"{"a":{"_org_id":"in"},"_org_id":"out"}"#,
+                r#"{"a":{"_org_id":"in"}}"#,
+            ),
+        ] {
+            let stripped = strip_org_id(Bytes::from(record)).unwrap();
+            assert_eq!(std::str::from_utf8(&stripped).unwrap(), want, "{record}");
+
+            let mut parsed: serde_json::Value = serde_json::from_str(record).unwrap();
+            parsed.as_object_mut().unwrap().remove(ORG_FIELD);
+            let ours: serde_json::Value = serde_json::from_slice(&stripped).unwrap();
+            assert_eq!(ours, parsed, "{record}");
         }
     }
 

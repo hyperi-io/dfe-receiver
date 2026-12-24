@@ -18,7 +18,7 @@
 //! keys.
 
 use bytes::Bytes;
-use serde_json::{Map, Value};
+use scalo::grippo::json::{Edit, KeyError, KeyIndex, Kind, Members, Park, Spliced, Text};
 
 /// The tag a sender sets to keep `event.original` and `log.original`.
 pub const PRESERVE_TAG: &str = "preserve_original_event";
@@ -37,20 +37,80 @@ fn names_original(raw: &[u8]) -> bool {
 }
 
 /// Whether the record asks to keep the copy.
-fn preserves(record: &Map<String, Value>) -> bool {
-    match record.get("tags") {
-        Some(Value::Array(tags)) => tags.iter().any(|tag| tag.as_str() == Some(PRESERVE_TAG)),
-        Some(Value::String(tag)) => tag == PRESERVE_TAG,
-        _ => false,
+fn preserves(record: &Members<'_, '_>) -> bool {
+    let Some(tags) = record.last("tags").and_then(|tags| tags.value()) else {
+        return false;
+    };
+    if let Some(tag) = tags.to_str() {
+        return tag == PRESERVE_TAG;
     }
+    sonic_rs::from_str::<Vec<sonic_rs::Value>>(tags.text()).is_ok_and(|tags| {
+        tags.iter()
+            .any(|tag| sonic_rs::JsonValueTrait::as_str(tag) == Some(PRESERVE_TAG))
+    })
 }
 
 /// Whether the record keeps text in `message`, so the copy is a second one.
-fn has_message(record: &Map<String, Value>) -> bool {
+fn has_message(record: &Members<'_, '_>) -> bool {
     record
-        .get("message")
-        .and_then(Value::as_str)
+        .last("message")
+        .and_then(|message| message.value())
+        .and_then(scalo::grippo::json::Raw::to_str)
         .is_some_and(|message| !message.is_empty())
+}
+
+/// The object `parent` without its `original`: `None` where it holds no copy
+/// to drop, and an empty string where that leaves it empty.
+fn without_original(parent: &str) -> Result<Option<String>, KeyError> {
+    let mut index = KeyIndex::new();
+    let mut fields = index.read(parent.as_bytes())?;
+    // Logstash sends the copy as a string or, from some pipelines, an
+    // array of them. Only an object is a field of the sender's own.
+    if fields.last(KEY).is_none_or(|copy| copy.kind() == Kind::Map) {
+        return Ok(None);
+    }
+    if fields.count(KEY) == fields.len() {
+        return Ok(Some(String::new()));
+    }
+    let mut out = Vec::new();
+    let spliced = fields.splice(&[Edit::strip(KEY)], &mut out)?;
+    Ok(Some(String::from_utf8_lossy(spliced.bytes()).into_owned()))
+}
+
+/// The record without the copies under [`PARENTS`], `None` where it keeps them.
+fn without_copies(payload: &[u8]) -> Result<Option<Vec<u8>>, KeyError> {
+    let mut index = KeyIndex::new();
+    let mut record = index.read(payload)?;
+    if !has_message(&record) || preserves(&record) {
+        return Ok(None);
+    }
+    record.check()?;
+    let mut parents = Vec::new();
+    for parent in PARENTS {
+        let Some(value) = record
+            .last(parent)
+            .and_then(|member| member.value())
+            .filter(|value| value.kind() == Kind::Map)
+        else {
+            continue;
+        };
+        if let Some(fields) = without_original(value.text())? {
+            parents.push((parent, fields));
+        }
+    }
+    let mut edits = Vec::with_capacity(parents.len());
+    for (parent, fields) in &parents {
+        edits.push(if fields.is_empty() {
+            Edit::strip(parent)
+        } else {
+            Edit::set(parent, Text::json(fields)?, Park::Never)
+        });
+    }
+    let mut out = Vec::new();
+    Ok(match record.splice(&edits, &mut out)? {
+        Spliced::Unchanged(_) => None,
+        Spliced::Written(_) => Some(out),
+    })
 }
 
 /// Remove `event.original` and `log.original` from a record that also carries
@@ -58,52 +118,27 @@ fn has_message(record: &Map<String, Value>) -> bool {
 ///
 /// A parent object left empty goes too. A record that holds neither key, the
 /// common case, is returned untouched after one pass over its bytes, and so is
-/// one the rules above keep or that does not parse.
+/// one the rules above keep or that does not parse. Every member kept keeps its
+/// bytes.
 #[must_use]
 pub fn strip_original(payload: Bytes) -> Bytes {
     if !names_original(&payload) {
         return payload;
     }
-    let Ok(mut value) = serde_json::from_slice::<Value>(&payload) else {
-        return payload;
-    };
-    let Some(record) = value.as_object_mut() else {
-        return payload;
-    };
-    if !has_message(record) || preserves(record) {
-        return payload;
-    }
-    let mut stripped = false;
-    for parent in PARENTS {
-        let Some(Value::Object(fields)) = record.get_mut(parent) else {
-            continue;
-        };
-        // Logstash sends the copy as a string or, from some pipelines, an
-        // array of them. Only an object is a field of the sender's own.
-        if matches!(fields.get(KEY), None | Some(Value::Object(_))) {
-            continue;
-        }
-        fields.remove(KEY);
-        stripped = true;
-        if fields.is_empty() {
-            record.remove(parent);
-        }
-    }
-    if !stripped {
-        return payload;
-    }
-    match serde_json::to_vec(&value) {
-        Ok(rewritten) => {
+    match without_copies(&payload) {
+        Ok(Some(rewritten)) => {
             metrics::counter!("receiver_original_stripped_total").increment(1);
             Bytes::from(rewritten)
         }
-        Err(_) => payload,
+        Ok(None) | Err(_) => payload,
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
     use crate::metrics::testing::CounterTotals;
 
@@ -217,6 +252,33 @@ mod tests {
         ] {
             let payload = Bytes::copy_from_slice(record);
             assert_eq!(strip_original(payload.clone()), payload);
+        }
+    }
+
+    /// Dropping the copy leaves every other member's bytes, in a parent as at
+    /// the top.
+    #[test]
+    fn dropping_the_copy_leaves_every_other_member_as_written() {
+        for (record, want) in [
+            (
+                r#"{"message":"m","n":18446744073709551616123,"event":{"original":"o","k":1.50}}"#,
+                r#"{"message":"m","n":18446744073709551616123,"event":{"k":1.50}}"#,
+            ),
+            (
+                r#"{"mess\u0061ge":"m","log":{"original":"o"}}"#,
+                r#"{"mess\u0061ge":"m"}"#,
+            ),
+            (
+                r#"{"message":"m","event":{"original":"a"},"event":{"original":"b","k":1}}"#,
+                r#"{"message":"m","event":{"k":1}}"#,
+            ),
+            (
+                r#"{"message":"m","x":{"event":{"original":"o"}}}"#,
+                r#"{"message":"m","x":{"event":{"original":"o"}}}"#,
+            ),
+        ] {
+            let out = strip_original(Bytes::from(record));
+            assert_eq!(std::str::from_utf8(&out).unwrap(), want, "{record}");
         }
     }
 }
