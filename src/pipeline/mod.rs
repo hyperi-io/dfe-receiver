@@ -697,6 +697,7 @@ impl PipelineState {
         metrics: Option<Arc<Metrics>>,
     ) -> Result<Self> {
         let config = shared_config.get();
+        config.health.apply();
         let validator = Validator::new(config.validation.clone());
         // The built-in `loader` is compiled into a declared destination here, so
         // the router and the sink set below both see one kind of destination.
@@ -890,6 +891,38 @@ impl PipelineState {
 
         // Not ready under high pressure (originator brake source of truth).
         serving && !self.under_pressure()
+    }
+
+    /// What `/readyz` on the metrics port adds to the health registry:
+    /// [`probe_ready`](Self::probe_ready), and some destination can still take
+    /// a record.
+    pub fn takes_records(&self) -> bool {
+        self.probe_ready() && !self.every_destination_full()
+    }
+
+    /// Whether every destination is buffered and full. One with no buffer
+    /// refuses per request, so it counts as able to take.
+    fn every_destination_full(&self) -> bool {
+        let bus_full = self
+            .kafka
+            .as_ref()
+            .and_then(|kafka| kafka.queued.as_deref())
+            .is_some_and(SinkBackend::is_full);
+        let routes = self.routes();
+        let named = routes
+            .destinations
+            .values()
+            .map(|destination| match &destination.sink {
+                DestinationSink::Grpc(delivery) => {
+                    delivery.queued.as_deref().is_some_and(SinkBackend::is_full)
+                }
+                DestinationSink::Bus { .. } => bus_full,
+                DestinationSink::Discard => false,
+            });
+        // A webhook caller writes to the bus by topic, whatever the routes name.
+        let webhook = self.shared_config.get().webhook.enabled && self.kafka.is_some();
+        let mut full = named.chain(webhook.then_some(bus_full)).peekable();
+        full.peek().is_some() && full.all(|full| full)
     }
 
     /// Declare the listeners [`probe_ready`](Self::probe_ready) waits on:
@@ -4509,6 +4542,145 @@ mod tests {
         state.update_metrics(&metrics).await;
 
         assert_eq!(metrics.scaling_component("spill"), Some(2.0));
+    }
+
+    /// Whether `/readyz` on the metrics port would answer 200: the app's check
+    /// and every component the health registry holds.
+    fn readyz(state: &PipelineState) -> bool {
+        state.takes_records() && scalo::health::HealthRegistry::is_ready()
+    }
+
+    /// An at-enqueue pipeline whose one gRPC destination is down, after enough
+    /// batches to open its breaker.
+    async fn with_destination_down(mut config: Config) -> PipelineState {
+        grpc_destinations(&mut config, &["alpha"]);
+        config.server.acknowledgements = AcknowledgementsConfig::new(false);
+        let state = test_state_with(config).await;
+        state.watch_listeners(Vec::new());
+        for _ in 0..10 {
+            let _ = state
+                .process_batch(&[Bytes::from(r#"{"a":1}"#)], &http())
+                .await;
+        }
+        state
+    }
+
+    /// An open breaker does not take the pod out of its Service while its
+    /// buffer or spool takes records, and does with the default turned off.
+    #[tokio::test]
+    async fn an_open_breaker_fails_readiness_only_when_an_operator_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        for (case, spool, report_only, ready) in [
+            ("memory", false, true, true),
+            ("spool", true, true, true),
+            ("memory, default off", false, false, false),
+        ] {
+            let mut config = test_config();
+            if spool {
+                spill_to(&mut config, dir.path());
+            }
+            if !report_only {
+                config.health.report_only.clear();
+            }
+            let state = Box::pin(with_destination_down(config)).await;
+
+            let open = scalo::health::HealthRegistry::components()
+                .iter()
+                .any(|(name, status)| {
+                    name == "circuit_breaker" && *status == scalo::health::HealthStatus::Unhealthy
+                });
+            assert!(open, "{case}: the breaker never opened");
+            assert_eq!(readyz(&state), ready, "{case}");
+        }
+    }
+
+    /// A buffer or spool with no room takes the pod out of its Service.
+    #[tokio::test]
+    async fn a_full_buffer_or_spool_fails_readiness() {
+        use std::fmt::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (case, spool) in [("memory", false), ("spool", true)] {
+            let mut config = test_config();
+            config.buffer.memory_limit = 64 * 1024;
+            if spool {
+                spill_to(&mut config, dir.path());
+                config.buffer.spillover.max_spool_bytes = Some(64 * 1024);
+            }
+            let state = Box::pin(with_destination_down(config)).await;
+            assert!(readyz(&state), "{case}: not ready before it filled");
+
+            // Digits from a mixing sequence, so the spool's compression can't shrink them.
+            let mut pad = String::new();
+            for i in 1..=512_u64 {
+                let mixed = i.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+                write!(pad, "{mixed:016x}").unwrap();
+            }
+            let record = Bytes::from(format!(r#"{{"pad":"{pad}"}}"#));
+            let mut refused = false;
+            for _ in 0..200 {
+                let outcome = state
+                    .process_batch(std::slice::from_ref(&record), &http())
+                    .await;
+                if outcome.unavailable.is_some() {
+                    refused = true;
+                    break;
+                }
+            }
+            assert!(refused, "{case}: never filled");
+            assert!(!readyz(&state), "{case}: full and still ready");
+        }
+    }
+
+    /// A full buffer for one destination leaves the pod in its Service while
+    /// another still takes records.
+    #[tokio::test]
+    async fn one_full_destination_of_two_keeps_the_pod_ready() {
+        use scalo::rules::{MatchConfig, RuleConfig, SetAction};
+
+        let beta = crate::sink::grpc::test_destination::TestDestination::start();
+        let mut config = test_config();
+        config.buffer.memory_limit = 64 * 1024;
+        grpc_destinations(&mut config, &["alpha", "beta"]);
+        if let Some(grpc) = config
+            .destinations
+            .named
+            .get_mut("beta")
+            .and_then(|spec| spec.grpc.as_mut())
+        {
+            grpc.endpoint = beta.endpoint().to_string();
+        }
+        config.destinations.default = "alpha".into();
+        config.rules.rules = vec![
+            RuleConfig::new("to-beta", "_source", SetAction::value("beta-bound"))
+                .matching(MatchConfig::equals("app", "beta")),
+        ];
+        config
+            .destinations
+            .sources
+            .insert("beta-bound".to_string(), "beta".into());
+        config.server.acknowledgements = AcknowledgementsConfig::new(false);
+        let state = test_state_with(config).await;
+        state.watch_listeners(Vec::new());
+
+        let to_alpha = Bytes::from(format!(r#"{{"pad":"{}"}}"#, "x".repeat(4096)));
+        let mut refused = false;
+        for _ in 0..200 {
+            let outcome = state
+                .process_batch(std::slice::from_ref(&to_alpha), &http())
+                .await;
+            if outcome.unavailable.is_some() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "alpha never filled");
+
+        assert!(readyz(&state), "one destination of two is full");
+        let outcome = state
+            .process_batch(&[Bytes::from(r#"{"app":"beta"}"#)], &http())
+            .await;
+        assert_eq!(outcome.accepted, 1, "{outcome:?}");
     }
 
     #[tokio::test]

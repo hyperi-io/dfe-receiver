@@ -57,6 +57,8 @@ impl SpillMessage {
 struct SpillQueue {
     messages: VecDeque<SpillMessage>,
     bytes: usize,
+    /// Set while the queue's last offer did not fit and nothing has left since.
+    refusing: bool,
 }
 
 impl SpillQueue {
@@ -172,8 +174,11 @@ impl<S: Sink + Send + Sync + 'static> InMemoryBuffer<S> {
                 bound = ?self.bound,
                 "In-memory queue full, rejecting message"
             );
+            // A record too big for an empty queue says nothing about room.
+            queue.refusing = !queue.messages.is_empty();
             return false;
         }
+        queue.refusing = false;
         queue.push_back(msg);
         self.queued_count.fetch_add(1, Ordering::Relaxed);
         true
@@ -244,6 +249,7 @@ impl<S: Sink + Send + Sync + 'static> InMemoryBuffer<S> {
         }
 
         if drained > 0 || rejected > 0 {
+            self.spill_queue.lock().refusing = false;
             self.drained_count
                 .fetch_add(drained as u64, Ordering::Relaxed);
             debug!(
@@ -255,6 +261,14 @@ impl<S: Sink + Send + Sync + 'static> InMemoryBuffer<S> {
         }
 
         drained + rejected
+    }
+
+    /// Whether the queue can take no more: it is at its bound, or refused its
+    /// last offer and has sent nothing on since.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        let queue = self.spill_queue.lock();
+        queue.refusing || queue.is_full(self.bound)
     }
 
     /// Get statistics.
@@ -577,6 +591,11 @@ mod tests {
         };
         let held = fill_until_refused(&config, 100).await;
         assert_eq!(held, 5, "a 50-byte budget took {held} records");
+
+        // Refusing a record no queue could hold leaves an empty one not full.
+        let down = InMemoryBuffer::new(Arc::new(TestSink::new(usize::MAX)), &config);
+        assert!(down.send("t", Bytes::from(vec![b'x'; 200])).await.is_err());
+        assert!(!down.is_full(), "an oversized record filled an empty queue");
     }
 
     #[tokio::test]

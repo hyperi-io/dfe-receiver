@@ -410,6 +410,16 @@ properties:
       callers: []
       acknowledgements:
         enabled: true
+  health:
+    description: |-
+      Components whose failure never fails `/readyz`, read at startup. The
+      default names the buffers' circuit breaker, so a pod stays in its
+      Service while its buffer or spool still takes records. `report_only: []`
+      turns that off.
+    $ref: "#/$defs/HealthConfig"
+    default:
+      report_only:
+      - circuit_breaker
   raw_capture:
     description: |-
       Common raw-payload capture default, inherited by every transport that
@@ -2498,6 +2508,19 @@ $defs:
     - description: A JSON array; every element is a record.
       type: string
       const: array
+  HealthConfig:
+    description: The `health` config section.
+    type: object
+    properties:
+      report_only:
+        description: |-
+          Components whose failure is reported but never fails `/readyz`, by
+          registry name: `transport:kafka`, `circuit_breaker`, `tiered_sink_drain`.
+        type: array
+        items:
+          type: string
+        default: []
+    additionalProperties: false
   ValidationConfig:
     description: |-
       Validation configuration.

@@ -654,6 +654,11 @@ metrics:
 #
 # These are every key the receiver reads here: anything else under
 # `scaling:` is ignored.
+# Components whose failure never fails /readyz, read at startup. The default
+# keeps a pod in its Service while its buffer or spool still takes records.
+health:
+  report_only: [circuit_breaker]   # [] fails /readyz while a sink's breaker is open
+
 scaling:
   enabled: true
   memory_gate_threshold: 0.8

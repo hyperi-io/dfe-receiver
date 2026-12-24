@@ -20,6 +20,8 @@ pub use tiered::{InMemoryBuffer, InMemoryBufferStats};
 
 use std::sync::Arc;
 
+use scalo::tiered_sink::TieredSinkError;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::task::JoinHandle;
@@ -63,7 +65,13 @@ impl<S: ReceiverSink + 'static> ReceiverSink for SinkBackend<S> {
                 };
                 // Every sender of this path is answered once its record is queued.
                 let (sent, refused) = adapter::answered_at_enqueue(tiered.send(&record)).await;
-                sent.map_err(|e| Error::Transport(e.to_string()))?;
+                if let Err(e) = sent {
+                    // A record too big for an empty spool says nothing about room.
+                    if matches!(e, TieredSinkError::SpoolFull(_)) && tiered.spool_len().await > 0 {
+                        tiered.inner().mark_full();
+                    }
+                    return Err(Error::Transport(e.to_string()));
+                }
                 match refused {
                     Some((disposal, reason)) => disposal.answer(reason),
                     None => Ok(Sent::Taken),
@@ -135,6 +143,15 @@ impl<S: ReceiverSink + 'static> SinkBackend<S> {
                     drained_total: queued_total.saturating_sub(queue_size as u64),
                 }
             }
+        }
+    }
+
+    /// Whether the buffer or spool can take no more records.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        match self {
+            SinkBackend::InMemory(buf) => buf.is_full(),
+            SinkBackend::Tiered(tiered) => !tiered.is_disk_available() || tiered.inner().is_full(),
         }
     }
 

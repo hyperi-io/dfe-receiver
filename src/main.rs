@@ -186,10 +186,10 @@ impl ServiceApp for App {
         };
 
         // Set readiness check on runtime's metrics manager (already serving).
-        // probe_ready, not is_ready: the probe must not evict this pod for a
-        // sink outage every replica shares.
+        // takes_records, not sink health: the probe must not evict this pod for
+        // a sink outage while its buffer still has room.
         let pipeline_for_ready = orchestrator.state();
-        runtime.set_readiness_check(move || pipeline_for_ready.probe_ready());
+        runtime.set_readiness_check(move || pipeline_for_ready.takes_records());
 
         // Start the background tasks before the listeners accept a byte: the
         // drains and the metrics feed run for the whole serving window.
