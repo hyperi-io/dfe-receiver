@@ -177,6 +177,13 @@ struct DeliveryState {
     /// them a record librdkafka gives up on is lost, as it was counted.
     resends: AtomicBool,
 
+    /// Records of a batch the broker refused for its size, waiting to be
+    /// produced one to a request.
+    oversize: Mutex<VecDeque<Oversize>>,
+
+    /// Woken when `oversize` gains a record.
+    oversize_wake: Notify,
+
     /// Records answered at enqueue that no resend can deliver, waiting for
     /// the DLQ. Each stays listed until it is settled.
     condemned: Mutex<VecDeque<Condemned>>,
@@ -189,6 +196,13 @@ struct DeliveryState {
 
     /// Where `condemned` records go. Unset, they are dropped and counted.
     rejects: OnceLock<Rejects>,
+}
+
+/// A record from a size-refused batch and what its report settles.
+struct Oversize {
+    topic: Box<str>,
+    payload: Bytes,
+    settlement: Settlement,
 }
 
 /// A record the broker refused after its sender was answered.
@@ -213,6 +227,8 @@ impl DeliveryState {
             given_up: Mutex::new(VecDeque::new()),
             resend_wake: Notify::new(),
             resends: AtomicBool::new(false),
+            oversize: Mutex::new(VecDeque::new()),
+            oversize_wake: Notify::new(),
             condemned: Mutex::new(VecDeque::new()),
             condemned_wake: Notify::new(),
             dlq_refusing: AtomicBool::new(false),
@@ -222,7 +238,7 @@ impl DeliveryState {
 
     /// Records answered at enqueue that wait to be queued again or for the DLQ.
     fn unsettled_len(&self) -> usize {
-        self.given_up_len() + self.condemned.lock().len()
+        self.given_up_len() + self.oversize_len() + self.condemned.lock().len()
     }
 
     /// Whether new records must wait for the DLQ to catch up.
@@ -233,6 +249,10 @@ impl DeliveryState {
     /// Records waiting to be queued again.
     fn given_up_len(&self) -> usize {
         self.given_up.lock().len()
+    }
+
+    fn oversize_len(&self) -> usize {
+        self.oversize.lock().len()
     }
 
     /// Whether this is the first delivery failure seen on `topic`.
@@ -248,6 +268,10 @@ impl DeliveryState {
 /// refused or timed out.
 struct DeliveryObserver {
     state: Arc<DeliveryState>,
+
+    /// Set on the producer that sends one record to a request, where a size
+    /// refusal names its record.
+    alone: bool,
 }
 
 impl DeliveryObserver {
@@ -268,7 +292,7 @@ impl DeliveryObserver {
         .increment(1);
         if topic_missing(err) {
             self.state.unserved.mark(topic);
-        } else if !refused_for_good(err) {
+        } else if !refused_for_good(err) && !size_refused(err) {
             // A refusal of one record says nothing about the next one.
             self.state.failures.trip();
         }
@@ -313,6 +337,17 @@ impl ProducerContext for DeliveryObserver {
             Ok(msg) => self.delivered(msg.topic()),
             Err((err, msg)) => {
                 self.failed(msg.topic(), err);
+                // The refusal fails the whole batch, so it names no record yet.
+                if !self.alone && size_refused(err) && self.state.resends.load(Ordering::Relaxed) {
+                    self.state.oversize.lock().push_back(Oversize {
+                        topic: Box::from(msg.topic()),
+                        payload: Bytes::copy_from_slice(msg.payload().unwrap_or_default()),
+                        settlement,
+                    });
+                    self.state.oversize_wake.notify_one();
+                    self.state.awaiting_report.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                }
                 if matches!(*settlement, Settling::Answered) {
                     self.give_up(msg, err);
                 }
@@ -321,7 +356,13 @@ impl ProducerContext for DeliveryObserver {
         match *settlement {
             Settling::Answered => {}
             Settling::Confirmed(answer) => {
-                let confirmed = result.as_ref().map(|_| ()).map_err(|(err, _)| refusal(err));
+                let confirmed = result.as_ref().map(|_| ()).map_err(|(err, _)| {
+                    if self.alone && size_refused(err) {
+                        Error::Rejected(format!("kafka refused the record: {err}"))
+                    } else {
+                        refusal(err)
+                    }
+                });
                 // The receiver is gone once its sender gave up waiting.
                 let _ = answer.send(confirmed);
             }
@@ -369,7 +410,7 @@ impl DeliveryObserver {
 /// Anything librdkafka can retry, or a code not listed, is not: the record is
 /// offered again rather than dead-lettered. A broker's size refusal is not
 /// listed because it fails the whole batch librdkafka sent, so it names no
-/// record. librdkafka refuses an oversized record itself at enqueue. A topic
+/// record until that record is sent alone, see [`size_refused`]. A topic
 /// the cluster does not serve is not listed either, see [`topic_missing`]. An
 /// authorization failure is not listed: it is the receiver's ACL, not the
 /// record, and the next record fails the same way until an operator fixes it,
@@ -384,6 +425,11 @@ fn refused_for_good(err: &KafkaError) -> bool {
                 | RDKafkaErrorCode::UnknownPartition
         )
     )
+}
+
+/// Whether a delivery report is the broker refusing a batch for its size.
+fn size_refused(err: &KafkaError) -> bool {
+    err.rdkafka_error_code() == Some(RDKafkaErrorCode::MessageSizeTooLarge)
 }
 
 /// Whether a delivery report names a topic the cluster does not serve.
@@ -592,6 +638,65 @@ async fn resend_given_up(
     }
 }
 
+/// The librdkafka key bounding how many records share one batch.
+const BATCH_MESSAGES_KEY: &str = "batch.num.messages";
+
+/// Produce, one to a request and oldest first, every record in `oversize`,
+/// until the sink is dropped. The producer is built on the first refusal.
+async fn produce_alone(mut config: ClientConfig, delivery: Arc<DeliveryState>) {
+    config.set(BATCH_MESSAGES_KEY, "1");
+    let mut producer: Option<ThreadedProducer<DeliveryObserver>> = None;
+    loop {
+        delivery.oversize_wake.notified().await;
+        while delivery.oversize_len() > 0 {
+            if producer.is_none() {
+                let observer = DeliveryObserver {
+                    state: Arc::clone(&delivery),
+                    alone: true,
+                };
+                match config.create_with_context(observer) {
+                    Ok(built) => producer = Some(built),
+                    Err(e) => error!(error = %e, "No Kafka producer for size-refused records"),
+                }
+            }
+            if !producer
+                .as_ref()
+                .is_some_and(|producer| send_oldest_alone(producer, &delivery))
+            {
+                tokio::time::sleep(RESEND_BACKOFF).await;
+            }
+        }
+    }
+}
+
+/// Queue the oldest record in `oversize`, or `false` when librdkafka takes
+/// none now. The list stays locked so the record is counted throughout.
+fn send_oldest_alone(
+    producer: &ThreadedProducer<DeliveryObserver>,
+    delivery: &DeliveryState,
+) -> bool {
+    let mut oversize = delivery.oversize.lock();
+    let Some(record) = oversize.pop_front() else {
+        return true;
+    };
+    let Err((e, settlement)) = enqueue(
+        producer,
+        delivery,
+        &record.topic,
+        &record.payload,
+        record.settlement,
+    ) else {
+        return true;
+    };
+    debug!(error = %e, "Kafka refused a record sent alone; retrying");
+    oversize.push_front(Oversize {
+        topic: record.topic,
+        payload: record.payload,
+        settlement,
+    });
+    false
+}
+
 /// How long the dead-letter task waits after the DLQ refuses a record.
 const DLQ_BACKOFF: Duration = Duration::from_secs(1);
 
@@ -644,6 +749,9 @@ pub struct KafkaSink {
     /// Dead-letters the records answered at enqueue that the broker refused.
     _dead_letterer: Option<AbortOnDropHandle<()>>,
 
+    /// Produces one to a request the records of a size-refused batch.
+    _alone: Option<AbortOnDropHandle<()>>,
+
     /// The `message.timeout.ms` this producer runs with for held answers,
     /// `None` for librdkafka's own.
     #[cfg(test)]
@@ -668,6 +776,7 @@ impl KafkaSink {
         let delivery = Arc::new(DeliveryState::new());
         let observer = DeliveryObserver {
             state: Arc::clone(&delivery),
+            alone: false,
         };
 
         if let Some(held) = held_message_timeout
@@ -683,10 +792,10 @@ impl KafkaSink {
             );
         }
 
-        let producer: ThreadedProducer<DeliveryObserver> =
-            producer_config(&scalo_config, held_message_timeout)?
-                .create_with_context(observer)
-                .map_err(|e| Error::Transport(format!("failed to create Kafka producer: {e}")))?;
+        let client = producer_config(&scalo_config, held_message_timeout)?;
+        let producer: ThreadedProducer<DeliveryObserver> = client
+            .create_with_context(observer)
+            .map_err(|e| Error::Transport(format!("failed to create Kafka producer: {e}")))?;
 
         info!(
             brokers = ?config.brokers,
@@ -695,24 +804,27 @@ impl KafkaSink {
             "Kafka producer initialised"
         );
 
-        let (resender, dead_letterer) = tokio::runtime::Handle::try_current()
+        let (resender, dead_letterer, alone) = tokio::runtime::Handle::try_current()
             .ok()
             .map(|runtime| {
                 delivery.resends.store(true, Ordering::Relaxed);
                 let resender = resend_given_up(producer.clone(), Arc::clone(&delivery));
                 let dead_letterer = dead_letter_condemned(Arc::clone(&delivery));
+                let alone = produce_alone(client, Arc::clone(&delivery));
                 (
-                    AbortOnDropHandle::new(runtime.spawn(resender)),
-                    AbortOnDropHandle::new(runtime.spawn(dead_letterer)),
+                    Some(AbortOnDropHandle::new(runtime.spawn(resender))),
+                    Some(AbortOnDropHandle::new(runtime.spawn(dead_letterer))),
+                    Some(AbortOnDropHandle::new(runtime.spawn(alone))),
                 )
             })
-            .unzip();
+            .unwrap_or_default();
 
         Ok(Self {
             producer,
             delivery,
             _resender: resender,
             _dead_letterer: dead_letterer,
+            _alone: alone,
             #[cfg(test)]
             held_message_timeout,
         })
@@ -791,8 +903,13 @@ impl KafkaSink {
         })
         .await
         .map_err(|e| Error::Transport(format!("kafka flush task failed: {e}")))?;
-        // The reports the flush delivered may have listed records for the DLQ.
-        while !self.delivery.condemned.lock().is_empty() && tokio::time::Instant::now() < deadline {
+        // The reports the flush delivered may have listed records to send alone
+        // or for the DLQ.
+        while (self.delivery.oversize_len() > 0
+            || self.delivery.awaiting_report.load(Ordering::Relaxed) > 0
+            || !self.delivery.condemned.lock().is_empty())
+            && tokio::time::Instant::now() < deadline
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let remaining = self.outstanding();
@@ -824,7 +941,7 @@ impl Sink for KafkaSink {
     /// outgrow librdkafka's queue together, and while the DLQ is behind. The
     /// enqueue error otherwise.
     async fn send(&self, topic: &str, payload: Bytes) -> Result<()> {
-        if self.delivery.given_up_len() > 0 {
+        if self.delivery.given_up_len() > 0 || self.delivery.oversize_len() >= CONDEMNED_MAX {
             return Err(queuing_again());
         }
         if self.delivery.dlq_behind() {
@@ -1243,6 +1360,7 @@ mod tests {
         let state = Arc::new(DeliveryState::new());
         let observer = DeliveryObserver {
             state: Arc::clone(&state),
+            alone: false,
         };
 
         observer.failed("events", &timed_out());
@@ -1266,6 +1384,7 @@ mod tests {
         let state = Arc::new(DeliveryState::new());
         let observer = DeliveryObserver {
             state: Arc::clone(&state),
+            alone: false,
         };
         let unserved = KafkaError::MessageProduction(RDKafkaErrorCode::UnknownTopicOrPartition);
 
