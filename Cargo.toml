@@ -48,6 +48,8 @@ scalo = { version = ">=2.14.84, <3", features = [
     "expression",
     "rules",
     "cli-service",
+    # `runtime::multi_thread`: the tokio builder that never starts fewer than 2 workers.
+    "runtime",
     "deployment",
     "version-check",
     "worker-pool",
