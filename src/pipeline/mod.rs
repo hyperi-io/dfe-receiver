@@ -618,6 +618,10 @@ pub struct PipelineState {
     retiring: Mutex<JoinSet<()>>,
     /// Ends a retirement still holding records nothing would take.
     shutdown: CancellationToken,
+
+    /// Cancelled [`acks::SHUTDOWN_HOLD`] after `shutdown`, when every held
+    /// answer still unconfirmed is given up.
+    hold_over: CancellationToken,
     file_sink: Option<Arc<FileSink>>,
     memory_guard: Arc<MemoryGuard>,
     /// Self-regulation pressure latch from the runtime governor.
@@ -812,6 +816,7 @@ impl PipelineState {
             drains: OnceLock::new(),
             reloading: tokio::sync::Mutex::new(()),
             retiring: Mutex::new(JoinSet::new()),
+            hold_over: hold_over_after(shutdown.clone()),
             shutdown,
             file_sink,
             memory_guard,
@@ -1175,10 +1180,7 @@ impl PipelineState {
         };
         // A slow destination must not hold the answer past the sender's deadline.
         let hold_ends = ticket.deadline();
-        let stopping = async {
-            self.shutdown.cancelled().await;
-            tokio::time::sleep(acks::SHUTDOWN_HOLD).await;
-        };
+        let stopping = self.hold_over.cancelled();
         tokio::pin!(stopping);
         let dispatched = self.dispatch(payloads, target, ingest, Some(&ticket), &mut outcome);
         let dispatched = tokio::select! {
@@ -2084,6 +2086,19 @@ fn report_build_failure(name: &str, error: &Error) {
 /// How often a retirement checks for requests still using the destination.
 const RETIRE_POLL: Duration = Duration::from_millis(10);
 
+/// A token cancelled [`acks::SHUTDOWN_HOLD`] after `shutdown` is, so the hold
+/// runs from the shutdown however late a batch arrives.
+fn hold_over_after(shutdown: CancellationToken) -> CancellationToken {
+    let hold_over = CancellationToken::new();
+    let over = hold_over.clone();
+    tokio::spawn(async move {
+        shutdown.cancelled().await;
+        tokio::time::sleep(acks::SHUTDOWN_HOLD).await;
+        over.cancel();
+    });
+    hold_over
+}
+
 /// The answer to a held batch still unconfirmed when the receiver stops.
 fn stopping_refusal() -> Error {
     Error::Transport("delivery not confirmed before shutdown".into())
@@ -2603,6 +2618,35 @@ impl Orchestrator {
 
 #[cfg(test)]
 mod tests {
+    /// The hold runs from shutdown, so a batch arriving late in it gets only
+    /// what is left, inside the HTTP listeners' drain.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_arriving_late_in_a_shutdown_gets_what_is_left_of_the_hold() {
+        let mut config = Config::default();
+        config.kafka.brokers = vec!["192.0.2.1:9092".to_string()];
+        let shutdown = CancellationToken::new();
+        let state = PipelineState::new(SharedConfig::new(config), shutdown.clone())
+            .await
+            .unwrap();
+        let acks = state.acks("http", AcknowledgementsConfig::default(), None);
+        shutdown.cancel();
+        tokio::time::sleep(Duration::from_millis(1900)).await;
+
+        let arrived = tokio::time::Instant::now();
+        let outcome = state
+            .process_batch_acked(
+                &[Bytes::from_static(br#"{"a":1}"#)],
+                &acks,
+                None,
+                &Ingest::sent(crate::tenancy::Principal::Listener("http")),
+            )
+            .await;
+
+        assert!(outcome.unavailable.is_some(), "{outcome:?}");
+        let waited = arrived.elapsed();
+        assert!(waited < Duration::from_millis(1100), "held {waited:?}");
+    }
+
     use super::*;
     use crate::metrics::testing::CounterTotals;
     use crate::tenancy::Principal;

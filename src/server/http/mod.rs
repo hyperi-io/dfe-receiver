@@ -754,8 +754,9 @@ async fn serve_connection<I>(
 /// hold a held answer keeps, with time to write it.
 const CONNECTION_DRAIN: Duration = acks::SHUTDOWN_HOLD.saturating_add(Duration::from_secs(1));
 
-/// Wait, no longer than [`CONNECTION_DRAIN`], for every connection to end.
-async fn drain(connections: TaskTracker) {
+/// Wait no longer than [`CONNECTION_DRAIN`] for every connection to end, then
+/// `cut` the rest: none may reach the pipeline once the sinks are flushed.
+async fn drain(connections: TaskTracker, cut: CancellationToken) {
     connections.close();
     if tokio::time::timeout(CONNECTION_DRAIN, connections.wait())
         .await
@@ -765,6 +766,8 @@ async fn drain(connections: TaskTracker) {
             open = connections.len(),
             "HTTP connections still open at shutdown are dropped"
         );
+        cut.cancel();
+        connections.wait().await;
     }
 }
 
@@ -929,6 +932,7 @@ pub(crate) async fn run_plain_server(
     shutdown: CancellationToken,
 ) -> Result<()> {
     let connections = TaskTracker::new();
+    let cut = CancellationToken::new();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
@@ -954,20 +958,26 @@ pub(crate) async fn run_plain_server(
                 let shutdown = shutdown.clone();
                 let accept = accept.clone();
 
+                let cut = cut.clone();
                 connections.spawn(async move {
-                    let _open = open;
-                    if !accept.first_byte(&stream).await {
-                        return;
-                    }
-                    let io = hyper_util::rt::TokioIo::new(stream);
-                    serve_connection(io, app, peer_addr, &accept, &shutdown).await;
+                    let serve = async move {
+                        let _open = open;
+                        // No request yet, so shutdown ends the connection here.
+                        let spoke = shutdown.run_until_cancelled(accept.first_byte(&stream));
+                        if spoke.await != Some(true) {
+                            return;
+                        }
+                        let io = hyper_util::rt::TokioIo::new(stream);
+                        serve_connection(io, app, peer_addr, &accept, &shutdown).await;
+                    };
+                    cut.run_until_cancelled(serve).await;
                 });
             }
         }
     }
 
     drop(listener);
-    drain(connections).await;
+    drain(connections, cut).await;
 
     info!("HTTP server stopped");
     Ok(())
@@ -1024,6 +1034,7 @@ pub(crate) async fn run_tls_server(
     shutdown: CancellationToken,
 ) -> Result<()> {
     let connections = TaskTracker::new();
+    let cut = CancellationToken::new();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
@@ -1050,25 +1061,31 @@ pub(crate) async fn run_tls_server(
                 let shutdown = shutdown.clone();
                 let accept = accept.clone();
 
+                let cut = cut.clone();
                 connections.spawn(async move {
-                    let _open = open;
-                    if !accept.first_byte(&stream).await {
-                        return;
-                    }
-                    let Some(tls_stream) =
-                        handshake(&tls, stream, peer_addr, &accept.metrics).await
-                    else {
-                        return;
+                    let serve = async move {
+                        let _open = open;
+                        // No request yet, so shutdown ends the connection here.
+                        let ready = shutdown.run_until_cancelled(async {
+                            if !accept.first_byte(&stream).await {
+                                return None;
+                            }
+                            handshake(&tls, stream, peer_addr, &accept.metrics).await
+                        });
+                        let Some(Some(tls_stream)) = ready.await else {
+                            return;
+                        };
+                        let io = hyper_util::rt::TokioIo::new(tls_stream);
+                        serve_connection(io, app, peer_addr, &accept, &shutdown).await;
                     };
-                    let io = hyper_util::rt::TokioIo::new(tls_stream);
-                    serve_connection(io, app, peer_addr, &accept, &shutdown).await;
+                    cut.run_until_cancelled(serve).await;
                 });
             }
         }
     }
 
     drop(listener);
-    drain(connections).await;
+    drain(connections, cut).await;
 
     info!("HTTP TLS server stopped");
     Ok(())
@@ -1468,6 +1485,103 @@ mod tests {
         assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.headers().contains_key("retry-after"));
         server.await.unwrap().unwrap();
+    }
+
+    /// A plain HTTP server for `ingest_handler` answering at enqueue, its
+    /// count of open connections, and its address.
+    async fn ingest_server(
+        shutdown: &CancellationToken,
+    ) -> (
+        tokio::task::JoinHandle<Result<()>>,
+        Accept,
+        std::net::SocketAddr,
+    ) {
+        let mut config = Config::default();
+        config.kafka.brokers = vec!["192.0.2.1:9092".to_string()];
+        config.server.acknowledgements = AcknowledgementsConfig::new(false);
+        let pipeline = Arc::new(
+            PipelineState::new(SharedConfig::new(config.clone()), shutdown.clone())
+                .await
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let accept = Accept {
+            ip_filter: IpFilter::from_config(&config.server.ip_filter),
+            metrics: Arc::clone(&metrics),
+            transport: TRANSPORT,
+            limits: ConnectionLimits::new(&config.server.connections),
+        };
+        let state = HttpState {
+            acks: pipeline.acks("http", config.server.acknowledgements, None),
+            pipeline,
+            metrics,
+            auth: AuthState::new(config.server.auth.clone()),
+            ip_filter: IpFilter::from_config(&config.server.ip_filter),
+            max_body_size: config.server.max_body_size,
+            xml: Arc::new(xml::reader(&config.server.xml, config.server.max_body_size)),
+            autoparse: None,
+        };
+        let app = Router::new()
+            .route("/ingest", post(ingest_handler))
+            .with_state(state);
+        let server = tokio::spawn(run_plain_server(
+            listener,
+            app,
+            accept.clone(),
+            shutdown.clone(),
+        ));
+        (server, accept, addr)
+    }
+
+    /// A request still sending its body when the drain ends is cut off with
+    /// its connection: it is never accepted after the server returned.
+    #[tokio::test]
+    async fn a_slow_body_at_shutdown_is_not_accepted_after_the_server_returns() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let shutdown = CancellationToken::new();
+        let (server, accept, addr) = ingest_server(&shutdown).await;
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"POST /ingest HTTP/1.1\r\nhost: x\r\ncontent-length: 7\r\n\r\n{\"a\"")
+            .await
+            .unwrap();
+        // Long enough for the server to be reading the body.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        shutdown.cancel();
+        server.await.unwrap().unwrap();
+        assert_eq!(
+            accept.limits.open.load(Ordering::Acquire),
+            0,
+            "a task is left"
+        );
+
+        // The connection may be gone already, so neither call has to work.
+        let _ = client.write_all(b":1}").await;
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut answer)).await;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(!answer.starts_with("HTTP/1.1 2"), "accepted: {answer}");
+    }
+
+    /// A connection that has sent nothing does not hold the stop for the drain.
+    #[tokio::test]
+    async fn a_silent_connection_does_not_delay_the_stop() {
+        let shutdown = CancellationToken::new();
+        let (server, accept, addr) = ingest_server(&shutdown).await;
+        let _silent = TcpStream::connect(addr).await.unwrap();
+        while accept.limits.open.load(Ordering::Acquire) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shutdown.cancel();
+
+        tokio::time::timeout(acks::SHUTDOWN_HOLD, server)
+            .await
+            .expect("stopped before the drain ran out")
+            .unwrap()
+            .unwrap();
     }
 
     /// With acknowledgements off the same record is answered 202 once queued.
