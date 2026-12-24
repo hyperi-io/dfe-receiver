@@ -23,6 +23,7 @@
 //! receiver on `127.0.0.1`, the same assumption the Kafka and OpenBao helpers
 //! make about the daemon.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -618,6 +619,43 @@ impl Drop for Sink {
 // Receiver binary
 // ---------------------------------------------------------------------------
 
+/// Whether process `pid` itself holds a listening TCP socket on the port of
+/// every one of `addrs`. A connection that succeeds proves less, since another
+/// process may hold the port.
+fn listens_on(pid: u32, addrs: &[SocketAddr]) -> bool {
+    let Ok(open) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    let sockets: HashSet<String> = open
+        .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+        .filter_map(|target| {
+            let inode = target
+                .to_str()?
+                .strip_prefix("socket:[")?
+                .strip_suffix(']')?;
+            Some(inode.to_string())
+        })
+        .collect();
+    // Fields: slot, local address, remote address, state, ..., inode in the tenth.
+    let held: HashSet<u16> = ["tcp", "tcp6"]
+        .iter()
+        .filter_map(|table| std::fs::read_to_string(format!("/proc/{pid}/net/{table}")).ok())
+        .flat_map(|table| {
+            table
+                .lines()
+                .filter_map(|line| {
+                    let fields: Vec<&str> = line.split_whitespace().collect();
+                    let listening = fields.get(3) == Some(&"0A");
+                    let ours = fields.get(9).is_some_and(|inode| sockets.contains(*inode));
+                    let port = fields.get(1)?.rsplit(':').next()?;
+                    (listening && ours).then(|| u16::from_str_radix(port, 16).ok())?
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    addrs.iter().all(|addr| held.contains(&addr.port()))
+}
+
 /// The built receiver, started with a config file as an operator would, and
 /// killed when dropped.
 pub struct Receiver {
@@ -628,8 +666,8 @@ pub struct Receiver {
 
 impl Receiver {
     /// Build a config from freshly reserved addresses, start the binary on it,
-    /// and wait until every listener address `build` returns accepts a
-    /// connection. Another process can take a reserved port before the binary
+    /// and wait until it listens on every address `build` returns. Another
+    /// process can take a reserved port before the binary
     /// binds it, so a start that fails with `Address already in use` is retried
     /// with new addresses, up to [`START_ATTEMPTS`] times.
     ///
@@ -726,14 +764,11 @@ impl Receiver {
                     self.log_text()
                 ));
             }
-            let mut open = true;
-            for addr in listeners {
-                if tokio::net::TcpStream::connect(addr).await.is_err() {
-                    open = false;
-                    break;
-                }
-            }
-            if open {
+            if self
+                .child
+                .id()
+                .is_some_and(|pid| listens_on(pid, listeners))
+            {
                 return Ok(());
             }
             if Instant::now() > deadline {
