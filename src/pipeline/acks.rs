@@ -58,6 +58,10 @@ pub fn next_hop_deadline_ms() -> u64 {
     u64::try_from(next_hop_deadline().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// How long after shutdown starts a held answer may still wait for its
+/// destinations before the sender hears retryable.
+pub(crate) const SHUTDOWN_HOLD: Duration = Duration::from_secs(2);
+
 /// Bytes one listener may hold when the memory guard reports no limit.
 const DEFAULT_MAX_HELD_BYTES: u64 = 256 * 1024 * 1024;
 
