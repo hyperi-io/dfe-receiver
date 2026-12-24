@@ -1175,8 +1175,21 @@ impl PipelineState {
         };
         // A slow destination must not hold the answer past the sender's deadline.
         let hold_ends = ticket.deadline();
+        let stopping = async {
+            self.shutdown.cancelled().await;
+            tokio::time::sleep(acks::SHUTDOWN_HOLD).await;
+        };
+        tokio::pin!(stopping);
         let dispatched = self.dispatch(payloads, target, ingest, Some(&ticket), &mut outcome);
-        let Ok(usage) = tokio::time::timeout_at(hold_ends, dispatched).await else {
+        let dispatched = tokio::select! {
+            biased;
+            dispatched = tokio::time::timeout_at(hold_ends, dispatched) => dispatched.ok(),
+            () = &mut stopping => {
+                outcome.retry_all(stopping_refusal());
+                return outcome;
+            }
+        };
+        let Some(usage) = dispatched else {
             // A send cut off here may still land: the resend is a duplicate, never a loss.
             ticket.piece().report(DeliveryStatus::Errored);
             let answered = ticket.outcome().await;
@@ -1196,7 +1209,14 @@ impl PipelineState {
             outcome.retry_all(e);
             return outcome;
         }
-        let answered = ticket.outcome().await;
+        let answered = tokio::select! {
+            biased;
+            answered = ticket.outcome() => answered,
+            () = &mut stopping => {
+                outcome.retry_all(stopping_refusal());
+                return outcome;
+            }
+        };
         if !answered.is_success() {
             debug!(
                 outcome = answered.as_str(),
@@ -2063,6 +2083,11 @@ fn report_build_failure(name: &str, error: &Error) {
 
 /// How often a retirement checks for requests still using the destination.
 const RETIRE_POLL: Duration = Duration::from_millis(10);
+
+/// The answer to a held batch still unconfirmed when the receiver stops.
+fn stopping_refusal() -> Error {
+    Error::Transport("delivery not confirmed before shutdown".into())
+}
 
 /// Past every send deadline and hold, so a retirement still waiting after
 /// this is reported.

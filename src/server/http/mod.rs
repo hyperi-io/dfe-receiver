@@ -35,6 +35,7 @@ use axum::{Extension, Router};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{MissedTickBehavior, timeout};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tower::BoxError;
 use tower::limit::GlobalConcurrencyLimitLayer;
 use tower::load_shed::LoadShedLayer;
@@ -42,7 +43,7 @@ use tower_governor::governor::GovernorConfigBuilder;
 use tower_governor::{GovernorError, GovernorLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use scalo::grippo::xml::XmlConfig;
 use scalo::logger::{log_debounced, security};
@@ -51,7 +52,7 @@ use scalo::tls::{ServerTls, ServerTlsOptions};
 use crate::config::{AuthConfig, AuthMode, SharedConfig, autoparse};
 use crate::error::{Error, Result, unavailable_response};
 use crate::metrics::{ConnectionGuard, Metrics};
-use crate::pipeline::{Acks, PipelineState};
+use crate::pipeline::{Acks, PipelineState, acks};
 use crate::server::auth::{
     AuthState, BearerTokenProvider, TokenAuth, principal_or_listener, token_auth_middleware,
 };
@@ -696,8 +697,8 @@ impl Drop for InFlight {
     }
 }
 
-/// Serve one HTTP connection on `io` until it ends or shutdown, closing it
-/// gracefully once it has had no request in flight for the idle timeout, and
+/// Serve one HTTP connection on `io` until it ends, closing it gracefully at
+/// shutdown or once it has had no request in flight for the idle timeout, and
 /// outright when the peer has not let the graceful close finish by the next check.
 async fn serve_connection<I>(
     io: I,
@@ -720,16 +721,21 @@ async fn serve_connection<I>(
         tokio::time::interval((idle / IDLE_CHECKS_PER_TIMEOUT).max(Duration::from_millis(1)));
     check.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut closing = false;
+    let mut stopping = false;
     loop {
         tokio::select! {
-            () = shutdown.cancelled() => return,
+            // The request in flight is answered before the connection closes.
+            () = shutdown.cancelled(), if !stopping => {
+                conn.as_mut().graceful_shutdown();
+                stopping = true;
+            }
             result = conn.as_mut() => {
                 if let Err(e) = result {
                     debug!(peer = %peer_addr, error = %e, "Connection error");
                 }
                 return;
             }
-            _ = check.tick() => {
+            _ = check.tick(), if !stopping => {
                 // A peer that does not finish the graceful close is dropped a check later.
                 if closing {
                     return;
@@ -741,6 +747,24 @@ async fn serve_connection<I>(
                 }
             }
         }
+    }
+}
+
+/// How long the connections still open at shutdown get to finish: past the
+/// hold a held answer keeps, with time to write it.
+const CONNECTION_DRAIN: Duration = acks::SHUTDOWN_HOLD.saturating_add(Duration::from_secs(1));
+
+/// Wait, no longer than [`CONNECTION_DRAIN`], for every connection to end.
+async fn drain(connections: TaskTracker) {
+    connections.close();
+    if tokio::time::timeout(CONNECTION_DRAIN, connections.wait())
+        .await
+        .is_err()
+    {
+        warn!(
+            open = connections.len(),
+            "HTTP connections still open at shutdown are dropped"
+        );
     }
 }
 
@@ -904,6 +928,7 @@ pub(crate) async fn run_plain_server(
     accept: Accept,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    let connections = TaskTracker::new();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
@@ -929,7 +954,7 @@ pub(crate) async fn run_plain_server(
                 let shutdown = shutdown.clone();
                 let accept = accept.clone();
 
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let _open = open;
                     if !accept.first_byte(&stream).await {
                         return;
@@ -940,6 +965,9 @@ pub(crate) async fn run_plain_server(
             }
         }
     }
+
+    drop(listener);
+    drain(connections).await;
 
     info!("HTTP server stopped");
     Ok(())
@@ -995,6 +1023,7 @@ pub(crate) async fn run_tls_server(
     accept: Accept,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    let connections = TaskTracker::new();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
@@ -1021,7 +1050,7 @@ pub(crate) async fn run_tls_server(
                 let shutdown = shutdown.clone();
                 let accept = accept.clone();
 
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let _open = open;
                     if !accept.first_byte(&stream).await {
                         return;
@@ -1037,6 +1066,9 @@ pub(crate) async fn run_tls_server(
             }
         }
     }
+
+    drop(listener);
+    drain(connections).await;
 
     info!("HTTP TLS server stopped");
     Ok(())
@@ -1385,6 +1417,57 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some(crate::error::RETRY_AFTER_SECS.to_string().as_str())
         );
+    }
+
+    /// A request held on a destination that never answers is answered 503
+    /// with Retry-After at shutdown, not cut off with its connection.
+    #[tokio::test]
+    async fn a_request_held_at_shutdown_is_answered_503() {
+        let mut config = Config::default();
+        config.kafka.brokers = vec!["192.0.2.1:9092".to_string()];
+        let shutdown = CancellationToken::new();
+        let pipeline = Arc::new(
+            PipelineState::new(SharedConfig::new(config.clone()), shutdown.clone())
+                .await
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/ingest", listener.local_addr().unwrap());
+        let metrics = Arc::new(Metrics::default());
+        let accept = Accept {
+            ip_filter: IpFilter::from_config(&config.server.ip_filter),
+            metrics: Arc::clone(&metrics),
+            transport: TRANSPORT,
+            limits: ConnectionLimits::new(&config.server.connections),
+        };
+        let state = HttpState {
+            acks: pipeline.acks("http", AcknowledgementsConfig::default(), None),
+            pipeline: Arc::clone(&pipeline),
+            metrics,
+            auth: AuthState::new(config.server.auth.clone()),
+            ip_filter: IpFilter::from_config(&config.server.ip_filter),
+            max_body_size: config.server.max_body_size,
+            xml: Arc::new(xml::reader(&config.server.xml, config.server.max_body_size)),
+            autoparse: None,
+        };
+        let app = Router::new()
+            .route("/ingest", post(ingest_handler))
+            .with_state(state);
+        let server = tokio::spawn(run_plain_server(listener, app, accept, shutdown.clone()));
+
+        let request = tokio::spawn(reqwest::Client::new().post(url).body(r#"{"a":1}"#).send());
+        // Long enough for the request to reach its hold.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!request.is_finished(), "answered before shutdown");
+        shutdown.cancel();
+
+        let response = request
+            .await
+            .unwrap()
+            .expect("an answer, not a dropped connection");
+        assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(response.headers().contains_key("retry-after"));
+        server.await.unwrap().unwrap();
     }
 
     /// With acknowledgements off the same record is answered 202 once queued.
