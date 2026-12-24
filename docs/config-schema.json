@@ -291,6 +291,7 @@
         "timezone": "UTC",
         "udp_recv_buffer_size": 8388608,
         "udp_batch_size": 64,
+        "udp_queue_size": 16777216,
         "tcp_keepalive_secs": 60,
         "idle_timeout_ms": 600000,
         "tls": {
@@ -2035,6 +2036,13 @@
           "format": "uint",
           "minimum": 0,
           "default": 64
+        },
+        "udp_queue_size": {
+          "description": "Most bytes of UDP datagrams read and not yet through the pipeline, per\nUDP listener, on top of the pod's other memory. A read that finds the\nqueue full counts as dropped, reason `queue_full`. Must not be 0.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 16777216
         },
         "tcp_keepalive_secs": {
           "description": "Seconds a TCP or TLS connection may be quiet before keepalive probes\nstart, one probe per this interval. 0 turns keepalive off.",
