@@ -38,7 +38,7 @@ use crate::server::http::Accept;
 use crate::server::tls::handshake;
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
-use codec::{CompressedFrames, Frame, encode_ack, read_frame};
+use codec::{CompressedFrames, Frame, encode_ack, read_frame_held};
 
 /// The transport label the Lumberjack listener counts under.
 const TRANSPORT: &str = "lumberjack";
@@ -214,16 +214,17 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let peer_addr = intake.peer_addr;
     let clock = reader.clock();
     let mut window = Window::default();
-    // The unsettled events, charged against the memory guard.
-    let mut held = None;
+    // The unsettled events and the frame arriving, charged against the memory guard.
+    let mut held = intake.pipeline.buffer_lease();
 
     loop {
+        let unsettled = window.held;
         let frame = tokio::select! {
             _ = shutdown.cancelled() => {
                 debug!(peer = %peer_addr, "Lumberjack connection closing (shutdown)");
                 break;
             }
-            result = read_frame(&mut reader) => {
+            result = read_frame_held(&mut reader, |arrived| held.resize(unsettled + arrived)) => {
                 match result {
                     Ok(Some(frame)) => {
                         clock.frame_ended();
@@ -231,6 +232,14 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     Ok(None) => {
                         debug!(peer = %peer_addr, "Lumberjack client disconnected");
+                        break;
+                    }
+                    Err(crate::error::Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                        warn!(peer = %peer_addr, "Lumberjack frame does not fit the memory limit, closing connection");
+                        intake.metrics.record_backpressure();
+                        // Acknowledged first, so the client's resend starts past them.
+                        held.resize(0);
+                        intake.settle(&mut window, &mut reader).await;
                         break;
                     }
                     Err(e) => {
@@ -244,6 +253,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         match frame {
             Frame::Window { size } => {
                 // Events of a window the client left short are settled before the next.
+                held.resize(0);
                 if !intake.settle(&mut window, &mut reader).await {
                     return;
                 }
@@ -253,10 +263,8 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
             Frame::JsonData { sequence, payload } => {
                 window.push(sequence, payload);
-                drop(held.take());
-                held = intake.pipeline.hold_buffer(window.held);
-                if window.is_due() || held.is_none() {
-                    drop(held.take());
+                if !held.resize(window.held) || window.is_due() {
+                    held.resize(0);
                     if !intake.settle(&mut window, &mut reader).await {
                         return;
                     }
@@ -267,6 +275,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 for inner in CompressedFrames::new(&data) {
                     let due = match inner {
                         Ok(Frame::Window { size }) => {
+                            held.resize(data.len());
                             if !intake.settle(&mut window, &mut reader).await {
                                 return;
                             }
@@ -275,7 +284,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                         Ok(Frame::JsonData { sequence, payload }) => {
                             window.push(sequence, payload);
-                            window.held >= MAX_HELD_BYTES
+                            !held.resize(data.len() + window.held) || window.held >= MAX_HELD_BYTES
                         }
                         Ok(Frame::Compressed { .. }) => {
                             warn!(peer = %peer_addr, "Nested compressed frame rejected");
@@ -288,12 +297,16 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             return;
                         }
                     };
-                    if due && !intake.settle(&mut window, &mut reader).await {
-                        return;
+                    if due {
+                        held.resize(data.len());
+                        if !intake.settle(&mut window, &mut reader).await {
+                            return;
+                        }
                     }
                 }
 
                 // ACK after processing all events in compressed batch
+                held.resize(0);
                 if !intake.settle(&mut window, &mut reader).await {
                     return;
                 }

@@ -19,6 +19,7 @@
 //! listener that buffers bytes above it says where its frames end, through
 //! [`FrameClock`] or through [`ClockedDecoder`] around its framing codec.
 
+use crate::pipeline::BufferLease;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -151,6 +152,7 @@ impl<S> Clocked<S> {
         ClockedDecoder {
             inner: codec,
             clock: self.clock(),
+            lease: None,
         }
     }
 
@@ -277,9 +279,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Clocked<S> {
 pub(crate) struct ClockedDecoder<D> {
     inner: D,
     clock: FrameClock,
+    lease: Option<BufferLease>,
 }
 
 impl<D> ClockedDecoder<D> {
+    /// Charge the bytes waiting for the rest of a frame to `lease`: the
+    /// decode fails as out of memory once they do not fit.
+    pub(crate) fn charging(mut self, lease: BufferLease) -> Self {
+        self.lease = Some(lease);
+        self
+    }
+
     /// The codec inside.
     pub(crate) fn get_ref(&self) -> &D {
         &self.inner
@@ -311,6 +321,11 @@ impl<D: Framing> Decoder for ClockedDecoder<D> {
         } else {
             self.clock
                 .holding(!src.is_empty() || self.inner.mid_frame());
+            if let Some(lease) = &mut self.lease
+                && !lease.resize(src.len())
+            {
+                return Err(io::Error::from(io::ErrorKind::OutOfMemory).into());
+            }
         }
         Ok(frame)
     }

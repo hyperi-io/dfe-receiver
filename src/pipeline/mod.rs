@@ -101,6 +101,38 @@ impl Drop for MemoryLease<'_> {
     }
 }
 
+/// Bytes one connection buffers, charged against the memory guard until this
+/// drops.
+pub(crate) struct BufferLease {
+    guard: Arc<MemoryGuard>,
+    bytes: u64,
+}
+
+impl BufferLease {
+    /// Charge `bytes` in all. False, with the charge as it was, when the
+    /// growth would pass the limit.
+    pub(crate) fn resize(&mut self, bytes: usize) -> bool {
+        let bytes = bytes as u64;
+        if bytes > self.bytes {
+            let Some(more) = MemoryLease::try_acquire(&self.guard, bytes - self.bytes) else {
+                return false;
+            };
+            // Released by this lease's own drop from here.
+            std::mem::forget(more);
+        } else {
+            self.guard.release(self.bytes - bytes);
+        }
+        self.bytes = bytes;
+        true
+    }
+}
+
+impl Drop for BufferLease {
+    fn drop(&mut self) {
+        self.guard.release(self.bytes);
+    }
+}
+
 /// What the pipeline made of a batch of records, in the terms a listener
 /// needs to answer its sender honestly.
 ///
@@ -1003,10 +1035,12 @@ impl PipelineState {
             .ok_or_else(|| Error::Buffer("request would pass the memory limit".into()))
     }
 
-    /// Charge `bytes` a listener buffers against the memory guard until the
-    /// lease drops, or `None` when holding them would pass the limit.
-    pub(crate) fn hold_buffer(&self, bytes: usize) -> Option<MemoryLease<'_>> {
-        MemoryLease::try_acquire(&self.memory_guard, bytes as u64)
+    /// The charge for what one connection buffers, empty until resized.
+    pub(crate) fn buffer_lease(&self) -> BufferLease {
+        BufferLease {
+            guard: Arc::clone(&self.memory_guard),
+            bytes: 0,
+        }
     }
 
     /// Process a message from `ingest` through the pipeline, answered at
@@ -2754,6 +2788,33 @@ mod tests {
 
     /// The spillover thresholds an operator sets reach scalo's TieredSink,
     /// under the bus's own directory.
+    #[test]
+    fn a_buffer_lease_follows_its_size_and_releases_on_drop() {
+        let guard = Arc::new(MemoryGuard::with_usage_source(
+            scalo::memory::MemoryGuardConfig {
+                limit_bytes: 100,
+                ..Default::default()
+            },
+            scalo::memory::UsageSource::Reservations,
+        ));
+        let mut lease = BufferLease {
+            guard: Arc::clone(&guard),
+            bytes: 0,
+        };
+        // The size asked for, whether it fits, and what is then charged.
+        for (bytes, fits, charged) in [
+            (60, true, 60),
+            (101, false, 60),
+            (40, true, 40),
+            (100, true, 100),
+        ] {
+            assert_eq!(lease.resize(bytes), fits, "{bytes}");
+            assert_eq!(guard.reserved_bytes(), charged, "{bytes}");
+        }
+        drop(lease);
+        assert_eq!(guard.reserved_bytes(), 0);
+    }
+
     #[test]
     fn spillover_settings_reach_the_tiered_sink() {
         let spillover = crate::config::SpilloverConfig {

@@ -163,10 +163,12 @@ impl Reader {
     /// Read and settle frames until the peer closes, it goes idle, or shutdown.
     async fn read<S: AsyncRead + AsyncWrite + Unpin>(self, stream: Clocked<S>) {
         let c = self.connection.clone();
-        let decoder = stream.decoder(SyslogFrameDecoder::with_max_frame(
-            c.max_message_size,
-            c.max_frame_size,
-        ));
+        let decoder = stream
+            .decoder(SyslogFrameDecoder::with_max_frame(
+                c.max_message_size,
+                c.max_frame_size,
+            ))
+            .charging(self.pipeline.buffer_lease());
         let mut framed = FramedRead::new(stream, decoder);
         let mut payloads: Vec<Bytes> = Vec::new();
         let idle_for = c.idle.unwrap_or(NEVER);
@@ -250,6 +252,9 @@ impl Reader {
                     return;
                 }
                 Some(End::Failed(e)) => {
+                    if e.kind() == std::io::ErrorKind::OutOfMemory {
+                        self.metrics.record_backpressure();
+                    }
                     warn!(peer = %self.peer_addr, error = %e, "Syslog TCP read error");
                     self.count_cut(&mut framed);
                     return;

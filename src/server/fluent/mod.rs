@@ -93,7 +93,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let mut pending = Vec::new();
     let mut scanner = Scanner::default();
     // What is buffered between reads, charged against the memory guard.
-    let mut buffered = None;
+    let mut buffered = pipeline.buffer_lease();
 
     loop {
         tokio::select! {
@@ -114,7 +114,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 };
 
-                drop(buffered.take());
+                buffered.resize(0);
                 pending.extend_from_slice(&buf[..n]);
                 let mut done = 0;
                 metrics.add_bytes_received("fluent", n as u64);
@@ -216,13 +216,10 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     );
                     break;
                 }
-                if !pending.is_empty() {
-                    buffered = pipeline.hold_buffer(pending.len());
-                    if buffered.is_none() {
-                        warn!(peer = %peer_addr, size = pending.len(), "Fluent Forward message does not fit the memory limit, closing connection");
-                        metrics.record_backpressure();
-                        break;
-                    }
+                if !buffered.resize(pending.len()) {
+                    warn!(peer = %peer_addr, size = pending.len(), "Fluent Forward message does not fit the memory limit, closing connection");
+                    metrics.record_backpressure();
+                    break;
                 }
                 clock.holding(!pending.is_empty());
             }
