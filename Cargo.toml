@@ -55,6 +55,8 @@ scalo = { version = ">=2.14.84, <3", features = [
     "governor",
     # grippo's stream framer splits GELF TCP on its NUL delimiters.
     "grippo-framing",
+    # grippo's key splice strips and sets header fields on a record's own bytes.
+    "grippo-json",
     # grippo's syslog tables name a GELF level's severity, and autoparse detects syslog.
     "grippo-format-syslog",
     # grippo's XML reader turns an XML /ingest body and a syslog XML message into JSON.
