@@ -30,6 +30,7 @@ use crate::config::FluentConfig;
 use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::{Acks, PipelineState};
+use crate::server::drain::Connections;
 use crate::server::frame_clock::Clocked;
 use crate::server::hold::hold_until_settled;
 use crate::server::http::{Accept, ConnectionLimits};
@@ -249,6 +250,7 @@ async fn run_tcp(
         limits: ConnectionLimits::new(&pipeline.config().server.connections),
     };
 
+    let connections = Connections::default();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
@@ -278,14 +280,14 @@ async fn run_tcp(
 
                 if let Some(ref tls) = tls {
                     let tls = tls.clone();
-                    tokio::spawn(async move {
+                    let stopping = shutdown.clone();
+                    connections.spawn(async move {
                         let _open = open;
-                        if !accept.first_byte(&stream).await {
+                        if !accept.first_byte(&stream, &stopping).await {
                             return;
                         }
-                        let Some(tls_stream) =
-                            handshake(&tls, stream, peer_addr, &metrics).await
-                        else {
+                        let secured = handshake(&tls, stream, peer_addr, &metrics);
+                        let Some(Some(tls_stream)) = stopping.run_until_cancelled(secured).await else {
                             return;
                         };
 
@@ -295,9 +297,10 @@ async fn run_tcp(
                         ).await;
                     });
                 } else {
-                    tokio::spawn(async move {
+                    let stopping = shutdown.clone();
+                    connections.spawn(async move {
                         let _open = open;
-                        if !accept.first_byte(&stream).await {
+                        if !accept.first_byte(&stream, &stopping).await {
                             return;
                         }
                         handle_tcp_connection(
@@ -309,6 +312,9 @@ async fn run_tcp(
             }
         }
     }
+
+    drop(listener);
+    connections.drain(TRANSPORT).await;
 
     Ok(())
 }

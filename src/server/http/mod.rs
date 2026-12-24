@@ -35,7 +35,6 @@ use axum::{Extension, Router};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{MissedTickBehavior, timeout};
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 use tower::BoxError;
 use tower::limit::GlobalConcurrencyLimitLayer;
 use tower::load_shed::LoadShedLayer;
@@ -43,7 +42,7 @@ use tower_governor::governor::GovernorConfigBuilder;
 use tower_governor::{GovernorError, GovernorLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 use scalo::grippo::xml::XmlConfig;
 use scalo::logger::{log_debounced, security};
@@ -52,13 +51,14 @@ use scalo::tls::{ServerTls, ServerTlsOptions};
 use crate::config::{AuthConfig, AuthMode, SharedConfig, autoparse};
 use crate::error::{Error, Result, unavailable_response};
 use crate::metrics::{ConnectionGuard, Metrics};
-use crate::pipeline::{Acks, PipelineState, acks};
+use crate::pipeline::{Acks, PipelineState};
 use crate::server::auth::{
     AuthState, BearerTokenProvider, TokenAuth, principal_or_listener, token_auth_middleware,
 };
 use crate::server::autoparse::{Autoparser, Place, opens_json};
 use crate::server::client_ip::{ClientIpKey, TrustedProxies, attribute_client};
 use crate::server::content_encoding;
+use crate::server::drain::Connections;
 use crate::server::frame_clock::Clocked;
 use crate::server::ip_filter::IpFilter;
 use crate::server::tls::{Handshake, handshake, load_server_tls};
@@ -567,8 +567,17 @@ impl Accept {
     }
 
     /// Wait for `stream`'s first byte. False when none arrives within the
-    /// first byte timeout, counted, or the peer closes first.
-    pub(crate) async fn first_byte(&self, stream: &TcpStream) -> bool {
+    /// first byte timeout, counted, or the peer closes first, or `shutdown`
+    /// comes while there is still no frame to finish.
+    pub(crate) async fn first_byte(
+        &self,
+        stream: &TcpStream,
+        shutdown: &CancellationToken,
+    ) -> bool {
+        shutdown.run_until_cancelled(self.peek_first(stream)).await == Some(true)
+    }
+
+    async fn peek_first(&self, stream: &TcpStream) -> bool {
         let mut byte = [0_u8; 1];
         match timeout(self.limits.first_byte, stream.peek(&mut byte)).await {
             Ok(Ok(read)) => read > 0,
@@ -750,27 +759,6 @@ async fn serve_connection<I>(
     }
 }
 
-/// How long the connections still open at shutdown get to finish: past the
-/// hold a held answer keeps, with time to write it.
-const CONNECTION_DRAIN: Duration = acks::SHUTDOWN_HOLD.saturating_add(Duration::from_secs(1));
-
-/// Wait no longer than [`CONNECTION_DRAIN`] for every connection to end, then
-/// `cut` the rest: none may reach the pipeline once the sinks are flushed.
-async fn drain(connections: TaskTracker, cut: CancellationToken) {
-    connections.close();
-    if tokio::time::timeout(CONNECTION_DRAIN, connections.wait())
-        .await
-        .is_err()
-    {
-        warn!(
-            open = connections.len(),
-            "HTTP connections still open at shutdown are dropped"
-        );
-        cut.cancel();
-        connections.wait().await;
-    }
-}
-
 /// Apply the server-wide admission limits: the global concurrency cap and the
 /// per-IP GCRA rate limit, behind the layer that attributes each request to
 /// its client.
@@ -931,8 +919,7 @@ pub(crate) async fn run_plain_server(
     accept: Accept,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let connections = TaskTracker::new();
-    let cut = CancellationToken::new();
+    let connections = Connections::default();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
@@ -958,26 +945,20 @@ pub(crate) async fn run_plain_server(
                 let shutdown = shutdown.clone();
                 let accept = accept.clone();
 
-                let cut = cut.clone();
                 connections.spawn(async move {
-                    let serve = async move {
-                        let _open = open;
-                        // No request yet, so shutdown ends the connection here.
-                        let spoke = shutdown.run_until_cancelled(accept.first_byte(&stream));
-                        if spoke.await != Some(true) {
-                            return;
-                        }
-                        let io = hyper_util::rt::TokioIo::new(stream);
-                        serve_connection(io, app, peer_addr, &accept, &shutdown).await;
-                    };
-                    cut.run_until_cancelled(serve).await;
+                    let _open = open;
+                    if !accept.first_byte(&stream, &shutdown).await {
+                        return;
+                    }
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    serve_connection(io, app, peer_addr, &accept, &shutdown).await;
                 });
             }
         }
     }
 
     drop(listener);
-    drain(connections, cut).await;
+    connections.drain(accept.transport).await;
 
     info!("HTTP server stopped");
     Ok(())
@@ -1033,8 +1014,7 @@ pub(crate) async fn run_tls_server(
     accept: Accept,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let connections = TaskTracker::new();
-    let cut = CancellationToken::new();
+    let connections = Connections::default();
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
@@ -1061,31 +1041,24 @@ pub(crate) async fn run_tls_server(
                 let shutdown = shutdown.clone();
                 let accept = accept.clone();
 
-                let cut = cut.clone();
                 connections.spawn(async move {
-                    let serve = async move {
-                        let _open = open;
-                        // No request yet, so shutdown ends the connection here.
-                        let ready = shutdown.run_until_cancelled(async {
-                            if !accept.first_byte(&stream).await {
-                                return None;
-                            }
-                            handshake(&tls, stream, peer_addr, &accept.metrics).await
-                        });
-                        let Some(Some(tls_stream)) = ready.await else {
-                            return;
-                        };
-                        let io = hyper_util::rt::TokioIo::new(tls_stream);
-                        serve_connection(io, app, peer_addr, &accept, &shutdown).await;
+                    let _open = open;
+                    if !accept.first_byte(&stream, &shutdown).await {
+                        return;
+                    }
+                    let secured = handshake(&tls, stream, peer_addr, &accept.metrics);
+                    let Some(Some(tls_stream)) = shutdown.run_until_cancelled(secured).await else {
+                        return;
                     };
-                    cut.run_until_cancelled(serve).await;
+                    let io = hyper_util::rt::TokioIo::new(tls_stream);
+                    serve_connection(io, app, peer_addr, &accept, &shutdown).await;
                 });
             }
         }
     }
 
     drop(listener);
-    drain(connections, cut).await;
+    connections.drain(accept.transport).await;
 
     info!("HTTP TLS server stopped");
     Ok(())
@@ -1577,7 +1550,7 @@ mod tests {
         }
         shutdown.cancel();
 
-        tokio::time::timeout(acks::SHUTDOWN_HOLD, server)
+        tokio::time::timeout(crate::pipeline::acks::SHUTDOWN_HOLD, server)
             .await
             .expect("stopped before the drain ran out")
             .unwrap()
