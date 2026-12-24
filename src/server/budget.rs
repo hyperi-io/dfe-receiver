@@ -35,66 +35,131 @@ pub const MAX_RECORDS: usize = crate::server::http::MAX_BATCH_EVENTS;
 /// attributes and every nested value, which is room for ten a record.
 pub const MAX_MESSAGES: usize = 10 * MAX_RECORDS;
 
-/// Most bytes of shared messages the converter may copy into the records
-/// beneath them, summed over every record.
+/// Most bytes of JSON text the converter may write from shared messages into
+/// the records beneath them, summed over every record.
 pub const MAX_COPIED_BYTES: usize = 64 * 1024 * 1024;
+
+/// What one JSON member takes besides its text: `"":"",`.
+const MEMBER: usize = 6;
+
+/// [`MEMBER`] inside a value written as text, its quotes escaped.
+const TEXT_MEMBER: usize = 10;
+
+/// The longest text of a whole number.
+const WHOLE: usize = 20;
+
+/// The longest text of a float with an exponent, or of one near enough to 1
+/// to need none.
+const FLOAT: usize = 24;
+
+/// The longest text of any float written without an exponent.
+const LONG_FLOAT: usize = 327;
+
+/// What each byte of a string takes in JSON.
+static ESCAPED: [u8; 256] = escaped_lengths(false);
+
+/// [`ESCAPED`] once more, for a string inside a value written as text.
+static ESCAPED_TWICE: [u8; 256] = escaped_lengths(true);
+
+const fn escaped_lengths(twice: bool) -> [u8; 256] {
+    let mut lengths = [1; 256];
+    let mut byte = 0;
+    while byte < 0x20 {
+        lengths[byte] = if twice { 7 } else { 6 };
+        byte += 1;
+    }
+    let short = [0x08, b'\t', b'\n', 0x0c, b'\r'];
+    let mut at = 0;
+    while at < short.len() {
+        lengths[short[at] as usize] = if twice { 3 } else { 2 };
+        at += 1;
+    }
+    let own = if twice { 4 } else { 2 };
+    lengths[b'"' as usize] = own;
+    lengths[b'\\' as usize] = own;
+    lengths
+}
+
+/// What the string `text` takes in JSON, its quotes left out.
+#[must_use]
+pub fn json_len(text: &[u8]) -> usize {
+    sum_lengths(text, &ESCAPED)
+}
+
+fn sum_lengths(text: &[u8], lengths: &[u8; 256]) -> usize {
+    text.iter()
+        .map(|&byte| usize::from(lengths[usize::from(byte)]))
+        .sum()
+}
 
 /// Deepest nesting walked, the depth past which prost refuses a message.
 const MAX_DEPTH: u32 = 100;
 
+/// What the converter does with one message type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Plain,
+    /// A record the converter emits.
+    Record,
+    /// Copied into every record beneath the message that holds it.
+    Shared,
+    /// Its own string and bytes fields are copied into every record beneath it.
+    Copying,
+}
+
 /// The fields of one message type that hold messages the walk descends into.
 pub struct Shape {
-    /// Whether one of these is a record the converter emits.
-    record: bool,
-    /// Whether the converter copies this message into every record beneath
-    /// the message that holds it.
-    shared: bool,
-    /// Whether the converter copies this message's own string and bytes
-    /// fields into every record beneath it.
-    copies_fields: bool,
+    kind: Kind,
+    /// Whether the converter writes this message as JSON inside a string.
+    text: bool,
+    /// The field holding bytes, which the converter writes as hex.
+    hex: Option<u32>,
     children: &'static [(u32, &'static Shape)],
 }
 
 impl Shape {
-    /// A message holding `children`.
-    pub const fn of(children: &'static [(u32, &'static Shape)]) -> Self {
+    const fn new(kind: Kind, children: &'static [(u32, &'static Shape)]) -> Self {
         Self {
-            record: false,
-            shared: false,
-            copies_fields: false,
+            kind,
+            text: false,
+            hex: None,
             children,
         }
+    }
+
+    /// A message holding `children`.
+    pub const fn of(children: &'static [(u32, &'static Shape)]) -> Self {
+        Self::new(Kind::Plain, children)
     }
 
     /// A record holding `children`.
     pub const fn record(children: &'static [(u32, &'static Shape)]) -> Self {
-        Self {
-            record: true,
-            shared: false,
-            copies_fields: false,
-            children,
-        }
+        Self::new(Kind::Record, children)
     }
 
     /// A message copied into every record beside it, holding `children`.
     pub const fn shared(children: &'static [(u32, &'static Shape)]) -> Self {
-        Self {
-            record: false,
-            shared: true,
-            copies_fields: false,
-            children,
-        }
+        Self::new(Kind::Shared, children)
     }
 
     /// A message whose own string and bytes fields are copied into every
     /// record beneath it, holding `children`.
     pub const fn copying(children: &'static [(u32, &'static Shape)]) -> Self {
-        Self {
-            record: false,
-            shared: false,
-            copies_fields: true,
-            children,
-        }
+        Self::new(Kind::Copying, children)
+    }
+
+    /// This message, written as JSON inside a string.
+    #[must_use]
+    pub const fn as_text(mut self) -> Self {
+        self.text = true;
+        self
+    }
+
+    /// This message, its field `tag` holding bytes.
+    #[must_use]
+    pub const fn hex(mut self, tag: u32) -> Self {
+        self.hex = Some(tag);
+        self
     }
 
     fn child(&self, tag: u32) -> Option<&'static Shape> {
@@ -132,6 +197,7 @@ pub fn admit(body: &[u8], shape: &Shape, what: &str) -> Result<()> {
 /// One field: its tag and the bytes of a length-delimited value.
 enum Field<'a> {
     Delimited(u32, &'a [u8]),
+    Fixed64(f64),
     Scalar,
     Group,
 }
@@ -147,7 +213,11 @@ fn next_field<'a>(buf: &mut &'a [u8]) -> Option<Field<'a>> {
             decode_varint(buf).ok()?;
             0
         }
-        WireType::SixtyFourBit => 8,
+        WireType::SixtyFourBit => {
+            let (bits, rest) = buf.split_first_chunk()?;
+            *buf = rest;
+            return Some(Field::Fixed64(f64::from_le_bytes(*bits)));
+        }
         WireType::ThirtyTwoBit => 4,
         WireType::LengthDelimited => {
             let len = usize::try_from(decode_varint(buf).ok()?).ok()?;
@@ -161,8 +231,45 @@ fn next_field<'a>(buf: &mut &'a [u8]) -> Option<Field<'a>> {
     Some(Field::Scalar)
 }
 
+/// The most JSON text the converter writes from `buf`, a shared message of
+/// `shape`, into one record. `text` is whether it sits in a value written as
+/// text.
+fn json_size(buf: &[u8], shape: &Shape, depth: u32, text: bool) -> usize {
+    let text = text || shape.text;
+    let (member, lengths) = if text {
+        (TEXT_MEMBER, &ESCAPED_TWICE)
+    } else {
+        (MEMBER, &ESCAPED)
+    };
+    let mut size = member;
+    let mut fields = buf;
+    while let Some(field) = next_field(&mut fields) {
+        let more = match field {
+            Field::Delimited(tag, value) => match shape.child(tag) {
+                Some(child) if depth < MAX_DEPTH => json_size(value, child, depth + 1, text),
+                // prost refuses a message nested past here.
+                Some(_) => 0,
+                None if shape.hex == Some(tag) => value.len().saturating_mul(2),
+                None => sum_lengths(value, lengths),
+            },
+            Field::Fixed64(number) => {
+                let near_one = number == 0.0 || (1e-5..1e17).contains(&number.abs());
+                if text || near_one || !number.is_finite() {
+                    FLOAT
+                } else {
+                    LONG_FLOAT
+                }
+            }
+            Field::Scalar => WHOLE,
+            Field::Group => 0,
+        };
+        size = size.saturating_add(more);
+    }
+    size
+}
+
 /// Walk one message of `shape`, whose records also carry `inherited` bytes of
-/// shared messages from above.
+/// JSON text from shared messages above.
 fn walk(
     buf: &[u8],
     shape: &Shape,
@@ -176,12 +283,11 @@ fn walk(
     while let Some(field) = next_field(&mut fields) {
         if let Field::Delimited(tag, value) = field {
             let copied = match shape.child(tag) {
-                Some(child) => child.shared,
-                None => shape.copies_fields,
+                Some(child) if child.kind == Kind::Shared => json_size(value, child, 0, false),
+                None if shape.kind == Kind::Copying => json_len(value),
+                _ => 0,
             };
-            if copied {
-                carried = carried.saturating_add(value.len());
-            }
+            carried = carried.saturating_add(copied);
         }
     }
 
@@ -189,14 +295,14 @@ fn walk(
     while let Some(field) = next_field(&mut fields) {
         let (tag, value) = match field {
             Field::Delimited(tag, value) => (tag, value),
-            Field::Scalar => continue,
+            Field::Fixed64(_) | Field::Scalar => continue,
             Field::Group => return Err("carries a protobuf group"),
         };
         let Some(child) = shape.child(tag) else {
             continue;
         };
         spent.messages += 1;
-        if child.record {
+        if child.kind == Kind::Record {
             spent.records += 1;
             spent.copied = spent.copied.saturating_add(carried);
         }
@@ -291,7 +397,8 @@ mod tests {
     }
 
     static LEAF: Shape = Shape::of(&[]);
-    static LABEL: Shape = Shape::shared(&[]);
+    static TEXT: Shape = Shape::of(&[]).as_text();
+    static LABEL: Shape = Shape::shared(&[(2, &TEXT)]).hex(3);
     static ITEM: Shape = Shape::record(&[(1, &LEAF)]);
     static GROUP: Shape = Shape::of(&[(1, &LABEL), (2, &ITEM)]);
     static REQUEST: Shape = Shape::of(&[(1, &GROUP)]);
@@ -304,15 +411,26 @@ mod tests {
 
     /// Each body and its verdict: the three budgets at and past their edge,
     /// a shared message after its records, a group, a copying message's own
-    /// field, and bodies prost refuses.
+    /// field, shared text JSON lengthens, and bodies prost refuses.
     #[test]
     fn a_request_over_any_budget_is_refused() {
         let items = |n: usize| field(2, &[]).repeat(n);
-        let label = |bytes: usize| field(1, &vec![b'x'; bytes]);
+        // A label of `count` bytes in its field `tag`.
+        let text = |tag: u32, byte: u8, count: usize| field(1, &field(tag, &vec![byte; count]));
+        let label = |length: usize| text(1, b'x', length - MEMBER);
+        let nested = |byte: u8, count: usize| field(1, &field(2, &field(1, &vec![byte; count])));
+        let floats = |number: f64, count: usize| {
+            let mut float = Vec::new();
+            prost::encoding::double::encode(1, &number, &mut float);
+            field(1, &float.repeat(count))
+        };
+        // Each label is copied this often, so 1,024 bytes of JSON is the cap.
         let copies = MAX_COPIED_BYTES / 1024;
-        let named =
-            |bytes: usize| field(1, &[field(3, &vec![b'x'; bytes]), items(copies)].concat());
-        let cases: [(&str, Vec<u8>, &Shape, Option<&str>); 11] = [
+        let labelled = |label: Vec<u8>| request(&[[label, items(copies)].concat()]);
+        let named = |byte: u8, bytes: usize| {
+            field(1, &[field(3, &vec![byte; bytes]), items(copies)].concat())
+        };
+        let cases: [(&str, Vec<u8>, &Shape, Option<&str>); 23] = [
             (
                 "records at the cap",
                 request(&[items(MAX_RECORDS)]),
@@ -333,13 +451,13 @@ mod tests {
             ),
             (
                 "shared bytes at the cap",
-                request(&[[label(1024), items(copies)].concat()]),
+                labelled(label(1024)),
                 &REQUEST,
                 None,
             ),
             (
                 "shared bytes past the cap",
-                request(&[[label(1025), items(copies)].concat()]),
+                labelled(label(1025)),
                 &REQUEST,
                 Some("shared bytes"),
             ),
@@ -351,14 +469,81 @@ mod tests {
             ),
             (
                 "a copying message's own field at the cap",
-                named(1024),
+                named(b'x', 1024),
                 &NAMED_REQUEST,
                 None,
             ),
             (
                 "a copying message's own field past the cap",
-                named(1025),
+                named(b'x', 1025),
                 &NAMED_REQUEST,
+                Some("shared bytes"),
+            ),
+            (
+                "shared control characters at the cap",
+                labelled(text(1, 0x01, 169)),
+                &REQUEST,
+                None,
+            ),
+            (
+                "shared control characters past the cap",
+                labelled(text(1, 0x01, 170)),
+                &REQUEST,
+                Some("shared bytes"),
+            ),
+            (
+                "shared quotes past the cap",
+                labelled(text(1, b'"', 510)),
+                &REQUEST,
+                Some("shared bytes"),
+            ),
+            (
+                "shared backslashes past the cap",
+                labelled(text(1, b'\\', 510)),
+                &REQUEST,
+                Some("shared bytes"),
+            ),
+            (
+                "shared bytes written as hex past the cap",
+                labelled(text(3, 0xff, 510)),
+                &REQUEST,
+                Some("shared bytes"),
+            ),
+            (
+                "a copying message's own control characters past the cap",
+                named(0x01, 171),
+                &NAMED_REQUEST,
+                Some("shared bytes"),
+            ),
+            (
+                "control characters in a value written as text at the cap",
+                labelled(nested(0x01, 144)),
+                &REQUEST,
+                None,
+            ),
+            (
+                "control characters in a value written as text past the cap",
+                labelled(nested(0x01, 145)),
+                &REQUEST,
+                Some("shared bytes"),
+            ),
+            (
+                "quotes in a value written as text past the cap",
+                labelled(nested(b'"', 253)),
+                &REQUEST,
+                Some("shared bytes"),
+            ),
+            ("short floats", labelled(floats(0.25, 40)), &REQUEST, None),
+            (
+                "floats 300 digits long past the cap",
+                labelled(floats(f64::MIN_POSITIVE, 4)),
+                &REQUEST,
+                Some("shared bytes"),
+            ),
+            (
+                "empty shared messages past the cap",
+                labelled(field(1, &field(2, &[]).repeat(102))),
+                &REQUEST,
                 Some("shared bytes"),
             ),
             (

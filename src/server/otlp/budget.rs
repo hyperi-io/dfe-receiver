@@ -18,9 +18,9 @@ use crate::server::budget::{self, Budgeted, Shape};
 
 static EMPTY: Shape = Shape::of(&[]);
 static KEY_VALUE: Shape = Shape::of(&[(2, &ANY_VALUE)]);
-static ANY_VALUE: Shape = Shape::of(&[(5, &ARRAY_VALUE), (6, &KEY_VALUE_LIST)]);
-static ARRAY_VALUE: Shape = Shape::of(&[(1, &ANY_VALUE)]);
-static KEY_VALUE_LIST: Shape = Shape::of(&[(1, &KEY_VALUE)]);
+static ANY_VALUE: Shape = Shape::of(&[(5, &ARRAY_VALUE), (6, &KEY_VALUE_LIST)]).hex(7);
+static ARRAY_VALUE: Shape = Shape::of(&[(1, &ANY_VALUE)]).as_text();
+static KEY_VALUE_LIST: Shape = Shape::of(&[(1, &KEY_VALUE)]).as_text();
 static RESOURCE: Shape = Shape::shared(&[(1, &KEY_VALUE)]);
 static SCOPE: Shape = Shape::shared(&[(3, &KEY_VALUE)]);
 

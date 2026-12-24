@@ -18,7 +18,7 @@ use serde::Deserialize;
 use crate::config::RawCapture;
 use crate::error::{Error, Result};
 use crate::server::autoparse::{self, Autoparser, Place};
-use crate::server::budget::{MAX_COPIED_BYTES, MAX_RECORDS};
+use crate::server::budget::{MAX_COPIED_BYTES, MAX_RECORDS, json_len};
 use crate::server::raw_capture;
 
 /// A single Splunk HEC event as sent to `/services/collector/event`.
@@ -169,12 +169,12 @@ pub struct RawMetadata {
 }
 
 impl RawMetadata {
-    /// Bytes of metadata copied into every line's record.
+    /// Bytes of JSON text the metadata adds to every line's record.
     fn copied_bytes(&self) -> usize {
         [&self.host, &self.source, &self.sourcetype, &self.index]
             .into_iter()
             .flatten()
-            .map(String::len)
+            .map(|text| json_len(text.as_bytes()))
             .sum()
     }
 }
@@ -425,7 +425,11 @@ mod tests {
         };
         let none = RawMetadata::default();
         let per_line = MAX_COPIED_BYTES / 1000;
-        let cases: [(&str, Result<usize>, Option<&str>); 6] = [
+        let control = RawMetadata {
+            host: Some("\u{1}".repeat(per_line / 6 + 1)),
+            ..RawMetadata::default()
+        };
+        let cases: [(&str, Result<usize>, Option<&str>); 7] = [
             (
                 "events at the cap",
                 parse_hec_events(events(MAX_RECORDS).as_bytes()).map(|e| e.len()),
@@ -454,6 +458,11 @@ mod tests {
             (
                 "metadata copied past the cap",
                 raw_lines(lines(1000).as_bytes(), &host(per_line + 1)).map(|l| l.len()),
+                Some("metadata"),
+            ),
+            (
+                "metadata JSON lengthens past the cap",
+                raw_lines(lines(1000).as_bytes(), &control).map(|l| l.len()),
                 Some("metadata"),
             ),
         ];
