@@ -277,7 +277,14 @@ fn every_kind_of_metric_fills_its_table_columns() {
         let request = pb::collector::metrics::v1::ExportMetricsServiceRequest {
             resource_metrics: vec![ResourceMetrics {
                 resource: Some(pb::resource::v1::Resource {
-                    attributes: vec![text("service.name")],
+                    // The last value of a repeated key is the one stored.
+                    attributes: vec![
+                        pb::common::v1::KeyValue {
+                            value: text("first").value,
+                            ..text("service.name")
+                        },
+                        text("service.name"),
+                    ],
                     ..Default::default()
                 }),
                 scope_metrics: vec![ScopeMetrics {

@@ -32,7 +32,8 @@ use crate::error::{Error, Result};
 pub const MAX_RECORDS: usize = crate::server::http::MAX_BATCH_EVENTS;
 
 /// Most messages of any kind one request may carry: records, their
-/// attributes and every nested value, which is room for ten a record.
+/// attributes, every nested value and each string of a [`Shape::string`]
+/// field, which is room for ten a record.
 pub const MAX_MESSAGES: usize = 10 * MAX_RECORDS;
 
 /// Most bytes of shared messages the converter may copy into the records
@@ -42,59 +43,55 @@ pub const MAX_COPIED_BYTES: usize = 64 * 1024 * 1024;
 /// Deepest nesting walked, the depth past which prost refuses a message.
 const MAX_DEPTH: u32 = 100;
 
+/// What the converter does with one message type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Plain,
+    /// A record the converter emits.
+    Record,
+    /// Copied into every record beneath the message that holds it.
+    Shared,
+    /// Its own string and bytes fields are copied into every record beneath it.
+    Copying,
+    /// One string of a repeated field, counted and never read as a message.
+    String,
+}
+
 /// The fields of one message type that hold messages the walk descends into.
 pub struct Shape {
-    /// Whether one of these is a record the converter emits.
-    record: bool,
-    /// Whether the converter copies this message into every record beneath
-    /// the message that holds it.
-    shared: bool,
-    /// Whether the converter copies this message's own string and bytes
-    /// fields into every record beneath it.
-    copies_fields: bool,
+    kind: Kind,
     children: &'static [(u32, &'static Shape)],
 }
 
 impl Shape {
+    const fn new(kind: Kind, children: &'static [(u32, &'static Shape)]) -> Self {
+        Self { kind, children }
+    }
+
     /// A message holding `children`.
     pub const fn of(children: &'static [(u32, &'static Shape)]) -> Self {
-        Self {
-            record: false,
-            shared: false,
-            copies_fields: false,
-            children,
-        }
+        Self::new(Kind::Plain, children)
     }
 
     /// A record holding `children`.
     pub const fn record(children: &'static [(u32, &'static Shape)]) -> Self {
-        Self {
-            record: true,
-            shared: false,
-            copies_fields: false,
-            children,
-        }
+        Self::new(Kind::Record, children)
     }
 
     /// A message copied into every record beside it, holding `children`.
     pub const fn shared(children: &'static [(u32, &'static Shape)]) -> Self {
-        Self {
-            record: false,
-            shared: true,
-            copies_fields: false,
-            children,
-        }
+        Self::new(Kind::Shared, children)
     }
 
     /// A message whose own string and bytes fields are copied into every
     /// record beneath it, holding `children`.
     pub const fn copying(children: &'static [(u32, &'static Shape)]) -> Self {
-        Self {
-            record: false,
-            shared: false,
-            copies_fields: true,
-            children,
-        }
+        Self::new(Kind::Copying, children)
+    }
+
+    /// One string of a repeated field.
+    pub const fn string() -> Self {
+        Self::new(Kind::String, &[])
     }
 
     fn child(&self, tag: u32) -> Option<&'static Shape> {
@@ -176,8 +173,8 @@ fn walk(
     while let Some(field) = next_field(&mut fields) {
         if let Field::Delimited(tag, value) = field {
             let copied = match shape.child(tag) {
-                Some(child) => child.shared,
-                None => shape.copies_fields,
+                Some(child) => child.kind == Kind::Shared,
+                None => shape.kind == Kind::Copying,
             };
             if copied {
                 carried = carried.saturating_add(value.len());
@@ -196,7 +193,7 @@ fn walk(
             continue;
         };
         spent.messages += 1;
-        if child.record {
+        if child.kind == Kind::Record {
             spent.records += 1;
             spent.copied = spent.copied.saturating_add(carried);
         }
@@ -209,7 +206,7 @@ fn walk(
         if spent.copied > MAX_COPIED_BYTES {
             return Err("copies more shared bytes into its records than one request may");
         }
-        if depth < MAX_DEPTH {
+        if depth < MAX_DEPTH && child.kind != Kind::String {
             walk(value, child, depth + 1, carried, spent)?;
         }
     }

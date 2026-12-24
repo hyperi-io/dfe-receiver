@@ -137,13 +137,14 @@ fn any_value_to_json(av: &pb::common::v1::AnyValue) -> serde_json::Value {
     }
 }
 
-/// Extract the `service.name` from resource attributes (used by HyperDX schema).
+/// The resource's `service.name`, its last value where the key repeats, which is
+/// the one the attribute map keeps.
 fn extract_service_name(resource: Option<&pb::resource::v1::Resource>) -> String {
     resource
         .and_then(|r| {
             r.attributes
                 .iter()
-                .find(|kv| kv.key == "service.name")
+                .rfind(|kv| kv.key == "service.name")
                 .and_then(|kv| kv.value.as_ref())
                 .and_then(|av| match &av.value {
                     Some(pb::common::v1::any_value::Value::StringValue(s)) => Some(s.clone()),
@@ -1152,26 +1153,36 @@ mod tests {
 
     /// The exporter leaves an unsent `SeverityText` empty, and this one names it.
     #[test]
-    fn an_empty_severity_text_is_named_from_the_number() {
-        for (number, sent, text) in [
-            (0, "", ""),
-            (1, "", "TRACE"),
-            (4, "", "TRACE"),
-            (5, "", "DEBUG"),
-            (9, "", "INFO"),
-            (13, "", "WARN"),
-            (17, "", "ERROR"),
-            (21, "", "FATAL"),
-            (24, "", "FATAL"),
-            (25, "", ""),
-            (17, "crit", "crit"),
+    fn a_log_row_fills_what_the_sender_left_empty() {
+        let severity = |severity_number, sent: &str| pb::logs::v1::LogRecord {
+            severity_number,
+            severity_text: sent.to_string(),
+            ..Default::default()
+        };
+        for (log, column, want) in [
+            (severity(0, ""), "SeverityText", ""),
+            (severity(1, ""), "SeverityText", "TRACE"),
+            (severity(4, ""), "SeverityText", "TRACE"),
+            (severity(5, ""), "SeverityText", "DEBUG"),
+            (severity(9, ""), "SeverityText", "INFO"),
+            (severity(13, ""), "SeverityText", "WARN"),
+            (severity(17, ""), "SeverityText", "ERROR"),
+            (severity(21, ""), "SeverityText", "FATAL"),
+            (severity(24, ""), "SeverityText", "FATAL"),
+            (severity(25, ""), "SeverityText", ""),
+            (severity(17, "crit"), "SeverityText", "crit"),
+            // Neither time sent.
+            (
+                severity(0, ""),
+                "Timestamp",
+                "1970-01-01 00:00:00.000000000",
+            ),
         ] {
+            let name = format!("{log:?} {column}");
             let mut request = one_log_request();
-            let log = &mut request.resource_logs[0].scope_logs[0].log_records[0];
-            log.severity_number = number;
-            log.severity_text = sent.to_string();
+            request.resource_logs[0].scope_logs[0].log_records = vec![log];
             let made = convert_logs(&request, OtlpMode::HyperDx).unwrap();
-            assert_eq!(lines(&made)[0]["SeverityText"], text, "{number} {sent:?}");
+            assert_eq!(lines(&made)[0][column], want, "{name}");
         }
     }
 
@@ -1191,15 +1202,18 @@ mod tests {
         let request = pb::collector::trace::v1::ExportTraceServiceRequest {
             resource_spans: vec![pb::trace::v1::ResourceSpans {
                 resource: Some(pb::resource::v1::Resource {
-                    attributes: vec![pb::common::v1::KeyValue {
-                        key: "service.name".to_string(),
-                        value: Some(pb::common::v1::AnyValue {
-                            value: Some(pb::common::v1::any_value::Value::StringValue(
-                                "my-service".to_string(),
-                            )),
-                        }),
-                        ..Default::default()
-                    }],
+                    // The last value of a repeated key is the one stored.
+                    attributes: ["first", "my-service"]
+                        .map(|name| pb::common::v1::KeyValue {
+                            key: "service.name".to_string(),
+                            value: Some(pb::common::v1::AnyValue {
+                                value: Some(pb::common::v1::any_value::Value::StringValue(
+                                    name.to_string(),
+                                )),
+                            }),
+                            ..Default::default()
+                        })
+                        .to_vec(),
                     ..Default::default()
                 }),
                 scope_spans: vec![pb::trace::v1::ScopeSpans {
@@ -1238,6 +1252,7 @@ mod tests {
         // HyperDX schema uses PascalCase
         assert_eq!(json["SpanName"], "GET /api/v1/users");
         assert_eq!(json["ServiceName"], "my-service");
+        assert_eq!(json["ResourceAttributes"]["service.name"], "my-service");
         let tid = json["TraceId"].as_str().unwrap();
         assert_eq!(tid.len(), 32);
         assert!(tid.chars().all(|c| c == 'a'));

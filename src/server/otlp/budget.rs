@@ -21,7 +21,9 @@ static KEY_VALUE: Shape = Shape::of(&[(2, &ANY_VALUE)]);
 static ANY_VALUE: Shape = Shape::of(&[(5, &ARRAY_VALUE), (6, &KEY_VALUE_LIST)]);
 static ARRAY_VALUE: Shape = Shape::of(&[(1, &ANY_VALUE)]);
 static KEY_VALUE_LIST: Shape = Shape::of(&[(1, &KEY_VALUE)]);
-static RESOURCE: Shape = Shape::shared(&[(1, &KEY_VALUE)]);
+static ENTITY_KEY: Shape = Shape::string();
+static ENTITY_REF: Shape = Shape::of(&[(3, &ENTITY_KEY), (4, &ENTITY_KEY)]);
+static RESOURCE: Shape = Shape::shared(&[(1, &KEY_VALUE), (3, &ENTITY_REF)]);
 static SCOPE: Shape = Shape::shared(&[(3, &KEY_VALUE)]);
 
 static LOG_RECORD: Shape = Shape::record(&[(5, &ANY_VALUE), (6, &KEY_VALUE)]);
@@ -168,7 +170,55 @@ mod tests {
         let scope_url = field(1, &field(2, &[url.clone(), gauges].concat()));
         let logs_resource_url = field(1, &[url.clone(), records].concat());
         let logs_scope_url = field(1, &field(2, &[url, empties(2, 100)].concat()));
-        let cases: [(&str, Vec<u8>, Admit, Option<&str>); 12] = [
+        // `s` read as a message is a group, which the walk refuses.
+        let keys =
+            |tag, key: &[u8], count| field(1, &field(1, &field(3, &field(tag, key).repeat(count))));
+        let refs = field(1, &field(1, &empties(3, MAX_MESSAGES)));
+        let traces_admit: Admit = admit::<ExportTraceServiceRequest>;
+        let metrics_admit: Admit = admit::<ExportMetricsServiceRequest>;
+        let cases: [(&str, Vec<u8>, Admit, Option<&str>); 19] = [
+            (
+                "entity refs past the cap, logs",
+                refs.clone(),
+                logs_admit,
+                Some("messages"),
+            ),
+            (
+                "entity refs past the cap, traces",
+                refs.clone(),
+                traces_admit,
+                Some("messages"),
+            ),
+            (
+                "entity refs past the cap, metrics",
+                refs,
+                metrics_admit,
+                Some("messages"),
+            ),
+            (
+                "entity id keys past the cap",
+                keys(3, b"", MAX_MESSAGES),
+                logs_admit,
+                Some("messages"),
+            ),
+            (
+                "entity description keys past the cap",
+                keys(4, b"", MAX_MESSAGES),
+                logs_admit,
+                Some("messages"),
+            ),
+            (
+                "an entity id key",
+                keys(3, b"service.name", 1),
+                logs_admit,
+                None,
+            ),
+            (
+                "an entity description key",
+                keys(4, b"service.name", 1),
+                logs_admit,
+                None,
+            ),
             (
                 "a logs resource schema url copied past the cap",
                 logs_resource_url,
