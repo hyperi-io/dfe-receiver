@@ -45,7 +45,7 @@ use crate::server::auth::{TokenAuth, grpc_auth_interceptor, principal_or_listene
 use crate::server::content_encoding;
 use crate::server::drain::{Cutter, drain_or_cut};
 use crate::server::grpc::{
-    count_connections, count_oversize, count_unsupported_encoding, handshake_connections,
+    count_oversize, count_unsupported_encoding, plain_connections, tls_connections,
 };
 use crate::server::http::{Accept, create_auth_state};
 use crate::server::tls::{Handshake, grpc_options, load_server_tls};
@@ -434,21 +434,16 @@ async fn run_grpc_server(
     info!(addr = %addr, mode = ?mode, tls = tls.is_some(), "OTLP gRPC server listening");
 
     let cut = Cutter::default();
-    let connections = count_connections(incoming, accept, &cut);
+    let stop = shutdown.clone().cancelled_owned();
     let serving = async {
         match tls {
             Some(tls) => {
-                router
-                    .serve_with_incoming_shutdown(
-                        handshake_connections(connections, tls, metrics),
-                        shutdown.clone().cancelled_owned(),
-                    )
-                    .await
+                let connections = tls_connections(incoming, accept, &cut, &shutdown, tls);
+                router.serve_with_incoming_shutdown(connections, stop).await
             }
             None => {
-                router
-                    .serve_with_incoming_shutdown(connections, shutdown.clone().cancelled_owned())
-                    .await
+                let connections = plain_connections(incoming, accept, &cut, &shutdown);
+                router.serve_with_incoming_shutdown(connections, stop).await
             }
         }
     };
