@@ -1782,7 +1782,7 @@ impl Default for LumberjackConfig {
             accept_unauthenticated: false,
             acknowledgements: AcknowledgementsConfig::default(),
             tcp_keepalive_secs: 60,
-            idle_timeout_ms: 600_000,
+            idle_timeout_ms: 0,
         }
     }
 }
@@ -1902,8 +1902,7 @@ pub struct SyslogConfig {
 
     /// How long a TCP or TLS connection may go with no frame before it is
     /// closed, in milliseconds. A frame part way in is the frame timeout's
-    /// (`server.connections.frame_timeout_ms`). 0, the default, keeps idle
-    /// connections.
+    /// (`server.connections.frame_timeout_ms`). 0 keeps idle connections.
     pub idle_timeout_ms: u64,
 
     /// TLS configuration (for secure syslog on port 6514).
@@ -1952,7 +1951,7 @@ impl Default for SyslogConfig {
             udp_batch_size: 64,
             udp_queue_size: 16 * 1024 * 1024,
             tcp_keepalive_secs: 60,
-            idle_timeout_ms: 0,
+            idle_timeout_ms: 600_000,
             raw_capture: RawCaptureConfig::default(),
             tls: TlsConfig::default(),
             auth: AuthConfig {
@@ -6093,6 +6092,33 @@ ingest_bindings:
         )
         .unwrap();
         config.validate().unwrap();
+    }
+
+    /// The raw TCP listeners' idle and keepalive defaults, which the example
+    /// config shows.
+    #[test]
+    fn the_example_shows_each_listeners_idle_and_keepalive_defaults() {
+        let example: serde_json::Value = scalo::yaml::from_str(
+            include_str!("../../config.example.yaml"),
+            "config.example.yaml",
+            scalo::yaml::Profile::Config,
+        )
+        .unwrap();
+        let defaults = serde_json::to_value(Config::default()).unwrap();
+        for (listener, idle_ms) in [
+            ("syslog", 600_000),
+            ("lumberjack", 0),
+            ("fluent", 0),
+            ("gelf", 0),
+        ] {
+            assert_eq!(defaults[listener]["idle_timeout_ms"], idle_ms, "{listener}");
+            for key in ["idle_timeout_ms", "tcp_keepalive_secs"] {
+                assert_eq!(
+                    example[listener][key], defaults[listener][key],
+                    "{listener}.{key}"
+                );
+            }
+        }
     }
 
     /// The example's `transport` flipped to grpc starts, so the example sets

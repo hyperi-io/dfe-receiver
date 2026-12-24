@@ -197,7 +197,7 @@ properties:
       acknowledgements:
         enabled: true
       tcp_keepalive_secs: 60
-      idle_timeout_ms: 600000
+      idle_timeout_ms: 0
   splunk_hec:
     description: Splunk HEC receiver configuration.
     $ref: "#/$defs/SplunkHecConfig"
@@ -251,7 +251,7 @@ properties:
       udp_batch_size: 64
       udp_queue_size: 16777216
       tcp_keepalive_secs: 60
-      idle_timeout_ms: 0
+      idle_timeout_ms: 600000
       tls:
         enabled: false
         profile: cnsa2
@@ -1684,7 +1684,7 @@ $defs:
         type: integer
         format: uint64
         minimum: 0
-        default: 600000
+        default: 0
   SplunkHecConfig:
     description: |-
       Splunk HEC (HTTP Event Collector) receiver configuration.
@@ -1889,12 +1889,11 @@ $defs:
         description: |-
           How long a TCP or TLS connection may go with no frame before it is
           closed, in milliseconds. A frame part way in is the frame timeout's
-          (`server.connections.frame_timeout_ms`). 0, the default, keeps idle
-          connections.
+          (`server.connections.frame_timeout_ms`). 0 keeps idle connections.
         type: integer
         format: uint64
         minimum: 0
-        default: 0
+        default: 600000
       tls:
         description: TLS configuration (for secure syslog on port 6514).
         $ref: "#/$defs/TlsConfig"

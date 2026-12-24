@@ -231,7 +231,7 @@
           "enabled": true
         },
         "tcp_keepalive_secs": 60,
-        "idle_timeout_ms": 600000
+        "idle_timeout_ms": 0
       }
     },
     "splunk_hec": {
@@ -295,7 +295,7 @@
         "udp_batch_size": 64,
         "udp_queue_size": 16777216,
         "tcp_keepalive_secs": 60,
-        "idle_timeout_ms": 0,
+        "idle_timeout_ms": 600000,
         "tls": {
           "enabled": false,
           "profile": "cnsa2",
@@ -1859,7 +1859,7 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "default": 600000
+          "default": 0
         }
       }
     },
@@ -2072,11 +2072,11 @@
           "default": 60
         },
         "idle_timeout_ms": {
-          "description": "How long a TCP or TLS connection may go with no frame before it is\nclosed, in milliseconds. A frame part way in is the frame timeout's\n(`server.connections.frame_timeout_ms`). 0, the default, keeps idle\nconnections.",
+          "description": "How long a TCP or TLS connection may go with no frame before it is\nclosed, in milliseconds. A frame part way in is the frame timeout's\n(`server.connections.frame_timeout_ms`). 0 keeps idle connections.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "default": 0
+          "default": 600000
         },
         "tls": {
           "description": "TLS configuration (for secure syslog on port 6514).",
