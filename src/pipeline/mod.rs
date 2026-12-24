@@ -872,8 +872,7 @@ impl PipelineState {
     }
 
     /// What `/readyz` answers: every listener the server enabled is bound and
-    /// serving, there is no pressure, and no buffer or spool is full. NOT sink
-    /// health.
+    /// serving, and there is no pressure. NOT sink health.
     ///
     /// False until [`watch_listeners`](Self::watch_listeners) declares the
     /// listeners, so a probe that lands before the server starts cannot pass.
@@ -891,7 +890,13 @@ impl PipelineState {
             .is_some_and(|listeners| listeners.iter().all(BoundAddr::is_serving));
 
         // Not ready under high pressure (originator brake source of truth).
-        serving && !self.under_pressure() && !self.buffers_full()
+        serving && !self.under_pressure()
+    }
+
+    /// What `/readyz` on the metrics port adds to the health registry:
+    /// [`probe_ready`](Self::probe_ready), and no buffer or spool is full.
+    pub fn takes_records(&self) -> bool {
+        self.probe_ready() && !self.buffers_full()
     }
 
     /// Whether some destination's buffer or spool can take no more records.
@@ -4531,7 +4536,7 @@ mod tests {
     /// Whether `/readyz` on the metrics port would answer 200: the app's check
     /// and every component the health registry holds.
     fn readyz(state: &PipelineState) -> bool {
-        state.probe_ready() && scalo::health::HealthRegistry::is_ready()
+        state.takes_records() && scalo::health::HealthRegistry::is_ready()
     }
 
     /// An at-enqueue pipeline whose one gRPC destination is down, after enough
