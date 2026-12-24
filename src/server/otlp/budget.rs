@@ -18,12 +18,13 @@ use crate::server::budget::{self, Budgeted, Shape};
 
 static EMPTY: Shape = Shape::of(&[]);
 static KEY_VALUE: Shape = Shape::of(&[(2, &ANY_VALUE)]);
-static ANY_VALUE: Shape = Shape::of(&[(5, &ARRAY_VALUE), (6, &KEY_VALUE_LIST)]);
-static ARRAY_VALUE: Shape = Shape::of(&[(1, &ANY_VALUE)]);
-static KEY_VALUE_LIST: Shape = Shape::of(&[(1, &KEY_VALUE)]);
+static ANY_VALUE: Shape = Shape::of(&[(5, &ARRAY_VALUE), (6, &KEY_VALUE_LIST)]).hex(7);
+static ARRAY_VALUE: Shape = Shape::of(&[(1, &ANY_VALUE)]).as_text();
+static KEY_VALUE_LIST: Shape = Shape::of(&[(1, &KEY_VALUE)]).as_text();
 static ENTITY_KEY: Shape = Shape::string();
-static ENTITY_REF: Shape = Shape::of(&[(3, &ENTITY_KEY), (4, &ENTITY_KEY)]);
-static RESOURCE: Shape = Shape::shared(&[(1, &KEY_VALUE), (3, &ENTITY_REF)]);
+static ENTITY_REF: Shape = Shape::unwritten(&[(3, &ENTITY_KEY), (4, &ENTITY_KEY)]);
+// HyperDX rows carry the service name in `ServiceName` as well.
+static RESOURCE: Shape = Shape::shared(&[(1, &KEY_VALUE), (3, &ENTITY_REF)]).column("service.name");
 static SCOPE: Shape = Shape::shared(&[(3, &KEY_VALUE)]);
 
 static LOG_RECORD: Shape = Shape::record(&[(5, &ANY_VALUE), (6, &KEY_VALUE)]);
@@ -147,6 +148,18 @@ mod tests {
 
     type Admit = fn(&[u8]) -> Result<()>;
 
+    /// Hold each body to its verdict: admitted, or refused with a message
+    /// holding the text.
+    fn check<const N: usize>(cases: [(&str, Vec<u8>, Admit, Option<&str>); N]) {
+        for (name, body, admit, refused) in cases {
+            match (admit(&body), refused) {
+                (Ok(()), None) => {}
+                (Err(e), Some(text)) => assert!(e.to_string().contains(text), "{name}: {e}"),
+                (got, want) => panic!("{name}: got {got:?}, want refusal {want:?}"),
+            }
+        }
+    }
+
     /// Each OTLP layout over its budget, and prost decoding what the budget admits.
     #[test]
     fn an_export_over_budget_is_refused_before_it_decodes() {
@@ -170,13 +183,115 @@ mod tests {
         let scope_url = field(1, &field(2, &[url.clone(), gauges].concat()));
         let logs_resource_url = field(1, &[url.clone(), records].concat());
         let logs_scope_url = field(1, &field(2, &[url, empties(2, 100)].concat()));
+        let traces_admit: Admit = admit::<ExportTraceServiceRequest>;
+        let metrics_admit: Admit = admit::<ExportMetricsServiceRequest>;
+        // 40 MiB of copies under any key but the one written twice.
+        let named = |key: &str| {
+            let value = field(2, &field(1, &vec![b'x'; 40 << 20 >> 5]));
+            let entry = field(1, &[field(1, key.as_bytes()), value].concat());
+            field(1, &[field(1, &entry), field(2, &empties(2, 32))].concat())
+        };
+        let cases: [(&str, Vec<u8>, Admit, Option<&str>); 14] = [
+            (
+                "a service name written twice past the cap",
+                named("service.name"),
+                logs_admit,
+                Some("shared bytes"),
+            ),
+            (
+                "the same text under another key",
+                named("service.host"),
+                logs_admit,
+                None,
+            ),
+            (
+                "a logs resource schema url copied past the cap",
+                logs_resource_url,
+                logs_admit,
+                Some("shared bytes"),
+            ),
+            (
+                "a logs scope schema url copied past the cap",
+                logs_scope_url,
+                logs_admit,
+                Some("shared bytes"),
+            ),
+            (
+                "a resource schema url copied past the cap",
+                resource_url,
+                metrics_admit,
+                Some("shared bytes"),
+            ),
+            (
+                "a scope schema url copied past the cap",
+                scope_url,
+                metrics_admit,
+                Some("shared bytes"),
+            ),
+            (
+                "records at the cap",
+                logs(&empties(2, MAX_RECORDS)),
+                logs_admit,
+                None,
+            ),
+            (
+                "records past the cap",
+                logs(&empties(2, MAX_RECORDS + 1)),
+                logs_admit,
+                Some("records"),
+            ),
+            (
+                "one record, attributes past the cap",
+                logs(&attributes),
+                logs_admit,
+                Some("messages"),
+            ),
+            (
+                "one body, nested values past the cap",
+                logs(&nested),
+                logs_admit,
+                Some("messages"),
+            ),
+            (
+                "a resource copied past the cap",
+                shared,
+                logs_admit,
+                Some("shared bytes"),
+            ),
+            ("spans past the cap", spans, traces_admit, Some("records")),
+            (
+                "data points past the cap",
+                points,
+                metrics_admit,
+                Some("records"),
+            ),
+            ("empty", Vec::new(), logs_admit, None),
+        ];
+        check(cases);
+
+        let admitted =
+            ExportLogsServiceRequest::decode(&logs(&empties(2, MAX_RECORDS))[..]).unwrap();
+        assert_eq!(
+            admitted.resource_logs[0].scope_logs[0].log_records.len(),
+            MAX_RECORDS
+        );
+    }
+
+    /// Entity refs and their keys are counted, never copied and never read as
+    /// messages.
+    #[test]
+    fn entity_refs_count_against_the_budget() {
+        let logs_admit: Admit = admit::<ExportLogsServiceRequest>;
+        let traces_admit: Admit = admit::<ExportTraceServiceRequest>;
+        let metrics_admit: Admit = admit::<ExportMetricsServiceRequest>;
+        let entity = field(1, &field(3, &field(2, &vec![b'x'; 1 << 20])));
+        let entity = field(1, &[entity, field(2, &empties(2, 100))].concat());
         // `s` read as a message is a group, which the walk refuses.
         let keys =
             |tag, key: &[u8], count| field(1, &field(1, &field(3, &field(tag, key).repeat(count))));
         let refs = field(1, &field(1, &empties(3, MAX_MESSAGES)));
-        let traces_admit: Admit = admit::<ExportTraceServiceRequest>;
-        let metrics_admit: Admit = admit::<ExportMetricsServiceRequest>;
-        let cases: [(&str, Vec<u8>, Admit, Option<&str>); 19] = [
+        check([
+            ("an entity's text, never copied", entity, logs_admit, None),
             (
                 "entity refs past the cap, logs",
                 refs.clone(),
@@ -219,87 +334,6 @@ mod tests {
                 logs_admit,
                 None,
             ),
-            (
-                "a logs resource schema url copied past the cap",
-                logs_resource_url,
-                logs_admit,
-                Some("shared bytes"),
-            ),
-            (
-                "a logs scope schema url copied past the cap",
-                logs_scope_url,
-                logs_admit,
-                Some("shared bytes"),
-            ),
-            (
-                "a resource schema url copied past the cap",
-                resource_url,
-                admit::<ExportMetricsServiceRequest>,
-                Some("shared bytes"),
-            ),
-            (
-                "a scope schema url copied past the cap",
-                scope_url,
-                admit::<ExportMetricsServiceRequest>,
-                Some("shared bytes"),
-            ),
-            (
-                "records at the cap",
-                logs(&empties(2, MAX_RECORDS)),
-                logs_admit,
-                None,
-            ),
-            (
-                "records past the cap",
-                logs(&empties(2, MAX_RECORDS + 1)),
-                logs_admit,
-                Some("records"),
-            ),
-            (
-                "one record, attributes past the cap",
-                logs(&attributes),
-                logs_admit,
-                Some("messages"),
-            ),
-            (
-                "one body, nested values past the cap",
-                logs(&nested),
-                logs_admit,
-                Some("messages"),
-            ),
-            (
-                "a resource copied past the cap",
-                shared,
-                logs_admit,
-                Some("shared bytes"),
-            ),
-            (
-                "spans past the cap",
-                spans,
-                admit::<ExportTraceServiceRequest>,
-                Some("records"),
-            ),
-            (
-                "data points past the cap",
-                points,
-                admit::<ExportMetricsServiceRequest>,
-                Some("records"),
-            ),
-            ("empty", Vec::new(), logs_admit, None),
-        ];
-        for (name, body, admit, refused) in cases {
-            match (admit(&body), refused) {
-                (Ok(()), None) => {}
-                (Err(e), Some(text)) => assert!(e.to_string().contains(text), "{name}: {e}"),
-                (got, want) => panic!("{name}: got {got:?}, want refusal {want:?}"),
-            }
-        }
-
-        let admitted =
-            ExportLogsServiceRequest::decode(&logs(&empties(2, MAX_RECORDS))[..]).unwrap();
-        assert_eq!(
-            admitted.resource_logs[0].scope_logs[0].log_records.len(),
-            MAX_RECORDS
-        );
+        ]);
     }
 }

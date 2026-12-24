@@ -17,7 +17,7 @@ use bytes::Bytes;
 use rmpv::Value;
 
 use crate::error::{Error, Result};
-use crate::server::budget::{MAX_COPIED_BYTES, MAX_RECORDS};
+use crate::server::budget::{MAX_COPIED_BYTES, MAX_RECORDS, json_len};
 use crate::server::fluent::scan::{Scan, Scanner};
 
 /// The `_source` this listener stamps on a record that carries none.
@@ -371,7 +371,7 @@ fn within_budget(tag: &str, entries: usize) -> std::result::Result<(), Refused> 
             "Fluent Forward message carries {entries} entries, past {MAX_RECORDS}"
         )));
     }
-    if tag.len().saturating_mul(entries) > MAX_COPIED_BYTES {
+    if json_len(tag.as_bytes()).saturating_mul(entries) > MAX_COPIED_BYTES {
         return Err(Refused::TooBig(format!(
             "Fluent Forward tag of {} bytes copied into {entries} entries is past {MAX_COPIED_BYTES} bytes",
             tag.len()
@@ -690,17 +690,23 @@ mod tests {
             &[0xc0],
         ]
         .concat();
-        let long_tag = Value::Array(vec![
-            Value::String("t".repeat(MAX_COPIED_BYTES / 2).into()),
-            Value::Binary([0x92, 0x00, 0x80].repeat(3)),
-        ]);
+        let long_tag = |byte: u8, count: usize| {
+            Value::Array(vec![
+                Value::String(char::from(byte).to_string().repeat(count).into()),
+                Value::Binary([0x92, 0x00, 0x80].repeat(3)),
+            ])
+        };
         let too_big = [
             ("forward entries", entries(MAX_RECORDS + 1)),
             (
                 "packed entries",
                 Value::Array(vec![Value::String("t".into()), Value::Binary(packed)]),
             ),
-            ("tag copies", long_tag),
+            ("tag copies", long_tag(b't', MAX_COPIED_BYTES / 2)),
+            (
+                "tag copies JSON lengthens",
+                long_tag(0x01, MAX_COPIED_BYTES / 12),
+            ),
             (
                 "a record nested 1024 deep",
                 Value::Array(vec![Value::String("t".into()), Value::Binary(deep)]),
