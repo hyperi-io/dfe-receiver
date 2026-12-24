@@ -204,6 +204,10 @@ struct Record<'a> {
     appname: Option<&'a str>,
     procid: Option<ProcIdText<'a>>,
     msgid: Option<&'a str>,
+    /// A Cisco sequence number ahead of the stamp.
+    sequence: Option<&'a str>,
+    /// The zone a Cisco stamp names after its time.
+    timezone: Option<&'a str>,
     structured_data: Vec<StructuredElement<&'a str>>,
     message: &'a str,
 }
@@ -219,6 +223,8 @@ impl<'a> Record<'a> {
             appname: None,
             procid: None,
             msgid: None,
+            sequence: None,
+            timezone: None,
             structured_data: Vec::new(),
             message,
         }
@@ -288,6 +294,8 @@ fn from_5424<'a>(line: &'a str, msg: syslog_loose::Message<&'a str>) -> Record<'
             ProcId::Name(s) => ProcIdText::Text(s),
         }),
         msgid: msg.msgid,
+        sequence: None,
+        timezone: None,
         structured_data: msg.structured_data,
         message: message.strip_prefix(BOM).unwrap_or(message),
     }
@@ -338,10 +346,11 @@ fn count_sd_elements(text: &str) -> usize {
 ///
 /// The header is `STAMP SP HOSTNAME SP TAG: MSG`. Cisco IOS may open it with a
 /// sequence number (`123456: `) and a clock marker (`*` or `.`), and ends its
-/// stamp with a colon in place of a host: `.407 EST: %LINK-3-UPDOWN: ...`.
+/// stamp with a colon in place of a host: `.407 EST: %LINK-3-UPDOWN: ...`. A
+/// `UTC` or `GMT` stamp is read as UTC, and any other zone name in `zone`.
 fn parse_3164(pri: Option<u8>, rest: &str, zone: Offset, now: fn() -> Timestamp) -> Record<'_> {
     let whole = Record::body(pri, rest.trim_start());
-    let Some(stamp_at) = stamp_start(rest) else {
+    let Some((stamp_at, sequence)) = stamp_start(rest) else {
         return whole;
     };
     let Some(stamp) = read_stamp(&rest[stamp_at..], zone, now) else {
@@ -349,13 +358,19 @@ fn parse_3164(pri: Option<u8>, rest: &str, zone: Offset, now: fn() -> Timestamp)
     };
     let mut record = Record {
         timestamp: Some(stamp.at),
+        sequence,
         ..whole
     };
     let after = stamp.rest;
     if let Some(body) = after.strip_prefix(':') {
         record.message = body.trim_start();
-    } else if let Some(body) = stamp.fractional.then(|| zone_colon(after)).flatten() {
+    } else if let Some((name, body)) = zone_colon(after, stamp.fractional) {
+        record.timezone = Some(name);
         record.message = body;
+        if !stamp.own_offset && matches!(name, "UTC" | "GMT") {
+            let civil = record.timestamp.as_ref().map(ZonedDateTime::datetime);
+            record.timestamp = civil.and_then(|at| at.to_zoned_datetime(TimeZone::UTC).ok());
+        }
     } else if after.starts_with(char::is_whitespace) || after.is_empty() {
         let (hostname, tag, message) = header_fields(after.trim_start());
         record.hostname = hostname;
@@ -371,22 +386,20 @@ fn parse_3164(pri: Option<u8>, rest: &str, zone: Offset, now: fn() -> Timestamp)
     record
 }
 
-/// Where the stamp starts, past any Cisco sequence number and clock marker.
-fn stamp_start(rest: &str) -> Option<usize> {
+/// Where the stamp starts, past any Cisco sequence number and clock marker,
+/// and that sequence number.
+fn stamp_start(rest: &str) -> Option<(usize, Option<&str>)> {
     let b = rest.as_bytes();
     let digits = b.iter().take_while(|d| d.is_ascii_digit()).count();
-    let mut at = if digits > 0 && b[digits..].starts_with(b": ") {
-        digits + 2
-    } else {
-        0
-    };
+    let sequence = (digits > 0 && b[digits..].starts_with(b": ")).then(|| &rest[..digits]);
+    let mut at = sequence.map_or(0, |number| number.len() + 2);
     if matches!(b.get(at), Some(b'*' | b'.')) {
         at += 1;
     }
     let s = &b[at..];
     let opens = s.get(..3).and_then(month_number).is_some() && s.get(3) == Some(&b' ')
         || s.len() > 4 && s[..4].iter().all(u8::is_ascii_digit) && s[4] == b'-';
-    opens.then_some(at)
+    opens.then_some((at, sequence))
 }
 
 /// A stamp read off the front of a header.
@@ -394,6 +407,8 @@ struct Stamp<'a> {
     at: ZonedDateTime,
     /// The stamp carried fractional seconds.
     fractional: bool,
+    /// The stamp carried its offset from UTC.
+    own_offset: bool,
     /// The header after the stamp.
     rest: &'a str,
 }
@@ -410,6 +425,7 @@ fn read_stamp(s: &str, zone: Offset, now: fn() -> Timestamp) -> Option<Stamp<'_>
         return Some(Stamp {
             at,
             fractional: false,
+            own_offset: true,
             rest: &s[end..],
         });
     }
@@ -457,6 +473,7 @@ fn read_stamp(s: &str, zone: Offset, now: fn() -> Timestamp) -> Option<Stamp<'_>
     Some(Stamp {
         at: civil.to_zoned_datetime(zone).ok()?,
         fractional,
+        own_offset: false,
         rest: &s[at..],
     })
 }
@@ -511,12 +528,28 @@ fn number(b: &[u8], at: usize, max: usize) -> Option<(u32, usize)> {
     Some((value, at + digits))
 }
 
-/// The body after a Cisco zone abbreviation and colon: ` EST: body`.
-fn zone_colon(after: &str) -> Option<&str> {
-    let zone = after.strip_prefix(' ')?;
-    let len = zone.bytes().take_while(u8::is_ascii_alphanumeric).count();
-    let body = zone.get(len..)?.strip_prefix(':').filter(|_| len > 0)?;
-    (body.is_empty() || body.starts_with(char::is_whitespace)).then(|| body.trim_start())
+/// The zone name and body after a Cisco stamp: ` EST: body`.
+///
+/// With no fraction a token closing in a colon is as likely a host, so it is a
+/// zone only when spelt like one and followed by a `%` mnemonic.
+fn zone_colon(after: &str, fractional: bool) -> Option<(&str, &str)> {
+    let rest = after.strip_prefix(' ')?;
+    let len = rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
+    let (name, tail) = rest.split_at_checked(len)?;
+    let body = tail.strip_prefix(':').filter(|_| len > 0)?;
+    if !(body.is_empty() || body.starts_with(char::is_whitespace)) {
+        return None;
+    }
+    let body = body.trim_start();
+    (fractional || (spelt_as_a_zone(name) && body.starts_with('%'))).then_some((name, body))
+}
+
+/// Three to five capitals ending in `T`, as most zone names do, or `UTC` or `MSK`.
+fn spelt_as_a_zone(name: &str) -> bool {
+    matches!(name, "UTC" | "MSK")
+        || (3..=5).contains(&name.len())
+            && name.ends_with('T')
+            && name.bytes().all(|b| b.is_ascii_uppercase())
 }
 
 /// A tag: its name and any pid.
@@ -623,6 +656,12 @@ impl Serialize for Output<'_, '_> {
         }
         if let Some(msgid) = r.msgid {
             map.serialize_entry("msgid", msgid)?;
+        }
+        if let Some(sequence) = r.sequence {
+            map.serialize_entry("sequence", sequence)?;
+        }
+        if let Some(timezone) = r.timezone {
+            map.serialize_entry("timezone", timezone)?;
         }
         if !r.structured_data.is_empty() {
             map.serialize_entry("structured_data", &Elements(&r.structured_data))?;
@@ -948,6 +987,30 @@ mod tests {
             None,
             "123456: %SYS-5-CONFIG_I: Configured",
         ),
+        case(
+            "cisco_zone_without_a_fraction",
+            "<189>Mar  1 18:46:11 EST: %SYS-5-CONFIG_I: Configured from console by vty0",
+            None,
+            None,
+            None,
+            "%SYS-5-CONFIG_I: Configured from console by vty0",
+        ),
+        case(
+            "host_spelt_like_a_zone_without_a_mnemonic",
+            "<13>Oct 11 22:14:15 BOOT: hello",
+            Some("BOOT"),
+            None,
+            None,
+            "hello",
+        ),
+        case(
+            "host_before_a_mnemonic",
+            "<166>Oct 11 22:14:15 asa01: %ASA-6-302021: Teardown",
+            Some("asa01"),
+            None,
+            None,
+            "%ASA-6-302021: Teardown",
+        ),
         // Fractional seconds ahead of a host.
         case(
             "fraction_then_host_and_tag",
@@ -1250,6 +1313,44 @@ mod tests {
             let want = (c.hostname, c.appname, c.procid, c.message);
             if got != want {
                 failures.push(format!("{}: got {got:?}, want {want:?}", c.name));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+
+    /// A Cisco line's sequence number and zone name each have a field.
+    #[test]
+    fn a_cisco_sequence_number_and_zone_are_kept() {
+        let east = Offset::from_seconds(10 * 3600).unwrap();
+        #[rustfmt::skip]
+        let cases: &[(&str, Option<&str>, Option<&str>, &str)] = &[
+            ("<180>3188044: Jun  2 2026 15:54:02.964 GMT: %X-4-Y: text",
+                Some("3188044"), Some("GMT"), "2026-06-02T15:54:02.964+00:00"),
+            ("<189>Jun  2 15:54:02.964 UTC: %X-4-Y: text",
+                None, Some("UTC"), "2026-06-02T15:54:02.964+00:00"),
+            ("<189>000123: *Mar  1 18:46:11 GMT: %X-4-Y: text",
+                Some("000123"), Some("GMT"), "2026-03-01T18:46:11+00:00"),
+            ("<189>45: .Mar  1 18:46:11.407 AEDT: %X-4-Y: text",
+                Some("45"), Some("AEDT"), "2026-03-01T18:46:11.407+10:00"),
+            ("<189>*Mar  1 18:46:11 EST: %X-4-Y: text",
+                None, Some("EST"), "2026-03-01T18:46:11+10:00"),
+            ("<189>7: Mar  1 18:46:11.407: %X-4-Y: text",
+                Some("7"), None, "2026-03-01T18:46:11.407+10:00"),
+            ("<189>Mar  1 18:46:11: %X-4-Y: text",
+                None, None, "2026-03-01T18:46:11+10:00"),
+        ];
+        let mut failures = Vec::new();
+        for (raw, sequence, timezone, at) in cases {
+            let json = to_json(raw, east, RawCapture::OFF);
+            let got = (
+                field(&json, "sequence"),
+                field(&json, "timezone"),
+                field(&json, "timestamp"),
+                field(&json, "message"),
+            );
+            let want = (*sequence, *timezone, Some(*at), Some("%X-4-Y: text"));
+            if got != want || field(&json, "hostname").is_some() {
+                failures.push(format!("{raw}: got {got:?}, want {want:?}"));
             }
         }
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
