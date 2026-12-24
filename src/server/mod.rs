@@ -35,6 +35,7 @@ pub mod netflow;
 pub mod otlp;
 pub mod prometheus_rw;
 pub mod raw_capture;
+mod rows;
 pub mod sflow;
 pub mod splunk_hec;
 pub mod syslog;

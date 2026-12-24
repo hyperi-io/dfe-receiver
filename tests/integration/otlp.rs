@@ -61,8 +61,6 @@ struct Started {
 
 /// Start the OTLP handler and wait for both listeners to bind.
 async fn start_otlp_handler(config: Config) -> Started {
-    let metrics = Arc::new(Metrics::default());
-    let shutdown = CancellationToken::new();
     let pipeline = Arc::new(
         PipelineState::new(
             SharedConfig::new(config.clone()),
@@ -71,7 +69,13 @@ async fn start_otlp_handler(config: Config) -> Started {
         .await
         .expect("Failed to create pipeline"),
     );
+    start_on(&config, pipeline).await
+}
 
+/// Start the OTLP handler on `pipeline`.
+async fn start_on(config: &Config, pipeline: Arc<PipelineState>) -> Started {
+    let metrics = Arc::new(Metrics::default());
+    let shutdown = CancellationToken::new();
     let handler = OtlpHandler::new(config.otlp.clone(), pipeline, metrics.clone());
     let grpc_bound = handler.grpc_bound_addr();
     let http_bound = handler.http_bound_addr();
@@ -919,4 +923,151 @@ async fn an_export_past_the_record_budget_is_refused_before_it_decodes() {
         "SIGTERM did not end the receiver. Log:\n{}",
         receiver.log_text()
     );
+}
+
+/// The memory guard's limit in [`start_counted`], which caps a request at
+/// 75 MiB.
+const GUARD_LIMIT: u64 = 100 << 20;
+
+/// Start the OTLP handler on a pipeline whose memory guard counts nothing but
+/// what requests reserve.
+async fn start_counted(config: Config) -> (Started, Arc<PipelineState>) {
+    use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
+
+    let guard = MemoryGuard::with_usage_source(
+        MemoryGuardConfig {
+            limit_bytes: GUARD_LIMIT,
+            pressure_threshold: 0.8,
+            ..Default::default()
+        },
+        UsageSource::Reservations,
+    );
+    let pipeline = Arc::new(
+        PipelineState::with_governor(
+            SharedConfig::new(config.clone()),
+            CancellationToken::new(),
+            None,
+            Some(Arc::new(guard)),
+        )
+        .await
+        .expect("pipeline init"),
+    );
+    (start_on(&config, Arc::clone(&pipeline)).await, pipeline)
+}
+
+/// A logs export of one record with `length` bytes of body.
+fn long_logs_request(length: usize) -> pb::collector::logs::v1::ExportLogsServiceRequest {
+    use pb::common::v1::{AnyValue, any_value};
+
+    let mut request = build_logs_request();
+    request.resource_logs[0].scope_logs[0].log_records[0].body = Some(AnyValue {
+        value: Some(any_value::Value::StringValue("x".repeat(length))),
+    });
+    request
+}
+
+/// What an export reserved is given back when its client goes away while it is
+/// in the send, and when prost refuses what the walk admitted.
+#[tokio::test]
+async fn an_exports_reservation_ends_with_the_request() {
+    use pb::collector::logs::v1::logs_service_client::LogsServiceClient;
+
+    // Takes connections and never answers, so a send stays in flight.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = test_config();
+    config.loader.transport = "grpc".to_string();
+    config.loader.grpc_endpoint = Some(format!("http://{}", silent.local_addr().unwrap()));
+    let accepting = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = silent.accept().await {
+            held.push(stream);
+        }
+    });
+    let (otlp, pipeline) = start_counted(config).await;
+    let reserved = || pipeline.memory_guard().reserved_bytes();
+    let wait = Duration::from_secs(10);
+
+    let mut client = LogsServiceClient::connect(format!("http://{}", otlp.grpc))
+        .await
+        .unwrap();
+    let grpc = tokio::spawn(async move { client.export(long_logs_request(1 << 20)).await.is_ok() });
+    assert!(
+        crate::common::eventually(wait, || reserved() > 1 << 20).await,
+        "a gRPC export in the send reserved {} bytes",
+        reserved()
+    );
+    grpc.abort();
+    assert!(
+        crate::common::eventually(wait, || reserved() == 0).await,
+        "a dropped gRPC export left {} bytes reserved",
+        reserved()
+    );
+
+    let post = |body: Vec<u8>| {
+        reqwest::Client::new()
+            .post(format!("http://{}/v1/logs", otlp.http))
+            .header("content-type", "application/x-protobuf")
+            .body(body)
+            .send()
+    };
+    let http = tokio::spawn(post(long_logs_request(1 << 20).encode_to_vec()));
+    assert!(
+        crate::common::eventually(wait, || reserved() > 1 << 20).await,
+        "an HTTP export in the send reserved {} bytes",
+        reserved()
+    );
+    http.abort();
+    assert!(
+        crate::common::eventually(wait, || reserved() == 0).await,
+        "a dropped HTTP export left {} bytes reserved",
+        reserved()
+    );
+
+    // A schema URL that is not UTF-8, which only prost looks at.
+    let broken = length_delimited(1, &length_delimited(3, &[0xff; 64]));
+    let answer = post(broken).await.unwrap();
+    assert_eq!(answer.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(reserved(), 0, "a refused export kept its reservation");
+
+    otlp.shutdown.cancel();
+    accepting.abort();
+}
+
+/// A gzipped gRPC export reserves for what it decodes to: beside 60 MiB of
+/// other requests one of 10 MiB has no room, though it is a few KiB on the
+/// wire, and past the cap it is refused for good.
+#[tokio::test]
+async fn a_compressed_export_reserves_its_decoded_size() {
+    use pb::collector::logs::v1::logs_service_client::LogsServiceClient;
+    use tonic::{Code, codec::CompressionEncoding};
+
+    let mut config = test_config();
+    config.otlp.max_message_size = 40 << 20;
+    let (otlp, pipeline) = start_counted(config).await;
+    let mut client = LogsServiceClient::connect(format!("http://{}", otlp.grpc))
+        .await
+        .unwrap()
+        .send_compressed(CompressionEncoding::Gzip);
+
+    let guard = pipeline.memory_guard();
+    guard.add_bytes(60 << 20);
+    let small = client.export(long_logs_request(100)).await;
+    assert!(small.is_ok(), "{small:?}");
+    let large = client.export(long_logs_request(10 << 20)).await;
+    assert_eq!(large.unwrap_err().code(), Code::Unavailable);
+    guard.release(60 << 20);
+
+    let alone = client.export(long_logs_request(10 << 20)).await;
+    assert!(alone.is_ok(), "{alone:?}");
+    let refused = client
+        .export(long_logs_request(30 << 20))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::InvalidArgument);
+    assert!(
+        refused.message().contains("server.max_request_memory"),
+        "{refused:?}"
+    );
+    assert_eq!(guard.reserved_bytes(), 0);
+    otlp.shutdown.cancel();
 }

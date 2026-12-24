@@ -33,6 +33,7 @@ use crate::error::{Error, Result};
 
 use super::proto;
 use crate::server::metric_record::{Exemplar, exemplar_fields};
+use crate::server::rows::Rows;
 use crate::server::time_text::{self, Fraction};
 
 /// The `_source` this listener stamps on a series that carries no `_source` label.
@@ -106,7 +107,7 @@ fn epoch_ms_to_ch_datetime(epoch_ms: i64) -> String {
 /// Buckets one native histogram may expand to, across both sides of zero. A
 /// histogram past it is refused as malformed: Prometheus emits at most 160 a
 /// side by default, and a span offset could otherwise ask for billions.
-const MAX_HISTOGRAM_BUCKETS: usize = 4096;
+pub(crate) const MAX_HISTOGRAM_BUCKETS: usize = 4096;
 
 /// The schema a native histogram with custom bucket bounds carries.
 const CUSTOM_BUCKETS_SCHEMA: i32 = -53;
@@ -359,9 +360,15 @@ fn native_sample_obj(
     obj
 }
 
+/// The refusal of a record serde_json can't write.
+#[allow(clippy::needless_pass_by_value)]
+fn unwritable(e: serde_json::Error) -> Error {
+    Error::Validation(format!("JSON serialisation failed: {e}"))
+}
+
 /// Native conversion: flat JSON with labels as top-level fields.
 fn convert_native(request: proto::WriteRequest) -> Result<Vec<Bytes>> {
-    let mut events = Vec::new();
+    let mut rows = Rows::default();
 
     for ts in request.timeseries {
         let labels = native_labels(&ts);
@@ -370,9 +377,7 @@ fn convert_native(request: proto::WriteRequest) -> Result<Vec<Bytes>> {
         for sample in &ts.samples {
             let obj = native_sample_obj(&labels, sample.value, sample.timestamp);
 
-            let json = serde_json::to_vec(&obj)
-                .map_err(|e| Error::Validation(format!("JSON serialisation failed: {e}")))?;
-            events.push(Bytes::from(json));
+            rows.push(&obj).map_err(unwritable)?;
         }
 
         // Emit one event per exemplar
@@ -401,21 +406,17 @@ fn convert_native(request: proto::WriteRequest) -> Result<Vec<Bytes>> {
                 );
             }
 
-            let json = serde_json::to_vec(&obj)
-                .map_err(|e| Error::Validation(format!("JSON serialisation failed: {e}")))?;
-            events.push(Bytes::from(json));
+            rows.push(&obj).map_err(unwritable)?;
         }
 
         // Emit one event per native histogram
         for histogram in &ts.histograms {
             let obj = native_histogram_obj(&labels, histogram)?;
-            let json = serde_json::to_vec(&obj)
-                .map_err(|e| Error::Validation(format!("JSON serialisation failed: {e}")))?;
-            events.push(Bytes::from(json));
+            rows.push(&obj).map_err(unwritable)?;
         }
     }
 
-    Ok(events)
+    Ok(rows.into_records())
 }
 
 /// One native-shape histogram event: the series labels plus every field the
@@ -479,7 +480,7 @@ fn convert_otel(request: &proto::WriteRequest, mode: PrometheusRwMode) -> Result
         .map(|m| (m.metric_family_name.as_str(), m.r#type))
         .collect();
 
-    let mut events = Vec::new();
+    let mut rows = Rows::default();
     let empty_resource = serde_json::Map::new();
 
     for ts in &request.timeseries {
@@ -504,7 +505,8 @@ fn convert_otel(request: &proto::WriteRequest, mode: PrometheusRwMode) -> Result
             _ => "gauge",
         };
 
-        let mut series_records: Vec<serde_json::Value> = Vec::new();
+        // The series' last record so far, not yet written: its exemplars go on it.
+        let mut last: Option<serde_json::Value> = None;
 
         // One record per sample
         for sample in &ts.samples {
@@ -527,37 +529,33 @@ fn convert_otel(request: &proto::WriteRequest, mode: PrometheusRwMode) -> Result
                     "resource": empty_resource,
                 }),
             };
-            series_records.push(json_value);
+            if let Some(record) = last.replace(json_value) {
+                rows.push(&record).map_err(unwritable)?;
+            }
         }
 
         // One record per native histogram
         for histogram in &ts.histograms {
-            if let Some(record) =
-                otel_histogram(histogram, metric_name, &attrs, &empty_resource, mode)?
-            {
-                series_records.push(record);
+            let record = otel_histogram(histogram, metric_name, &attrs, &empty_resource, mode)?;
+            if let Some(record) = record.and_then(|record| last.replace(record)) {
+                rows.push(&record).map_err(unwritable)?;
             }
         }
 
         // The series' exemplars ride on its last record, or on none.
         if !ts.exemplars.is_empty() {
-            match series_records
-                .last_mut()
-                .and_then(serde_json::Value::as_object_mut)
-            {
+            match last.as_mut().and_then(serde_json::Value::as_object_mut) {
                 Some(record) => record.extend(otel_exemplars(&ts.exemplars, mode)),
                 None => count_unrecorded("exemplar", ts.exemplars.len()),
             }
         }
 
-        for record in &series_records {
-            let json = serde_json::to_vec(record)
-                .map_err(|e| Error::Validation(format!("JSON serialisation failed: {e}")))?;
-            events.push(Bytes::from(json));
+        if let Some(record) = last {
+            rows.push(&record).map_err(unwritable)?;
         }
     }
 
-    Ok(events)
+    Ok(rows.into_records())
 }
 
 /// One native histogram as an OTel record: an exponential histogram for an

@@ -16,6 +16,7 @@ properties:
     default:
       bind_address: 0.0.0.0:8080
       max_body_size: 10485760
+      max_request_memory: 0
       request_timeout_ms: 30000
       max_concurrent_requests: 10000
       rate_limit:
@@ -571,6 +572,17 @@ $defs:
         format: uint
         minimum: 0
         default: 10485760
+      max_request_memory:
+        description: |-
+          Most memory in bytes one OTLP export, remote-write request or Vector
+          push may take while it is decoded, converted and sent, estimated from
+          its wire form before it is decoded. One past it is refused for good,
+          with a 400 or `INVALID_ARGUMENT`. Zero, the default, is three quarters of
+          the memory guard's limit, which is also the most it can be.
+        type: integer
+        format: uint
+        minimum: 0
+        default: 0
       request_timeout_ms:
         description: |-
           How long a request may take, in milliseconds, on the HTTP and OTLP

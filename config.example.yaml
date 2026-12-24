@@ -12,6 +12,7 @@
 server:
   bind_address: "0.0.0.0:8080"
   max_body_size: 10485760  # 10MB
+  max_request_memory: 0    # most memory one OTLP, remote-write or Vector request may take; 0 = three quarters of the memory guard's limit
   request_timeout_ms: 30000       # HTTP and OTLP HTTP, and the gRPC listeners add their ack hold
   max_concurrent_requests: 10000  # in-flight requests per HTTP listener, past it 503; 0 = unlimited
 

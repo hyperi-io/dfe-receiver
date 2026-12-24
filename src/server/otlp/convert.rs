@@ -26,6 +26,7 @@ use crate::error::{Error, Result};
 use crate::server::metric_record::{
     Exemplar, exemplar_fields, nanos_to_ch_datetime, nanos_to_rfc3339,
 };
+use crate::server::rows::Rows;
 
 /// OTLP conversion output mode.
 #[derive(
@@ -167,7 +168,7 @@ pub fn convert_logs(
     request: &pb::collector::logs::v1::ExportLogsServiceRequest,
     mode: OtlpMode,
 ) -> Result<Vec<Bytes>> {
-    let mut payloads = Vec::new();
+    let mut rows = Rows::default();
 
     for resource_logs in &request.resource_logs {
         let service_name = extract_service_name(resource_logs.resource.as_ref());
@@ -191,16 +192,14 @@ pub fn convert_logs(
                     }
                 };
 
-                let bytes = serde_json::to_vec(&json).map_err(|e| {
+                rows.push(&json).map_err(|e| {
                     Error::Validation(format!("OTLP log serialisation failed: {e}"))
                 })?;
-
-                payloads.push(Bytes::from(bytes));
             }
         }
     }
 
-    Ok(payloads)
+    Ok(rows.into_records())
 }
 
 /// Convert a single OTLP log record to HyperDX-compatible JSON.
@@ -307,7 +306,7 @@ pub fn convert_traces(
     request: &pb::collector::trace::v1::ExportTraceServiceRequest,
     mode: OtlpMode,
 ) -> Result<Vec<Bytes>> {
-    let mut payloads = Vec::new();
+    let mut rows = Rows::default();
 
     for resource_spans in &request.resource_spans {
         let service_name = extract_service_name(resource_spans.resource.as_ref());
@@ -334,16 +333,14 @@ pub fn convert_traces(
                     }
                 };
 
-                let bytes = serde_json::to_vec(&json).map_err(|e| {
+                rows.push(&json).map_err(|e| {
                     Error::Validation(format!("OTLP span serialisation failed: {e}"))
                 })?;
-
-                payloads.push(Bytes::from(bytes));
             }
         }
     }
 
-    Ok(payloads)
+    Ok(rows.into_records())
 }
 
 /// Convert a single OTLP span to HyperDX-compatible JSON.
@@ -501,7 +498,7 @@ pub fn convert_metrics(
     request: &pb::collector::metrics::v1::ExportMetricsServiceRequest,
     mode: OtlpMode,
 ) -> Result<Vec<Bytes>> {
-    let mut payloads = Vec::new();
+    let mut rows = Rows::default();
 
     for resource_metrics in &request.resource_metrics {
         let resource_attrs = resource_attributes_map(resource_metrics.resource.as_ref());
@@ -531,17 +528,16 @@ pub fn convert_metrics(
                             insert_set(record, description, &metric.description);
                             insert_set(record, unit, &metric.unit);
                         }
-                        let bytes = serde_json::to_vec(&point).map_err(|e| {
+                        rows.push(&point).map_err(|e| {
                             Error::Validation(format!("OTLP metric serialisation failed: {e}"))
                         })?;
-                        payloads.push(Bytes::from(bytes));
                     }
                 }
             }
         }
     }
 
-    Ok(payloads)
+    Ok(rows.into_records())
 }
 
 /// A histogram's bucket array, borrowed from its data point.

@@ -191,9 +191,10 @@ pub fn contract() -> DeploymentContract {
 
 /// The config keys the contract advertises as the deployment default. Each
 /// value is read from `Config::default()`, so the two cannot drift.
-const DEFAULT_CONFIG_KEYS: [&str; 44] = [
+const DEFAULT_CONFIG_KEYS: [&str; 45] = [
     "/server/bind_address",
     "/server/max_body_size",
+    "/server/max_request_memory",
     "/server/request_timeout_ms",
     "/server/auth/mode",
     "/grpc/enabled",

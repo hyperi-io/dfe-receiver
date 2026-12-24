@@ -1147,6 +1147,13 @@ pub struct ServerConfig {
     /// Maximum request body size in bytes.
     pub max_body_size: usize,
 
+    /// Most memory in bytes one OTLP export, remote-write request or Vector
+    /// push may take while it is decoded, converted and sent, estimated from
+    /// its wire form before it is decoded. One past it is refused for good,
+    /// with a 400 or `INVALID_ARGUMENT`. Zero, the default, is three quarters of
+    /// the memory guard's limit, which is also the most it can be.
+    pub max_request_memory: usize,
+
     /// How long a request may take, in milliseconds, on the HTTP and OTLP
     /// HTTP listeners (408). A held answer ends inside it. Both gRPC listeners
     /// add their acknowledgement hold to it, which starts once the body is
@@ -1205,6 +1212,7 @@ impl Default for ServerConfig {
         Self {
             bind_address: "0.0.0.0:8080".to_string(),
             max_body_size: 10 * 1024 * 1024, // 10MB
+            max_request_memory: 0,
             request_timeout_ms: 30_000,
             max_concurrent_requests: 10_000, // safe default for high-throughput ingest
             rate_limit: RateLimitConfig::default(),
