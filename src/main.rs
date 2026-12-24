@@ -260,7 +260,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     scalo::tls::install_default_provider();
-    let runtime = match tokio::runtime::Runtime::new() {
+    let runtime = match async_runtime() {
         Ok(runtime) => runtime,
         Err(e) => {
             eprintln!("fatal: the async runtime could not start: {e}");
@@ -270,6 +270,12 @@ fn main() -> ExitCode {
     let code = runtime.block_on(run());
     runtime.shutdown_timeout(SHUTDOWN_GRACE);
     code
+}
+
+/// The process's async runtime, never on fewer than 2 workers: on one, a call
+/// that blocks it stops the probes answering.
+fn async_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    scalo::runtime::multi_thread().build()
 }
 
 async fn run() -> ExitCode {
@@ -315,6 +321,33 @@ mod tests {
             app.load_config(Some(path)).expect("config loads");
             VersionCheckConfig::from_cascade_or(app.name(), "0.0.0", app.version_check_defaults())
         })
+    }
+
+    /// A CPU limit of 1 leaves tokio one worker, and a call that blocks it stops `/livez` answering.
+    #[test]
+    fn a_blocked_worker_leaves_another_for_the_probes() {
+        temp_env::with_var("TOKIO_WORKER_THREADS", Some("1"), || {
+            let runtime = async_runtime().expect("the runtime builds");
+            let (blocked, started) = std::sync::mpsc::channel();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            runtime.spawn(async move {
+                let _ = blocked.send(());
+                let _ = held.recv();
+            });
+            started.recv().expect("the blocking task starts");
+
+            let (answer, probe) = std::sync::mpsc::channel();
+            runtime.spawn(async move {
+                let _ = answer.send(());
+            });
+            let answered = probe.recv_timeout(Duration::from_secs(5));
+            drop(release);
+            assert!(
+                answered.is_ok(),
+                "{} worker(s): the probe task waited on the blocked one",
+                runtime.metrics().num_workers()
+            );
+        });
     }
 
     #[test]
