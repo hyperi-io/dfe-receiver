@@ -836,8 +836,8 @@ impl PipelineState {
     }
 
     /// The routes as they stand.
-    fn routes(&self) -> Arc<Routes> {
-        self.routes.load_full()
+    fn routes(&self) -> arc_swap::Guard<Arc<Routes>> {
+        self.routes.load()
     }
 
     /// The acknowledgement setting of listener `transport`, holding at most a
