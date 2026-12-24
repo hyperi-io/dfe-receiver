@@ -11,19 +11,23 @@
 //! The socket's receive buffer is set from `syslog.udp_recv_buffer_size`, and
 //! datagrams the kernel drops when it is full are counted from
 //! `/proc/net/udp`. Each wake reads every datagram ready, up to
-//! `syslog.udp_batch_size`, through `quinn-udp` (`recvmmsg` on Linux), and
-//! hands them to the pipeline as one batch.
+//! `syslog.udp_batch_size`, through `quinn-udp` (`recvmmsg` on Linux).
+//!
+//! The reads run on their own task, so a slow pipeline does not leave
+//! datagrams to overflow the kernel buffer. They pass over in a queue bounded
+//! by `syslog.udp_queue_size`, and a read that finds it full is counted as dropped.
 
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use quinn_udp::{RecvMeta, UdpSocketState};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -43,6 +47,9 @@ static SYSLOG_UDP_WARN: AtomicU64 = AtomicU64::new(0);
 /// datagrams coalesced by receive offload.
 const BUFFER_SIZE: usize = 64 * 1024;
 
+/// One datagram off the socket and its sender.
+type Datagram = (Bytes, SocketAddr);
+
 /// One UDP listener's settings.
 pub(super) struct UdpListener {
     pub(super) bind_addr: SocketAddr,
@@ -53,6 +60,7 @@ pub(super) struct UdpListener {
     pub(super) bound: BoundAddr,
     pub(super) recv_buffer_size: usize,
     pub(super) batch_size: usize,
+    pub(super) queue_size: usize,
 }
 
 /// Bind `addr` with a receive buffer of `recv_buffer_size` bytes, saying when
@@ -86,7 +94,7 @@ impl UdpListener {
     /// Read datagrams until `shutdown`.
     pub(super) async fn run(self, shutdown: CancellationToken) -> Result<()> {
         let socket = bind(self.bind_addr, self.recv_buffer_size)?;
-        let mut batch = Batch::new(&socket, self.batch_size)?;
+        let batch = Batch::new(&socket, self.batch_size)?;
         let local = socket.local_addr();
         let _serving = self.bound.publish(&local);
         info!(addr = %self.bind_addr, protocol = "udp", "Syslog UDP listener started");
@@ -100,28 +108,13 @@ impl UdpListener {
             drops.clone(),
         ));
 
-        let mut payloads: Vec<Bytes> = Vec::with_capacity(batch.capacity());
-        loop {
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break,
-                ready = socket.readable() => {
-                    if let Err(e) = ready {
-                        self.warn_recv(&e);
-                        continue;
-                    }
-                }
-            }
-            if let Err(e) = batch.receive(&socket) {
-                self.warn_recv(&e);
-            }
-            for (data, peer) in batch.datagrams() {
-                if let Some(payload) = self.convert(data, peer) {
-                    payloads.push(payload);
-                }
-            }
-            self.offer(&payloads).await;
-            payloads.clear();
+        let this = Arc::new(self);
+        let (handover, queued) = handover(this.queue_size);
+        let reader = Arc::clone(&this).read(socket, batch, handover, shutdown.clone());
+        let reader = tokio::spawn(reader);
+        this.send(queued, &shutdown).await;
+        if let Err(e) = reader.await {
+            return Err(Error::Server(format!("syslog UDP reader: {e}")));
         }
 
         info!("Syslog UDP listener stopping");
@@ -132,23 +125,117 @@ impl UdpListener {
         Ok(())
     }
 
+    /// Read the socket into the hand-over until `shutdown`.
+    async fn read(
+        self: Arc<Self>,
+        socket: UdpSocket,
+        mut batch: Batch,
+        handover: Handover,
+        shutdown: CancellationToken,
+    ) {
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                ready = socket.readable() => {
+                    if let Err(e) = ready {
+                        self.warn_recv(&e);
+                        continue;
+                    }
+                }
+            }
+            if let Err(e) = batch.receive(&socket) {
+                self.warn_recv(&e);
+            }
+            let admitted = self.admit(&batch);
+            if admitted.is_empty() {
+                continue;
+            }
+            if let Err(lost) = handover.give(admitted) {
+                self.lose(DropReason::QueueFull, lost);
+            }
+        }
+    }
+
+    /// The last read's datagrams the IP filter admits, copied out of the read
+    /// buffers.
+    fn admit(&self, batch: &Batch) -> Vec<Datagram> {
+        let mut bytes = BytesMut::with_capacity(batch.datagrams().map(|(d, _)| d.len()).sum());
+        let mut admitted = Vec::with_capacity(batch.datagrams().count());
+        for (data, peer) in batch.datagrams() {
+            // UDP has no connection to reject, so the filter runs per
+            // datagram, before the payload is read.
+            if !self.ip_filter.admits(peer, TRANSPORT, &self.metrics) {
+                continue;
+            }
+            self.metrics.inc_requests_total(TRANSPORT);
+            self.metrics
+                .add_bytes_received(TRANSPORT, data.len() as u64);
+            bytes.extend_from_slice(data);
+            admitted.push((bytes.split().freeze(), peer));
+        }
+        admitted
+    }
+
+    /// Count `lost` datagrams that were read and will not be sent.
+    fn lose(&self, reason: DropReason, lost: usize) {
+        for _ in 0..lost {
+            self.metrics.inc_requests_error(TRANSPORT);
+        }
+        self.metrics
+            .add_records_dropped(TRANSPORT, reason, lost as u64);
+    }
+
+    /// Convert what the reader queued and hand it to the pipeline, in batches
+    /// of up to `batch_size`, until the reader stops and the queue is empty.
+    async fn send(&self, mut queued: mpsc::UnboundedReceiver<Chunk>, shutdown: &CancellationToken) {
+        let mut payloads: Vec<Bytes> = Vec::with_capacity(self.batch_size);
+        let mut next: Option<Chunk> = None;
+        loop {
+            let first = match next.take() {
+                Some(chunk) => Some(chunk),
+                None => queued.recv().await,
+            };
+            let Some(first) = first else {
+                return;
+            };
+            let mut count = first.datagrams.len();
+            let mut held = vec![first];
+            while let Ok(chunk) = queued.try_recv() {
+                if count + chunk.datagrams.len() > self.batch_size {
+                    next = Some(chunk);
+                    break;
+                }
+                count += chunk.datagrams.len();
+                held.push(chunk);
+            }
+            for (data, peer) in held.iter().flat_map(|chunk| &chunk.datagrams) {
+                if let Some(payload) = self.convert(data, *peer) {
+                    payloads.push(payload);
+                }
+            }
+            let lost = self.offer(&payloads).await;
+            payloads.clear();
+            // A sink that stopped taking records must not hold up the exit.
+            if lost > 0 && shutdown.is_cancelled() {
+                break;
+            }
+        }
+        let mut left = next.map_or(0, |chunk| chunk.datagrams.len());
+        while let Some(chunk) = queued.recv().await {
+            left += chunk.datagrams.len();
+        }
+        self.lose(DropReason::Shutdown, left);
+    }
+
     fn warn_recv(&self, e: &io::Error) {
         if scalo::logger::log_debounced(&SYSLOG_UDP_WARN, 5000) {
             warn!(addr = %self.bind_addr, error = %e, "Syslog UDP recv error (throttled to 1/5s)");
         }
     }
 
-    /// One datagram as a pipeline payload, or `None` when it is refused or
-    /// does not convert.
+    /// One datagram as a pipeline payload, or `None` when it does not convert.
     fn convert(&self, data: &[u8], peer: SocketAddr) -> Option<Bytes> {
-        // UDP has no connection to reject, so the filter runs per datagram,
-        // before the payload is read.
-        if !self.ip_filter.admits(peer, TRANSPORT, &self.metrics) {
-            return None;
-        }
-        self.metrics.inc_requests_total(TRANSPORT);
-        self.metrics
-            .add_bytes_received(TRANSPORT, data.len() as u64);
         let raw = decode_lossy(data, &self.metrics);
         match self.converter.convert(&raw) {
             Ok(payload) => Some(payload),
@@ -162,10 +249,10 @@ impl UdpListener {
     }
 
     /// Hand one batch to the pipeline. A datagram has no answer to carry a
-    /// retry, so every record not taken is gone, and counted.
-    async fn offer(&self, payloads: &[Bytes]) {
+    /// retry, so every record not taken is gone, counted, and returned.
+    async fn offer(&self, payloads: &[Bytes]) -> usize {
         if payloads.is_empty() {
-            return;
+            return 0;
         }
         let outcome = self
             .pipeline
@@ -189,6 +276,50 @@ impl UdpListener {
         if let Some(e) = outcome.into_error() {
             debug!(error = %e, lost, "Syslog UDP batch not wholly taken");
         }
+        lost
+    }
+}
+
+/// One read's datagrams, holding their share of the queue until dropped.
+struct Chunk {
+    datagrams: Vec<Datagram>,
+    _share: OwnedSemaphorePermit,
+}
+
+/// The reader's end of the queue to the pipeline.
+struct Handover {
+    queue: mpsc::UnboundedSender<Chunk>,
+    free: Arc<Semaphore>,
+    limit: usize,
+}
+
+/// A queue holding up to `limit` bytes of datagrams.
+fn handover(limit: usize) -> (Handover, mpsc::UnboundedReceiver<Chunk>) {
+    let (queue, queued) = mpsc::unbounded_channel();
+    let limit = limit.min(Semaphore::MAX_PERMITS);
+    let free = Arc::new(Semaphore::new(limit));
+    (Handover { queue, free, limit }, queued)
+}
+
+impl Handover {
+    /// Queue one read without waiting, or `Err` with the datagrams lost when
+    /// there is no room for them.
+    fn give(&self, datagrams: Vec<Datagram>) -> std::result::Result<(), usize> {
+        let count = datagrams.len();
+        let size: usize = datagrams
+            .iter()
+            .map(|(data, _)| data.len() + size_of::<Datagram>())
+            .sum();
+        // A read larger than the whole queue goes in when the queue is empty.
+        let share = u32::try_from(size.min(self.limit)).unwrap_or(u32::MAX);
+        let Ok(share) = Arc::clone(&self.free).try_acquire_many_owned(share) else {
+            return Err(count);
+        };
+        let chunk = Chunk {
+            datagrams,
+            _share: share,
+        };
+        self.queue.send(chunk).map_err(|_| count)
     }
 }
 
@@ -212,10 +343,6 @@ impl Batch {
             meta: vec![RecvMeta::default(); capacity],
             received: Vec::with_capacity(capacity),
         })
-    }
-
-    fn capacity(&self) -> usize {
-        self.buffers.len()
     }
 
     /// The datagrams the last [`receive`](Self::receive) read.
@@ -276,6 +403,24 @@ impl Batch {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A full queue turns a read away with its datagram count, and takes one
+    /// once the queue has room.
+    #[test]
+    fn a_full_handover_turns_a_read_away_until_there_is_room() {
+        let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let read = |n| vec![(Bytes::from(vec![0_u8; 100]), peer); n];
+        let (handover, mut queued) = handover(4 * (100 + size_of::<Datagram>()));
+
+        assert_eq!(handover.give(read(3)), Ok(()));
+        assert_eq!(handover.give(read(2)), Err(2));
+        assert_eq!(handover.give(read(1)), Ok(()));
+        assert_eq!(handover.give(read(1)), Err(1));
+        drop(queued.try_recv().unwrap());
+        drop(queued.try_recv().unwrap());
+        assert_eq!(handover.give(read(9)), Ok(()), "larger than the queue");
+        assert_eq!(handover.give(read(1)), Err(1));
+    }
 
     /// The receive buffer is asked for, and every datagram sent in a burst
     /// larger than one batch is read, in batches no larger than asked.

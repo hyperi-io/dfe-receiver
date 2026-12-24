@@ -685,12 +685,11 @@ async fn a_held_record_refused_at_delivery_is_answered_as_one_refused_at_enqueue
     }
 }
 
-/// A broker's size refusal fails the whole batch librdkafka sent, so it says
-/// nothing about any one record in it: each is answered retryable, never
-/// refused for good, and a record that fits is not dead-lettered with one
-/// that does not.
+/// A broker's size refusal fails the whole batch librdkafka sent, so each
+/// record is sent again alone: the one still refused is rejected once, and the
+/// records batched with it are delivered.
 #[tokio::test]
-async fn a_broker_size_refusal_is_not_pinned_on_a_record() {
+async fn only_the_record_over_the_broker_limit_is_refused() {
     use dfe_receiver::config::SharedConfig;
     use dfe_receiver::pipeline::PipelineState;
 
@@ -699,8 +698,10 @@ async fn a_broker_size_refusal_is_not_pinned_on_a_record() {
     };
     let topic = test_topic("size-refused");
     create_topic(&kf, &topic, &[("max.message.bytes", "1024")]).await;
-    let fits = Bytes::from_static(br#"{"n":1}"#);
-    let oversized = Bytes::from(format!(r#"{{"pad":"{}"}}"#, "x".repeat(4096)));
+    let consumer = kafka_consumer(&kf, &topic).expect("consumer setup");
+    let oversized = || Bytes::from(format!(r#"{{"pad":"{}"}}"#, "x".repeat(4096)));
+
+    // A held request is answered for each record.
     let state = PipelineState::new(
         SharedConfig::new(bus_to(&kf, &topic, &[], None)),
         CancellationToken::new(),
@@ -712,23 +713,42 @@ async fn a_broker_size_refusal_is_not_pinned_on_a_record() {
         scalo::transport::AcknowledgementsConfig::default(),
         Some(Duration::from_secs(30)),
     );
-
     let outcome = state
         .process_batch_acked(
-            &[fits, oversized],
+            &[Bytes::from_static(br#"{"n":1}"#), oversized()],
             &acks,
             None,
             &crate::common::http_ingest(),
         )
         .await;
+    assert_eq!(outcome.rejected, 1, "{outcome:?}");
+    assert!(outcome.unavailable.is_none(), "{outcome:?}");
 
-    assert_eq!(
-        outcome.rejected, 0,
-        "a size refusal was pinned on a record: {outcome:?}"
-    );
+    // A record answered at enqueue has only the DLQ.
+    let dir = tempfile::tempdir().expect("DLQ dir");
+    let uncompressed = bus_to(&kf, &topic, &[], None).kafka;
+    let sink = KafkaSink::new(&uncompressed, None)
+        .expect("KafkaSink creation failed")
+        .with_rejects(file_rejects(dir.path()));
+    sink.send(&topic, Bytes::from_static(br#"{"n":2}"#))
+        .await
+        .expect("the record that fits is queued");
+    sink.send(&topic, oversized())
+        .await
+        .expect("the producer takes the oversized record");
+    sink.flush().await.expect("every record settles");
+
+    assert_eq!(dead_letters(dir.path()), 1);
+    let mut delivered = Vec::new();
+    while let Some(payload) = kafka_consume_next(&consumer, Duration::from_secs(10)).await {
+        delivered.push(String::from_utf8(payload).expect("UTF-8 record"));
+    }
+    delivered.sort();
+    delivered.dedup();
+    assert_eq!(delivered.len(), 2, "{delivered:?}");
     assert!(
-        matches!(outcome.unavailable, Some(ref e) if e.is_retryable()),
-        "{outcome:?}"
+        delivered.iter().all(|r| r.contains(r#""n":"#)),
+        "{delivered:?}"
     );
 }
 

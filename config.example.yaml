@@ -251,6 +251,7 @@ syslog:
   timezone: "UTC"  # offset for an RFC 3164 stamp with none, e.g. "+10:00"
   udp_recv_buffer_size: 8388608  # 8MB SO_RCVBUF, capped by net.core.rmem_max
   udp_batch_size: 64  # datagrams read per wake and handed over as one batch
+  udp_queue_size: 16777216  # 16MB of datagrams waiting for the pipeline, per UDP listener, adds to pod memory
   tcp_keepalive_secs: 60  # 0 turns keepalive off
   idle_timeout_ms: 600000  # close a TCP/TLS connection with no frame for 10 min, 0 keeps it
   message_xml: false  # true adds a message that begins with < as a JSON document in message_xml

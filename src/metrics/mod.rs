@@ -189,6 +189,8 @@ pub enum DropReason {
     Oversize,
     /// Lost by the kernel before the listener read it: a full UDP receive buffer.
     Kernel,
+    /// Read off a UDP socket with the queue to the pipeline full.
+    QueueFull,
 }
 
 impl DropReason {
@@ -199,6 +201,7 @@ impl DropReason {
             Self::Shutdown => "shutdown",
             Self::Oversize => "oversize",
             Self::Kernel => "kernel",
+            Self::QueueFull => "queue_full",
         }
     }
 }
