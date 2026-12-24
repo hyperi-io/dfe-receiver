@@ -593,7 +593,7 @@ impl<'a> Dispatch<'a> {
         match self.grpc.iter_mut().find(|(n, _)| n == name) {
             Some((_, payloads)) => payloads.push(payload),
             None => {
-                if self.ticket.is_some() && !sink.is_healthy() {
+                if self.ticket.is_some() && !sink.admits() {
                     return Err(destination_down(name));
                 }
                 self.grpc.push((Arc::clone(name), vec![payload]));
@@ -1541,7 +1541,7 @@ impl PipelineState {
             return kafka.at_enqueue().offer(topic, payload.clone()).await;
         };
         // Held, a record for a bus that is not delivering fails now, not at its report.
-        if !kafka.primary.is_healthy() {
+        if !kafka.primary.admits() {
             return Err(destination_down(crate::config::BUS_DESTINATION));
         }
         // One topic the cluster does not serve refuses only its own records.

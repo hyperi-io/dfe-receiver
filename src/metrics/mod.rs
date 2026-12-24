@@ -944,10 +944,11 @@ impl Metrics {
         }
     }
 
-    /// Check if circuit breaker is open (sink down).
+    /// Whether the circuit is open (sink down). Half open counts: the breaker
+    /// moves there on a timer, and only a send that succeeds closes it.
     #[inline]
     pub fn is_circuit_open(&self) -> bool {
-        self.circuit_state.load(Ordering::Relaxed) == 1
+        self.circuit_state.load(Ordering::Relaxed) != 0
     }
 
     /// Get request rate per second.
@@ -1732,6 +1733,26 @@ mod tests {
             3,
             "closed to open, open to half open, half open to closed"
         );
+    }
+
+    /// The breaker half opens on a timer all through an outage, and the scaling
+    /// gate stays shut until it closes.
+    #[test]
+    fn an_outage_holds_the_scaling_gate_until_the_circuit_closes() {
+        use crate::buffer::CircuitState::{Closed, HalfOpen, Open};
+
+        let metrics = Metrics::default();
+        for (state, down) in [
+            (Closed, false),
+            (Open, true),
+            (HalfOpen, true),
+            (Open, true),
+            (HalfOpen, true),
+            (Closed, false),
+        ] {
+            metrics.set_circuit_state(state, 0);
+            assert_eq!(metrics.is_circuit_open(), down, "{state:?}");
+        }
     }
 
     /// The `spill` scaling component is the records held now, so it falls as

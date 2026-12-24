@@ -909,6 +909,14 @@ impl KafkaSink {
         Ok(confirmation)
     }
 
+    /// Whether to send a held record: refused for [`SINK_RETRY_AFTER`] after a
+    /// failure [`is_healthy`](Sink::is_healthy) reports, then let through to
+    /// try the bus again.
+    pub(crate) fn admits(&self) -> bool {
+        self.delivery.refusing.admits(SINK_RETRY_AFTER)
+            && self.delivery.failures.admits(SINK_RETRY_AFTER)
+    }
+
     /// Whether the cluster said less than [`SINK_RETRY_AFTER`] ago that it does
     /// not serve `topic`, so a held record for it is refused unsent. Every
     /// other topic is unaffected.
@@ -1021,14 +1029,13 @@ impl Sink for KafkaSink {
         self.flush_within(FLUSH_TIMEOUT).await
     }
 
-    /// Healthy while librdkafka takes records AND a broker delivers them, and
-    /// again [`SINK_RETRY_AFTER`] after a failure, so traffic tries it.
+    /// Up while librdkafka takes records AND a broker delivers them, down from
+    /// a failure of either until its next success.
     ///
     /// Two latches rather than one: an accepted enqueue says nothing about the
     /// broker, so it must not clear a delivery failure.
     fn is_healthy(&self) -> bool {
-        self.delivery.refusing.admits(SINK_RETRY_AFTER)
-            && self.delivery.failures.admits(SINK_RETRY_AFTER)
+        !self.delivery.refusing.is_tripped() && !self.delivery.failures.is_tripped()
     }
 }
 
@@ -1594,6 +1601,25 @@ mod tests {
             "the broker never took the record and the sink still reports healthy -- \
              a delivery failure is invisible to /readyz and to the dashboard"
         );
+    }
+
+    /// Through an outage the sink reports one state, while admission still lets
+    /// traffic through every [`SINK_RETRY_AFTER`] to try it.
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_reports_down_until_a_success() {
+        let sink = KafkaSink::new(&unroutable_config("60000"), None).unwrap();
+        for latch in [&sink.delivery.failures, &sink.delivery.refusing] {
+            for retry in 0..3 {
+                latch.trip();
+                assert!(!sink.admits(), "retry {retry}: admitted at once");
+                assert!(!sink.is_healthy(), "retry {retry}: up after a failure");
+                tokio::time::advance(SINK_RETRY_AFTER).await;
+                assert!(sink.admits(), "retry {retry}: nothing would try the bus");
+                assert!(!sink.is_healthy(), "retry {retry}: up with no success");
+            }
+            latch.clear();
+            assert!(sink.is_healthy() && sink.admits());
+        }
     }
 
     /// An accepted enqueue says nothing about the broker, so it must not clear
