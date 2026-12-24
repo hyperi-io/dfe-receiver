@@ -292,29 +292,67 @@ mod tests {
             .unwrap();
     }
 
+    /// A window of five events with three sent whole and part of the fourth,
+    /// where the guard has room for the three.
+    fn lumberjack_part_window() -> Vec<u8> {
+        let event = format!(r#"{{"a":"{}"}}"#, "x".repeat(792));
+        let mut sent = b"2W\0\0\0\x05".to_vec();
+        for sequence in 1..=4_u32 {
+            sent.extend_from_slice(b"2J");
+            sent.extend_from_slice(&sequence.to_be_bytes());
+            sent.extend_from_slice(&u32::try_from(event.len()).unwrap().to_be_bytes());
+            sent.extend_from_slice(event.as_bytes());
+        }
+        sent.truncate(sent.len() - 100);
+        sent
+    }
+
     /// Bytes a connection buffers are held against the memory guard, and one
     /// that does not fit is closed: a frame still arriving as much as a whole
-    /// one.
+    /// one. What was read whole before it is taken and acknowledged first.
     #[tokio::test]
     async fn a_buffer_past_the_memory_limit_closes_its_connection() {
-        let body = [b'a'; 4096];
-        let cases: [(&str, &str, &[u8]); 6] = [
-            ("fluent", "part", &[0x93, 0xdb, 0, 0, 0x20, 0]),
-            ("lumberjack", "event", b"2W\0\0\0\x022J\0\0\0\x01\0\0\x10\0"),
-            ("lumberjack", "event part", b"2J\0\0\0\x01\0\0\x20\0"),
-            ("lumberjack", "compressed part", b"2C\0\0\x20\0"),
-            ("gelf", "part", b""),
-            ("syslog", "part", b"<14>"),
+        let past = |head: &[u8]| [head, &[b'a'; 4096]].concat();
+        let cases: [(&str, &str, Vec<u8>, &[u8]); 8] = [
+            ("fluent", "part", past(&[0x93, 0xdb, 0, 0, 0x20, 0]), b""),
+            (
+                "fluent",
+                "part after a chunk",
+                [fluent_chunk(), past(&[0x93, 0xdb, 0, 0, 0x20, 0])].concat(),
+                b"\x81\xa3ack\xa2c1",
+            ),
+            (
+                "lumberjack",
+                "event",
+                past(b"2W\0\0\0\x022J\0\0\0\x01\0\0\x10\0"),
+                b"",
+            ),
+            (
+                "lumberjack",
+                "event part",
+                past(b"2J\0\0\0\x01\0\0\x20\0"),
+                b"",
+            ),
+            (
+                "lumberjack",
+                "part after three events",
+                lumberjack_part_window(),
+                b"2A\0\0\0\x03",
+            ),
+            ("lumberjack", "compressed part", past(b"2C\0\0\x20\0"), b""),
+            ("gelf", "part", past(b""), b""),
+            ("syslog", "part", past(b"<14>"), b""),
         ];
-        let mut kept = Vec::new();
-        for (name, state, head) in cases {
+        let mut wrong = Vec::new();
+        for (name, state, sent, answer) in cases {
             let (mut client, _metrics, _shutdown) = serving(name, 3_000).await;
-            client.write_all(&[head, &body].concat()).await.unwrap();
-            if closed(&mut client).await.is_none() {
-                kept.push((name, state));
+            client.write_all(&sent).await.unwrap();
+            let got = closed(&mut client).await;
+            if got.as_deref() != Some(answer) {
+                wrong.push((name, state, got));
             }
         }
-        assert_eq!(kept, [], "buffers past the limit");
+        assert_eq!(wrong, [], "kept, or answered wrongly");
     }
 
     /// A connection with nothing more to say is closed after its idle limit.

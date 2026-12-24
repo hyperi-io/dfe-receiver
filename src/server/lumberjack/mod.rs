@@ -237,6 +237,9 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     Err(crate::error::Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory => {
                         warn!(peer = %peer_addr, "Lumberjack frame does not fit the memory limit, closing connection");
                         intake.metrics.record_backpressure();
+                        // Acknowledged first, so the client's resend starts past them.
+                        held.resize(0);
+                        intake.settle(&mut window, &mut reader).await;
                         break;
                     }
                     Err(e) => {
