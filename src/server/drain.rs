@@ -147,8 +147,10 @@ mod tests {
     use tokio::net::tcp::OwnedWriteHalf;
 
     use super::*;
+    #[cfg(feature = "otlp")]
+    use crate::config::OtlpConfig;
     use crate::config::{Config, FluentConfig, GelfConfig, LumberjackConfig, SharedConfig};
-    use crate::config::{GrpcConfig, OtlpConfig, RawCapture, SyslogConfig};
+    use crate::config::{GrpcConfig, RawCapture, SyslogConfig};
     use crate::metrics::Metrics;
     use crate::pipeline::PipelineState;
     use crate::server::fluent::FluentHandler;
