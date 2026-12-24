@@ -59,6 +59,24 @@ pub trait Sink: Send + Sync {
         Ok(())
     }
 
+    /// Send `payloads` to `topic`, answering each record in order.
+    ///
+    /// The answers stop after the first failure, so a record with none was
+    /// not sent and the caller decides what follows. The default sends one at
+    /// a time.
+    async fn send_each(&self, topic: &str, payloads: &[Bytes]) -> Vec<Result<()>> {
+        let mut answers = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            let answer = self.send(topic, payload.clone()).await;
+            let stops = answer.is_err();
+            answers.push(answer);
+            if stops {
+                break;
+            }
+        }
+        answers
+    }
+
     /// Send a message and hand back the sink's later answer on whether it was
     /// delivered, for a caller that keeps its copy until then. The default
     /// answers delivered once [`send`](Self::send) returns, so it confirms
