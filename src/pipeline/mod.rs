@@ -894,24 +894,35 @@ impl PipelineState {
     }
 
     /// What `/readyz` on the metrics port adds to the health registry:
-    /// [`probe_ready`](Self::probe_ready), and no buffer or spool is full.
+    /// [`probe_ready`](Self::probe_ready), and some destination can still take
+    /// a record.
     pub fn takes_records(&self) -> bool {
-        self.probe_ready() && !self.buffers_full()
+        self.probe_ready() && !self.every_destination_full()
     }
 
-    /// Whether some destination's buffer or spool can take no more records.
-    fn buffers_full(&self) -> bool {
-        let bus = self
+    /// Whether every destination is buffered and full. One with no buffer
+    /// refuses per request, so it counts as able to take.
+    fn every_destination_full(&self) -> bool {
+        let bus_full = self
             .kafka
             .as_ref()
-            .and_then(|kafka| kafka.queued.as_deref());
-        bus.is_some_and(SinkBackend::is_full)
-            || self.routes().destinations.values().any(|destination| {
-                destination
-                    .grpc()
-                    .and_then(|delivery| delivery.queued.as_deref())
-                    .is_some_and(SinkBackend::is_full)
-            })
+            .and_then(|kafka| kafka.queued.as_deref())
+            .is_some_and(SinkBackend::is_full);
+        let routes = self.routes();
+        let named = routes
+            .destinations
+            .values()
+            .map(|destination| match &destination.sink {
+                DestinationSink::Grpc(delivery) => {
+                    delivery.queued.as_deref().is_some_and(SinkBackend::is_full)
+                }
+                DestinationSink::Bus { .. } => bus_full,
+                DestinationSink::Discard => false,
+            });
+        // A webhook caller writes to the bus by topic, whatever the routes name.
+        let webhook = self.shared_config.get().webhook.enabled && self.kafka.is_some();
+        let mut full = named.chain(webhook.then_some(bus_full)).peekable();
+        full.peek().is_some() && full.all(|full| full)
     }
 
     /// Declare the listeners [`probe_ready`](Self::probe_ready) waits on:
@@ -4619,6 +4630,57 @@ mod tests {
             assert!(refused, "{case}: never filled");
             assert!(!readyz(&state), "{case}: full and still ready");
         }
+    }
+
+    /// A full buffer for one destination leaves the pod in its Service while
+    /// another still takes records.
+    #[tokio::test]
+    async fn one_full_destination_of_two_keeps_the_pod_ready() {
+        use scalo::rules::{MatchConfig, RuleConfig, SetAction};
+
+        let beta = crate::sink::grpc::test_destination::TestDestination::start();
+        let mut config = test_config();
+        config.buffer.memory_limit = 64 * 1024;
+        grpc_destinations(&mut config, &["alpha", "beta"]);
+        if let Some(grpc) = config
+            .destinations
+            .named
+            .get_mut("beta")
+            .and_then(|spec| spec.grpc.as_mut())
+        {
+            grpc.endpoint = beta.endpoint().to_string();
+        }
+        config.destinations.default = "alpha".into();
+        config.rules.rules = vec![
+            RuleConfig::new("to-beta", "_source", SetAction::value("beta-bound"))
+                .matching(MatchConfig::equals("app", "beta")),
+        ];
+        config
+            .destinations
+            .sources
+            .insert("beta-bound".to_string(), "beta".into());
+        config.server.acknowledgements = AcknowledgementsConfig::new(false);
+        let state = test_state_with(config).await;
+        state.watch_listeners(Vec::new());
+
+        let to_alpha = Bytes::from(format!(r#"{{"pad":"{}"}}"#, "x".repeat(4096)));
+        let mut refused = false;
+        for _ in 0..200 {
+            let outcome = state
+                .process_batch(std::slice::from_ref(&to_alpha), &http())
+                .await;
+            if outcome.unavailable.is_some() {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "alpha never filled");
+
+        assert!(readyz(&state), "one destination of two is full");
+        let outcome = state
+            .process_batch(&[Bytes::from(r#"{"app":"beta"}"#)], &http())
+            .await;
+        assert_eq!(outcome.accepted, 1, "{outcome:?}");
     }
 
     #[tokio::test]

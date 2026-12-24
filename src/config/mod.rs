@@ -3320,6 +3320,9 @@ impl ScalingConfig {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use temp_env;
+
     /// An operator's `health` section replaces the default, an empty list
     /// included.
     #[test]
@@ -3339,9 +3342,6 @@ mod tests {
             assert_eq!(config.health.report_only, want, "{yaml}");
         }
     }
-
-    use super::*;
-    use temp_env;
 
     /// A cascade built as `run_app` builds one with no `--config`, from the
     /// environment the test has set. Built per test, because the global
