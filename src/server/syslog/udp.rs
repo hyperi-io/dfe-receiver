@@ -15,7 +15,7 @@
 //!
 //! The reads run on their own task, so a slow pipeline does not leave
 //! datagrams to overflow the kernel buffer. They pass over in a queue bounded
-//! by [`HANDOVER_BYTES`], and a read that finds it full is counted as dropped.
+//! by `syslog.udp_queue_size`, and a read that finds it full is counted as dropped.
 
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
@@ -47,9 +47,6 @@ static SYSLOG_UDP_WARN: AtomicU64 = AtomicU64::new(0);
 /// datagrams coalesced by receive offload.
 const BUFFER_SIZE: usize = 64 * 1024;
 
-/// Most bytes of datagrams read and not yet through the pipeline.
-const HANDOVER_BYTES: usize = 16 * 1024 * 1024;
-
 /// One datagram off the socket and its sender.
 type Datagram = (Bytes, SocketAddr);
 
@@ -63,6 +60,7 @@ pub(super) struct UdpListener {
     pub(super) bound: BoundAddr,
     pub(super) recv_buffer_size: usize,
     pub(super) batch_size: usize,
+    pub(super) queue_size: usize,
 }
 
 /// Bind `addr` with a receive buffer of `recv_buffer_size` bytes, saying when
@@ -111,7 +109,7 @@ impl UdpListener {
         ));
 
         let this = Arc::new(self);
-        let (handover, queued) = handover(HANDOVER_BYTES);
+        let (handover, queued) = handover(this.queue_size);
         let reader = Arc::clone(&this).read(socket, batch, handover, shutdown.clone());
         let reader = tokio::spawn(reader);
         this.send(queued, &shutdown).await;
@@ -298,6 +296,7 @@ struct Handover {
 /// A queue holding up to `limit` bytes of datagrams.
 fn handover(limit: usize) -> (Handover, mpsc::UnboundedReceiver<Chunk>) {
     let (queue, queued) = mpsc::unbounded_channel();
+    let limit = limit.min(Semaphore::MAX_PERMITS);
     let free = Arc::new(Semaphore::new(limit));
     (Handover { queue, free, limit }, queued)
 }

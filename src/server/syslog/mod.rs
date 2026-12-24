@@ -208,6 +208,7 @@ impl ProtocolHandler for SyslogHandler {
             bound: self.udp_bound.clone(),
             recv_buffer_size: cfg.udp_recv_buffer_size,
             batch_size: cfg.udp_batch_size,
+            queue_size: cfg.udp_queue_size,
         };
         listeners.spawn("syslog UDP", udp.run(shutdown.clone()));
         let plain = tcp_listener(tcp_addr, None, "TCP", self.tcp_bound.clone());
@@ -305,6 +306,7 @@ mod tests {
             bound: bound.clone(),
             recv_buffer_size: 256 * 1024,
             batch_size: 64,
+            queue_size: 16 * 1024 * 1024,
         };
         let listener = tokio::spawn(udp.run(shutdown.clone()));
         let addr = tokio::time::timeout(Duration::from_secs(5), bound.wait())
@@ -376,6 +378,7 @@ mod tests {
             bound: bound.clone(),
             recv_buffer_size: 256 * 1024,
             batch_size: 64,
+            queue_size: 16 * 1024 * 1024,
         };
         let listener = tokio::spawn(udp.run(shutdown.clone()));
         let addr = tokio::time::timeout(Duration::from_secs(5), bound.wait())

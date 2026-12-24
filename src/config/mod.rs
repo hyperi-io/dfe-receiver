@@ -655,6 +655,9 @@ impl Config {
         if self.syslog.enabled {
             no_application_auth("syslog", &self.syslog.auth)?;
             syslog_is_accepted(self.syslog.accept_unauthenticated)?;
+            if self.syslog.udp_queue_size == 0 {
+                return Err(Error::Config("syslog.udp_queue_size must not be 0".into()));
+            }
         }
         if self.fluent.enabled {
             unauthenticated_is_accepted(
@@ -1875,6 +1878,11 @@ pub struct SyslogConfig {
     /// Most datagrams read in one go and handed to the pipeline as one batch.
     pub udp_batch_size: usize,
 
+    /// Most bytes of UDP datagrams read and not yet through the pipeline, per
+    /// UDP listener, on top of the pod's other memory. A read that finds the
+    /// queue full counts as dropped, reason `queue_full`. Must not be 0.
+    pub udp_queue_size: usize,
+
     /// Seconds a TCP or TLS connection may be quiet before keepalive probes
     /// start, one probe per this interval. 0 turns keepalive off.
     pub tcp_keepalive_secs: u64,
@@ -1928,6 +1936,7 @@ impl Default for SyslogConfig {
             timezone: UtcOffset::default(),
             udp_recv_buffer_size: 8 * 1024 * 1024,
             udp_batch_size: 64,
+            udp_queue_size: 16 * 1024 * 1024,
             tcp_keepalive_secs: 60,
             idle_timeout_ms: 600_000,
             raw_capture: RawCaptureConfig::default(),
@@ -3688,6 +3697,10 @@ mod tests {
         config.syslog.accept_unauthenticated = true;
 
         assert!(config.validate().is_ok());
+
+        config.syslog.udp_queue_size = 0;
+        let err = config.validate().expect_err("no datagram could wait");
+        assert!(err.to_string().contains("syslog.udp_queue_size"), "{err}");
     }
 
     // -- listeners whose wire protocol carries no credential --
