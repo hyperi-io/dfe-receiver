@@ -232,6 +232,29 @@ impl Sink for GrpcSink {
         push_outcome(result)
     }
 
+    /// Send the block in one `RouteBatch` call. A block the destination
+    /// refuses, or one holding a record that can't be sent, goes one record at
+    /// a time, so each gets its own answer.
+    async fn send_each(&self, topic: &str, payloads: &[Bytes]) -> Vec<Result<()>> {
+        if payloads.len() > 1 && payloads.iter().all(|p| self.refuses(p).is_none()) {
+            match self.send_batch(topic, payloads).await {
+                Ok(()) => return payloads.iter().map(|_| Ok(())).collect(),
+                Err(Error::Rejected(_)) => {}
+                Err(e) => return vec![Err(e)],
+            }
+        }
+        let mut answers = Vec::with_capacity(payloads.len());
+        for payload in payloads {
+            let answer = self.send(topic, payload.clone()).await;
+            let stops = answer.is_err();
+            answers.push(answer);
+            if stops {
+                break;
+            }
+        }
+        answers
+    }
+
     /// A record over the transport's message size limit, measured as the
     /// batch call frames it.
     fn refuses(&self, payload: &Bytes) -> Option<String> {

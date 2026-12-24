@@ -206,44 +206,63 @@ impl<S: Sink + Send + Sync + 'static> InMemoryBuffer<S> {
         let count = messages.len();
         let mut drained = 0;
         let mut rejected = 0;
-        let mut pending = messages.into_iter();
-        let mut failed = None;
+        let mut pending = messages.into_iter().peekable();
+        let mut restore: Vec<SpillMessage> = Vec::new();
 
-        for msg in pending.by_ref() {
-            match self.primary.send(&msg.topic, msg.payload.clone()).await {
-                Ok(()) => {
-                    drained += 1;
-                    self.circuit.record_success().await;
+        // Neighbours bound for one topic go to the primary as a block.
+        while restore.is_empty()
+            && let Some(first) = pending.next()
+        {
+            let mut block = VecDeque::from([first]);
+            while let Some(msg) = pending.next_if(|msg| msg.topic == block[0].topic) {
+                block.push_back(msg);
+            }
+
+            // Records behind a rejected one are sent once it is settled.
+            while restore.is_empty() && !block.is_empty() {
+                let payloads: Vec<Bytes> = block.iter().map(|msg| msg.payload.clone()).collect();
+                let answers = self.primary.send_each(&block[0].topic, &payloads).await;
+                if answers.is_empty() {
+                    restore.extend(block.drain(..));
                 }
-                // Requeued, a record refused for good would hold up every record
-                // behind it, so it leaves once settled; its sender was answered
-                // when it was queued, so a DLQ refusal keeps it at the front.
-                Err(Error::Rejected(reason)) => {
-                    match self
-                        .rejects
-                        .dispose(&msg.topic, &msg.payload, &reason)
-                        .await
-                    {
-                        Disposal::DeadLettered | Disposal::Dropped => rejected += 1,
-                        Disposal::Refused => {
-                            failed = Some(msg);
-                            break;
+                for answer in answers {
+                    let Some(msg) = block.pop_front() else {
+                        break;
+                    };
+                    match answer {
+                        Ok(()) => {
+                            drained += 1;
+                            self.circuit.record_success().await;
+                        }
+                        // Requeued, a record refused for good would hold up every
+                        // record behind it, so it leaves once settled; its sender
+                        // was answered when it was queued, so a DLQ refusal keeps
+                        // it at the front.
+                        Err(Error::Rejected(reason)) => {
+                            match self
+                                .rejects
+                                .dispose(&msg.topic, &msg.payload, &reason)
+                                .await
+                            {
+                                Disposal::DeadLettered | Disposal::Dropped => rejected += 1,
+                                Disposal::Refused => restore.push(msg),
+                            }
+                        }
+                        Err(e) => {
+                            self.circuit.record_failure().await;
+                            debug!(error = %e, "Drain failed, re-queuing message");
+                            restore.push(msg);
                         }
                     }
                 }
-                Err(e) => {
-                    self.circuit.record_failure().await;
-                    debug!(error = %e, "Drain failed, re-queuing message");
-                    failed = Some(msg);
-                    break;
-                }
             }
+            // Whatever the block still holds follows the failure back.
+            restore.extend(block);
         }
 
         // The failed message and everything behind it go back at the front, so a
         // mid-batch failure loses nothing.
-        if let Some(msg) = failed {
-            let mut restore = vec![msg];
+        if !restore.is_empty() {
             restore.extend(pending);
             self.spill_queue.lock().push_front_all(restore.into_iter());
         }
@@ -1024,6 +1043,65 @@ mod tests {
         // Now try to drain - should succeed
         let drained = tiered.try_drain().await;
         assert!(drained > 0);
+    }
+
+    /// Records each block it is handed and fails from the record `bad` on.
+    #[derive(Default)]
+    struct BlockSink {
+        blocks: Mutex<Vec<(String, Vec<Bytes>)>>,
+    }
+
+    #[async_trait]
+    impl Sink for BlockSink {
+        async fn send(&self, _topic: &str, _payload: Bytes) -> Result<()> {
+            Err(Error::Transport("the drain sends blocks".into()))
+        }
+
+        async fn send_each(&self, topic: &str, payloads: &[Bytes]) -> Vec<Result<()>> {
+            self.blocks
+                .lock()
+                .push((topic.to_string(), payloads.to_vec()));
+            let mut answers = Vec::new();
+            for payload in payloads {
+                if payload.as_ref() == b"bad" {
+                    answers.push(Err(Error::Transport("down".into())));
+                    break;
+                }
+                answers.push(Ok(()));
+            }
+            answers
+        }
+
+        async fn flush(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn is_healthy(&self) -> bool {
+            true
+        }
+    }
+
+    /// The drain hands neighbours of one topic over together, and keeps what
+    /// follows the first failure, in order.
+    #[tokio::test]
+    async fn the_drain_sends_each_topic_run_as_a_block() {
+        let sink = Arc::new(BlockSink::default());
+        let buffer = InMemoryBuffer::new(Arc::clone(&sink), &test_config());
+        for (topic, payload) in [("a", "1"), ("a", "2"), ("b", "3"), ("b", "bad"), ("b", "5")] {
+            assert!(buffer.queue_message(topic.to_string(), Bytes::from(payload)));
+        }
+
+        assert_eq!(buffer.try_drain().await, 3);
+
+        let sizes: Vec<(String, usize)> = sink
+            .blocks
+            .lock()
+            .iter()
+            .map(|(topic, block)| (topic.clone(), block.len()))
+            .collect();
+        assert_eq!(sizes, [("a".to_string(), 2), ("b".to_string(), 3)]);
+        let kept: Vec<Bytes> = buffer.take_queued().into_iter().map(|(_, p)| p).collect();
+        assert_eq!(kept, ["bad", "5"]);
     }
 
     #[tokio::test]
