@@ -909,16 +909,18 @@ impl PipelineState {
             .and_then(|kafka| kafka.queued.as_deref())
             .is_some_and(SinkBackend::is_full);
         let routes = self.routes();
-        let named = routes
-            .destinations
-            .values()
-            .map(|destination| match &destination.sink {
-                DestinationSink::Grpc(delivery) => {
-                    delivery.queued.as_deref().is_some_and(SinkBackend::is_full)
-                }
-                DestinationSink::Bus { .. } => bus_full,
-                DestinationSink::Discard => false,
-            });
+        let named =
+            routes
+                .destinations
+                .values()
+                .filter_map(|destination| match &destination.sink {
+                    DestinationSink::Grpc(delivery) => {
+                        Some(delivery.queued.as_deref().is_some_and(SinkBackend::is_full))
+                    }
+                    DestinationSink::Bus { .. } => Some(bus_full),
+                    // Nothing is delivered there, so its room is not intake.
+                    DestinationSink::Discard => None,
+                });
         // A webhook caller writes to the bus by topic, whatever the routes name.
         let webhook = self.shared_config.get().webhook.enabled && self.kafka.is_some();
         let mut full = named.chain(webhook.then_some(bus_full)).peekable();
@@ -4597,11 +4599,26 @@ mod tests {
     /// A buffer or spool with no room takes the pod out of its Service.
     #[tokio::test]
     async fn a_full_buffer_or_spool_fails_readiness() {
+        use scalo::rules::{MatchConfig, RuleConfig, SetAction};
         use std::fmt::Write as _;
 
         let dir = tempfile::tempdir().unwrap();
-        for (case, spool) in [("memory", false), ("spool", true)] {
+        for (case, spool, discard) in [
+            ("memory", false, false),
+            ("spool", true, false),
+            ("memory beside a discard route", false, true),
+        ] {
             let mut config = test_config();
+            if discard {
+                config.rules.rules = vec![
+                    RuleConfig::new("dropped", "_source", SetAction::value("dropped"))
+                        .matching(MatchConfig::equals("app", "dropped")),
+                ];
+                config
+                    .destinations
+                    .sources
+                    .insert("dropped".to_string(), "loader".into());
+            }
             config.buffer.memory_limit = 64 * 1024;
             if spool {
                 spill_to(&mut config, dir.path());
