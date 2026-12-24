@@ -210,20 +210,19 @@ mod tests {
     }
 
     /// A listener on a pipeline whose memory guard counts reservations alone,
-    /// `taken` of its million bytes already leased.
-    async fn serving(name: &str, taken: u64) -> (TcpStream, Arc<Metrics>, CancellationToken) {
+    /// up to `limit_bytes` of them.
+    async fn serving(name: &str, limit_bytes: u64) -> (TcpStream, Arc<Metrics>, CancellationToken) {
         let mut config = Config::default();
         config.destinations.default = "loader".into();
         config.loader.transport = "memory".to_string();
         let guard = MemoryGuard::with_usage_source(
             MemoryGuardConfig {
-                limit_bytes: 1_000_000,
+                limit_bytes,
                 pressure_threshold: 0.8,
                 ..Default::default()
             },
             UsageSource::Reservations,
         );
-        guard.add_bytes(taken);
         let shutdown = CancellationToken::new();
         let pipeline = Arc::new(
             PipelineState::with_governor(
@@ -268,7 +267,7 @@ mod tests {
         ];
         let mut got = Vec::new();
         for (name, sent) in cases {
-            let (mut client, metrics, _shutdown) = serving(name, 0).await;
+            let (mut client, metrics, _shutdown) = serving(name, 1_000_000).await;
             client.write_all(sent).await.unwrap();
             client.shutdown().await.unwrap();
             closed(&mut client).await;
@@ -281,7 +280,7 @@ mod tests {
     /// Whole messages read along with another are not held against the limit.
     #[tokio::test]
     async fn pipelined_fluent_messages_each_fit_the_limit() {
-        let (mut client, _metrics, _shutdown) = serving("fluent-small", 0).await;
+        let (mut client, _metrics, _shutdown) = serving("fluent-small", 1_000_000).await;
         let two = [fluent_chunk(), fluent_chunk()].concat();
         assert!(two.len() > 40 && fluent_chunk().len() < 40);
         client.write_all(&two).await.unwrap();
@@ -294,20 +293,28 @@ mod tests {
     }
 
     /// Bytes a connection buffers are held against the memory guard, and one
-    /// that does not fit is closed.
+    /// that does not fit is closed: a frame still arriving as much as a whole
+    /// one.
     #[tokio::test]
     async fn a_buffer_past_the_memory_limit_closes_its_connection() {
-        let part = [&[0x93_u8, 0xdb, 0, 0, 0x20, 0][..], &[b'a'; 4096]].concat();
-        let mut window = b"2W\0\0\0\x022J\0\0\0\x01\0\0\x10\0".to_vec();
-        window.extend_from_slice(&[b'a'; 4096]);
-        for (name, sent) in [("fluent", part), ("lumberjack", window)] {
-            let (mut client, _metrics, _shutdown) = serving(name, 999_000).await;
-            client.write_all(&sent).await.unwrap();
-            assert!(
-                closed(&mut client).await.is_some(),
-                "{name} kept the buffer"
-            );
+        let body = [b'a'; 4096];
+        let cases: [(&str, &str, &[u8]); 6] = [
+            ("fluent", "part", &[0x93, 0xdb, 0, 0, 0x20, 0]),
+            ("lumberjack", "event", b"2W\0\0\0\x022J\0\0\0\x01\0\0\x10\0"),
+            ("lumberjack", "event part", b"2J\0\0\0\x01\0\0\x20\0"),
+            ("lumberjack", "compressed part", b"2C\0\0\x20\0"),
+            ("gelf", "part", b""),
+            ("syslog", "part", b"<14>"),
+        ];
+        let mut kept = Vec::new();
+        for (name, state, head) in cases {
+            let (mut client, _metrics, _shutdown) = serving(name, 3_000).await;
+            client.write_all(&[head, &body].concat()).await.unwrap();
+            if closed(&mut client).await.is_none() {
+                kept.push((name, state));
+            }
         }
+        assert_eq!(kept, [], "buffers past the limit");
     }
 
     /// A connection with nothing more to say is closed after its idle limit.
@@ -320,7 +327,7 @@ mod tests {
             ("lumberjack-idle", lumberjack_window()),
         ];
         for (name, frame) in cases {
-            let (mut client, _metrics, _shutdown) = serving(name, 0).await;
+            let (mut client, _metrics, _shutdown) = serving(name, 1_000_000).await;
             client.write_all(&frame).await.unwrap();
             assert!(closed(&mut client).await.is_some(), "{name} kept it");
         }

@@ -81,6 +81,15 @@ pub enum Frame {
 /// Returns `Ok(None)` on clean EOF (connection closed).
 /// Returns `Err` on protocol violations or I/O errors.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Frame>> {
+    read_frame_held(reader, |_| true).await
+}
+
+/// [`read_frame`], telling `held` how many body bytes are buffered and failing
+/// as out of memory once `held` says they do not fit.
+pub(super) async fn read_frame_held<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    held: impl FnMut(usize) -> bool,
+) -> Result<Option<Frame>> {
     // Read 2-byte header: version + frame type
     let mut header = [0u8; 2];
     match reader.read_exact(&mut header).await {
@@ -100,8 +109,8 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<F
 
     match frame_type {
         FRAME_WINDOW => read_window_frame(reader).await.map(Some),
-        FRAME_JSON_DATA => read_json_data_frame(reader).await.map(Some),
-        FRAME_COMPRESSED => read_compressed_frame(reader).await.map(Some),
+        FRAME_JSON_DATA => read_json_data_frame(reader, held).await.map(Some),
+        FRAME_COMPRESSED => read_compressed_frame(reader, held).await.map(Some),
         _ => Err(Error::Validation(format!(
             "lumberjack: unknown frame type 0x{frame_type:02x}"
         ))),
@@ -124,7 +133,10 @@ async fn read_window_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame
 }
 
 /// Read a JSON data frame: 4-byte seq + 4-byte len + JSON payload.
-async fn read_json_data_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame> {
+async fn read_json_data_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    held: impl FnMut(usize) -> bool,
+) -> Result<Frame> {
     let mut buf = [0u8; 8];
     reader.read_exact(&mut buf).await?;
 
@@ -137,7 +149,7 @@ async fn read_json_data_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Fr
         )));
     }
 
-    let payload = read_declared(reader, payload_len).await?;
+    let payload = read_declared(reader, payload_len, held).await?;
 
     Ok(Frame::JsonData {
         sequence,
@@ -151,12 +163,24 @@ const READ_CHUNK: usize = 64 * 1024;
 
 /// Read the `len` bytes a frame header declared, growing the buffer as they
 /// arrive.
-async fn read_declared<R: AsyncRead + Unpin>(reader: &mut R, len: u32) -> std::io::Result<Vec<u8>> {
+async fn read_declared<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    len: u32,
+    mut held: impl FnMut(usize) -> bool,
+) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity((len as usize).min(READ_CHUNK));
-    (&mut *reader)
-        .take(u64::from(len))
-        .read_to_end(&mut buf)
-        .await?;
+    let mut body = (&mut *reader).take(u64::from(len));
+    loop {
+        if buf.len() == buf.capacity() {
+            buf.reserve(READ_CHUNK);
+        }
+        if body.read_buf(&mut buf).await? == 0 {
+            break;
+        }
+        if !held(buf.len()) {
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
+    }
     whole(buf, len)
 }
 
@@ -176,7 +200,10 @@ fn whole(buf: Vec<u8>, len: u32) -> std::io::Result<Vec<u8>> {
 }
 
 /// Read a compressed frame: 4-byte len + zlib-compressed data.
-async fn read_compressed_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame> {
+async fn read_compressed_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    held: impl FnMut(usize) -> bool,
+) -> Result<Frame> {
     let mut buf = [0u8; 4];
     reader.read_exact(&mut buf).await?;
     let compressed_len = u32::from_be_bytes(buf);
@@ -187,7 +214,7 @@ async fn read_compressed_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<F
         )));
     }
 
-    let data = read_declared(reader, compressed_len).await?;
+    let data = read_declared(reader, compressed_len, held).await?;
 
     Ok(Frame::Compressed { data })
 }

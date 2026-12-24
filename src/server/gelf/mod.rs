@@ -114,7 +114,9 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
 ) {
     use tokio_stream::StreamExt;
 
-    let decoder = stream.decoder(GelfFrameDecoder::new(max_message_size));
+    let decoder = stream
+        .decoder(GelfFrameDecoder::new(max_message_size))
+        .charging(pipeline.buffer_lease());
     let mut framed = FramedRead::new(stream, decoder);
 
     loop {
@@ -150,6 +152,9 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                     }
                     Some(Err(e)) => {
+                        if e.kind() == io::ErrorKind::OutOfMemory {
+                            metrics.record_backpressure();
+                        }
                         warn!(peer = %peer_addr, error = %e, "GELF TCP read error");
                         break;
                     }
