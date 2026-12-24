@@ -114,6 +114,8 @@ pub struct Shape {
     text: bool,
     /// The field holding bytes, which the converter writes as hex.
     hex: Option<u32>,
+    /// The key of the entry the converter also writes as a column of its own.
+    column: Option<&'static str>,
     children: &'static [(u32, &'static Shape)],
 }
 
@@ -123,6 +125,7 @@ impl Shape {
             kind,
             text: false,
             hex: None,
+            column: None,
             children,
         }
     }
@@ -159,6 +162,13 @@ impl Shape {
     #[must_use]
     pub const fn hex(mut self, tag: u32) -> Self {
         self.hex = Some(tag);
+        self
+    }
+
+    /// This message, its entry under `key` written a second time as a column.
+    #[must_use]
+    pub const fn column(mut self, key: &'static str) -> Self {
+        self.column = Some(key);
         self
     }
 
@@ -231,6 +241,13 @@ fn next_field<'a>(buf: &mut &'a [u8]) -> Option<Field<'a>> {
     Some(Field::Scalar)
 }
 
+/// Whether `entry` is a key and value under `key`.
+fn is_entry(entry: &[u8], key: &str) -> bool {
+    let mut fields = entry;
+    std::iter::from_fn(|| next_field(&mut fields))
+        .any(|field| matches!(field, Field::Delimited(1, name) if name == key.as_bytes()))
+}
+
 /// The most JSON text the converter writes from `buf`, a shared message of
 /// `shape`, into one record. `text` is whether it sits in a value written as
 /// text.
@@ -246,7 +263,11 @@ fn json_size(buf: &[u8], shape: &Shape, depth: u32, text: bool) -> usize {
     while let Some(field) = next_field(&mut fields) {
         let more = match field {
             Field::Delimited(tag, value) => match shape.child(tag) {
-                Some(child) if depth < MAX_DEPTH => json_size(value, child, depth + 1, text),
+                Some(child) if depth < MAX_DEPTH => {
+                    let once = json_size(value, child, depth + 1, text);
+                    let twice = shape.column.is_some_and(|key| is_entry(value, key));
+                    if twice { once.saturating_mul(2) } else { once }
+                }
                 // prost refuses a message nested past here.
                 Some(_) => 0,
                 None if shape.hex == Some(tag) => value.len().saturating_mul(2),

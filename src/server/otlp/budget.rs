@@ -21,7 +21,8 @@ static KEY_VALUE: Shape = Shape::of(&[(2, &ANY_VALUE)]);
 static ANY_VALUE: Shape = Shape::of(&[(5, &ARRAY_VALUE), (6, &KEY_VALUE_LIST)]).hex(7);
 static ARRAY_VALUE: Shape = Shape::of(&[(1, &ANY_VALUE)]).as_text();
 static KEY_VALUE_LIST: Shape = Shape::of(&[(1, &KEY_VALUE)]).as_text();
-static RESOURCE: Shape = Shape::shared(&[(1, &KEY_VALUE)]);
+// HyperDX rows carry the service name in `ServiceName` as well.
+static RESOURCE: Shape = Shape::shared(&[(1, &KEY_VALUE)]).column("service.name");
 static SCOPE: Shape = Shape::shared(&[(3, &KEY_VALUE)]);
 
 static LOG_RECORD: Shape = Shape::record(&[(5, &ANY_VALUE), (6, &KEY_VALUE)]);
@@ -164,7 +165,25 @@ mod tests {
         let gauges = field(2, &field(5, &empties(1, 100)));
         let resource_url = field(1, &[url.clone(), field(2, &gauges)].concat());
         let scope_url = field(1, &field(2, &[url, gauges].concat()));
-        let cases: [(&str, Vec<u8>, Admit, Option<&str>); 10] = [
+        // 40 MiB of copies under any key but the one written twice.
+        let named = |key: &str| {
+            let value = field(2, &field(1, &vec![b'x'; 40 << 20 >> 5]));
+            let entry = field(1, &[field(1, key.as_bytes()), value].concat());
+            field(1, &[field(1, &entry), field(2, &empties(2, 32))].concat())
+        };
+        let cases: [(&str, Vec<u8>, Admit, Option<&str>); 12] = [
+            (
+                "a service name written twice past the cap",
+                named("service.name"),
+                logs_admit,
+                Some("shared bytes"),
+            ),
+            (
+                "the same text under another key",
+                named("service.host"),
+                logs_admit,
+                None,
+            ),
             (
                 "a resource schema url copied past the cap",
                 resource_url,
