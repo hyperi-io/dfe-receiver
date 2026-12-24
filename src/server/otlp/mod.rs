@@ -43,7 +43,7 @@ use crate::metrics::Metrics;
 use crate::pipeline::{Acks, BatchOutcome, PipelineState};
 use crate::server::auth::{TokenAuth, grpc_auth_interceptor, principal_or_listener};
 use crate::server::content_encoding;
-use crate::server::drain::drain_or_cut;
+use crate::server::drain::{Cutter, drain_or_cut};
 use crate::server::grpc::{
     count_connections, count_oversize, count_unsupported_encoding, handshake_connections,
 };
@@ -433,7 +433,7 @@ async fn run_grpc_server(
 
     info!(addr = %addr, mode = ?mode, tls = tls.is_some(), "OTLP gRPC server listening");
 
-    let cut = CancellationToken::new();
+    let cut = Cutter::default();
     let connections = count_connections(incoming, accept, &cut);
     let serving = async {
         match tls {

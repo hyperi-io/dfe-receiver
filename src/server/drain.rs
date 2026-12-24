@@ -15,6 +15,8 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -66,27 +68,52 @@ impl Connections {
     }
 }
 
-/// The cut of a server that spawns its own connection tasks, such as tonic's:
-/// held by each connection's stream, which fails every read and write once cut.
-pub(crate) struct Cut {
+/// Ends the connections of a server that spawns its own connection tasks, such
+/// as tonic's.
+#[derive(Clone, Default)]
+pub(crate) struct Cutter {
+    done: Arc<AtomicBool>,
     token: CancellationToken,
+}
+
+impl Cutter {
+    /// The cut one connection's stream holds, on a token of its own so that no
+    /// two connections lock the same one.
+    pub(crate) fn connection(&self) -> Cut {
+        Cut {
+            done: Arc::clone(&self.done),
+            cancelled: Box::pin(self.token.child_token().cancelled_owned()),
+        }
+    }
+
+    fn cut(&self) {
+        self.done.store(true, Ordering::Release);
+        self.token.cancel();
+    }
+}
+
+/// One connection's side of a [`Cutter`].
+pub(crate) struct Cut {
+    done: Arc<AtomicBool>,
     cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
 }
 
 impl Cut {
-    pub(crate) fn new(token: &CancellationToken) -> Self {
-        Self {
-            token: token.clone(),
-            cancelled: Box::pin(token.clone().cancelled_owned()),
+    /// `poll`, or an error once cut: a stream that is always ready pays one
+    /// atomic load, and one that is waiting is woken by the cut.
+    pub(crate) fn guard<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll: impl FnOnce(&mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        let aborted = || Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        if self.done.load(Ordering::Acquire) {
+            return aborted();
         }
-    }
-
-    /// The error once cut. Until then `cx` is woken by the cut.
-    pub(crate) fn check(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        if self.token.is_cancelled() || self.cancelled.as_mut().poll(cx) == Poll::Ready(()) {
-            return Err(io::ErrorKind::ConnectionAborted.into());
+        match poll(cx) {
+            Poll::Pending if self.cancelled.as_mut().poll(cx).is_ready() => aborted(),
+            polled => polled,
         }
-        Ok(())
     }
 }
 
@@ -95,7 +122,7 @@ impl Cut {
 pub(crate) async fn drain_or_cut<F: Future>(
     serving: F,
     shutdown: &CancellationToken,
-    cut: &CancellationToken,
+    cut: &Cutter,
     transport: &str,
 ) -> F::Output {
     let mut serving = std::pin::pin!(serving);
@@ -107,17 +134,16 @@ pub(crate) async fn drain_or_cut<F: Future>(
         return served;
     }
     warn!(transport, "Connections still open at shutdown are dropped");
-    cut.cancel();
+    cut.cut();
     serving.await
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::sync::Arc;
-
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+    use tokio::net::tcp::OwnedWriteHalf;
 
     use super::*;
     use crate::config::{Config, FluentConfig, GelfConfig, LumberjackConfig, SharedConfig};
@@ -241,6 +267,14 @@ mod tests {
         sent
     }
 
+    /// Send frames of a type HTTP/2 ignores until the socket fails, so the
+    /// listener always has something to read.
+    async fn stream_without_pause(mut client: OwnedWriteHalf) {
+        let mut frame = vec![0, 0x40, 0, 0xfa, 0, 0, 0, 0, 0];
+        frame.resize(9 + 0x4000, 0);
+        while client.write_all(&frame).await.is_ok() {}
+    }
+
     /// Once a listener has returned from a shutdown, none of its connections is
     /// still being served: not a silent one, nor one held on a destination that
     /// never answers.
@@ -260,6 +294,7 @@ mod tests {
             &["grpc"]
         };
         for &name in tonic {
+            cases.push((name, "streaming", h2_client(false)));
             cases.push((name, "silent", Vec::new()));
             cases.push((name, "idle h2", h2_client(false)));
             cases.push((name, "open call", h2_client(true)));
@@ -281,6 +316,13 @@ mod tests {
             });
             let mut client = TcpStream::connect(bound.wait().await).await.unwrap();
             client.write_all(&sent).await.unwrap();
+            let (mut client, writer) = client.into_split();
+            // Kept while it is not streaming: a dropped half ends the client's side.
+            let (_writer, streaming) = if state == "streaming" {
+                (None, Some(tokio::spawn(stream_without_pause(writer))))
+            } else {
+                (Some(writer), None)
+            };
             // Long enough for the connection to be accepted and to reach its wait.
             tokio::time::sleep(Duration::from_millis(500)).await;
             shutdown.cancel();
@@ -289,6 +331,15 @@ mod tests {
                 continue;
             };
             stopped.unwrap().unwrap();
+            if let Some(streaming) = streaming {
+                if tokio::time::timeout(Duration::from_secs(2), streaming)
+                    .await
+                    .is_err()
+                {
+                    left.push((name, state));
+                }
+                continue;
+            }
 
             let mut answer = Vec::new();
             let read = client.read_to_end(&mut answer);

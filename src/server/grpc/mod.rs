@@ -43,7 +43,7 @@ use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::pipeline::{Acks, BatchOutcome, PipelineState};
 use crate::server::auth::{AuthState, grpc_auth_interceptor, principal_or_listener};
-use crate::server::drain::{Cut, drain_or_cut};
+use crate::server::drain::{Cut, Cutter, drain_or_cut};
 use crate::server::http::{Accept, Admitted, ConnectionLimits, create_auth_state};
 use crate::server::tls::{Handshake, grpc_options, handshake, load_server_tls};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
@@ -235,8 +235,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountedConnection<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.cut.check(cx)?;
-        Pin::new(&mut this.stream).poll_read(cx, buf)
+        this.cut
+            .guard(cx, |cx| Pin::new(&mut this.stream).poll_read(cx, buf))
     }
 }
 
@@ -247,8 +247,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountedConnection<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.cut.check(cx)?;
-        Pin::new(&mut this.stream).poll_write(cx, buf)
+        this.cut
+            .guard(cx, |cx| Pin::new(&mut this.stream).poll_write(cx, buf))
     }
 
     fn poll_write_vectored(
@@ -257,8 +257,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountedConnection<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        this.cut.check(cx)?;
-        Pin::new(&mut this.stream).poll_write_vectored(cx, bufs)
+        this.cut
+            .guard(cx, |cx| Pin::new(&mut this.stream).poll_write_vectored(cx, bufs))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -267,14 +267,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountedConnection<S> {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.cut.check(cx)?;
-        Pin::new(&mut this.stream).poll_flush(cx)
+        this.cut
+            .guard(cx, |cx| Pin::new(&mut this.stream).poll_flush(cx))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.cut.check(cx)?;
-        Pin::new(&mut this.stream).poll_shutdown(cx)
+        this.cut
+            .guard(cx, |cx| Pin::new(&mut this.stream).poll_shutdown(cx))
     }
 }
 
@@ -288,7 +288,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountedConnection<S> {
 pub(crate) fn count_connections(
     incoming: TcpIncoming,
     accept: Accept,
-    cut: &CancellationToken,
+    cut: &Cutter,
 ) -> impl Stream<Item = io::Result<CountedConnection<TcpStream>>> + use<> {
     let cut = cut.clone();
     tokio_stream::StreamExt::filter_map(incoming, move |conn| {
@@ -301,7 +301,7 @@ pub(crate) fn count_connections(
         Some(Ok(CountedConnection {
             stream,
             info,
-            cut: Cut::new(&cut),
+            cut: cut.connection(),
             _admitted: admitted,
         }))
     })
@@ -600,7 +600,7 @@ async fn serve(
 
     info!(addr = %addr, tls = tls.is_some(), "gRPC server listening");
 
-    let cut = CancellationToken::new();
+    let cut = Cutter::default();
     let connections = count_connections(incoming, accept, &cut);
     let serving = async {
         match tls {
