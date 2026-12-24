@@ -93,6 +93,16 @@ W3 is one HTTP POST body of B = 100 records dfe-fetcher relayed, cycled from 4 (
 
 W3 runs W1's stages on other records, so its path files are W1's, and `src/routing/header.rs` (`Header::write`, `swap` and `rewrite`) is the code it exists for. The rows have no counts yet, as no quiet-host `table` run has read them.
 
+W4 is one OTLP logs export of B = 100 records under one resource and scope, cycled from 4 (`benches/instr/fixtures/w4/logs.txtpb`). The export is decoded in setup, and both OTLP listeners run the same conversion on it.
+
+| Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint | Standing | Cold | Runs |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `control_copy_batch_b100` | A copy of each row, the drift check no receiver change touches | control | 5,000 | 100 | batch | - | - | - | - | none | no | none |
+| `convert_batch_b100` | The export's records as `otel_logs` rows | hyperdx | 5,000 | 100 | batch | - | - | - | - | none | no | none |
+| `route_batch_b100` | The depth check, validation, the strips, the rules, the org clamp and the header fields | hyperdx, sent | 5,000 | 100 | batch | - | - | - | - | none | no | none |
+
+Outside every arm: the socket, the gzip decode, the decode budget and the protobuf decode. W4 path files: `src/server/otlp/convert.rs`, scalo's `src/transport/otlp/log_table.rs`, and W1's `src/validation/`, `src/routing/`, `src/tenancy.rs` and `src/metrics/mod.rs`. The rows have no counts yet, as no quiet-host `table` run has read them.
+
 ## The build
 
 hyperi-ci builds the binary at an optimisation tier set by the release channel, with no opt-in. The rules are in hyperi-ci's [docs/runtime/pgo-bolt.md](https://github.com/hyperi-io/hyperi-ci/blob/main/docs/runtime/pgo-bolt.md).

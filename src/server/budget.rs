@@ -32,7 +32,8 @@ use crate::error::{Error, Result};
 pub const MAX_RECORDS: usize = crate::server::http::MAX_BATCH_EVENTS;
 
 /// Most messages of any kind one request may carry: records, their
-/// attributes and every nested value, which is room for ten a record.
+/// attributes, every nested value and each string of a [`Shape::string`]
+/// field, which is room for ten a record.
 pub const MAX_MESSAGES: usize = 10 * MAX_RECORDS;
 
 /// Most bytes of JSON text the converter may write from shared messages into
@@ -105,6 +106,10 @@ enum Kind {
     Shared,
     /// Its own string and bytes fields are copied into every record beneath it.
     Copying,
+    /// Decoded and never written, so none of its text is copied.
+    Unwritten,
+    /// One string of a repeated field, counted and never read as a message.
+    String,
 }
 
 /// The fields of one message type that hold messages the walk descends into.
@@ -149,6 +154,16 @@ impl Shape {
     /// record beneath it, holding `children`.
     pub const fn copying(children: &'static [(u32, &'static Shape)]) -> Self {
         Self::new(Kind::Copying, children)
+    }
+
+    /// A message decoded and never written.
+    pub const fn unwritten(children: &'static [(u32, &'static Shape)]) -> Self {
+        Self::new(Kind::Unwritten, children)
+    }
+
+    /// One string of a repeated field.
+    pub const fn string() -> Self {
+        Self::new(Kind::String, &[])
     }
 
     /// This message, written as JSON inside a string.
@@ -263,6 +278,7 @@ fn json_size(buf: &[u8], shape: &Shape, depth: u32, text: bool) -> usize {
     while let Some(field) = next_field(&mut fields) {
         let more = match field {
             Field::Delimited(tag, value) => match shape.child(tag) {
+                Some(child) if child.kind == Kind::Unwritten => 0,
                 Some(child) if depth < MAX_DEPTH => {
                     let once = json_size(value, child, depth + 1, text);
                     let twice = shape.column.is_some_and(|key| is_entry(value, key));
@@ -336,7 +352,7 @@ fn walk(
         if spent.copied > MAX_COPIED_BYTES {
             return Err("copies more shared bytes into its records than one request may");
         }
-        if depth < MAX_DEPTH {
+        if depth < MAX_DEPTH && child.kind != Kind::String {
             walk(value, child, depth + 1, carried, spent)?;
         }
     }

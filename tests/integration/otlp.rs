@@ -113,8 +113,9 @@ fn build_logs_request() -> pb::collector::logs::v1::ExportLogsServiceRequest {
                     value: Some(AnyValue {
                         value: Some(any_value::Value::StringValue("test-service".into())),
                     }),
+                    ..Default::default()
                 }],
-                dropped_attributes_count: 0,
+                ..Default::default()
             }),
             scope_logs: vec![ScopeLogs {
                 scope: None,
@@ -154,8 +155,9 @@ fn build_traces_request() -> pb::collector::trace::v1::ExportTraceServiceRequest
                     value: Some(AnyValue {
                         value: Some(any_value::Value::StringValue("test-service".into())),
                     }),
+                    ..Default::default()
                 }],
-                dropped_attributes_count: 0,
+                ..Default::default()
             }),
             scope_spans: vec![ScopeSpans {
                 scope: None,
@@ -200,8 +202,9 @@ fn build_metrics_request() -> pb::collector::metrics::v1::ExportMetricsServiceRe
                     value: Some(AnyValue {
                         value: Some(any_value::Value::StringValue("test-service".into())),
                     }),
+                    ..Default::default()
                 }],
-                dropped_attributes_count: 0,
+                ..Default::default()
             }),
             scope_metrics: vec![ScopeMetrics {
                 scope: None,

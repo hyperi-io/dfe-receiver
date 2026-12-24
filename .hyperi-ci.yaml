@@ -50,7 +50,7 @@ bench:
       package: dfe-receiver
       target: instr
       # The instr target's required-features, as Cargo.toml declares them.
-      features: [jemalloc, bench-internals]
+      features: [jemalloc, bench-internals, otlp]
 # The thin chart is assembled from the emitted contract and ships beside the image.
 release:
   enabled: true

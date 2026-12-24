@@ -26,6 +26,7 @@ fn exemplar() -> Exemplar {
             value: Some(pb::common::v1::AnyValue {
                 value: Some(pb::common::v1::any_value::Value::StringValue("/api".into())),
             }),
+            ..Default::default()
         }],
         time_unix_nano: NOW + 500_000_000,
         span_id: vec![0xde, 0xf4, 0x56, 0x00, 0x00, 0x00, 0x00, 0x01],
@@ -200,6 +201,7 @@ fn every_kind_of_metric_fills_its_table_columns() {
         value: Some(pb::common::v1::AnyValue {
             value: Some(pb::common::v1::any_value::Value::StringValue(v.into())),
         }),
+        ..Default::default()
     };
     let start = NOW - 60_000_000_000;
     let number = NumberDataPoint {
@@ -275,7 +277,14 @@ fn every_kind_of_metric_fills_its_table_columns() {
         let request = pb::collector::metrics::v1::ExportMetricsServiceRequest {
             resource_metrics: vec![ResourceMetrics {
                 resource: Some(pb::resource::v1::Resource {
-                    attributes: vec![text("service.name")],
+                    // The last value of a repeated key is the one stored.
+                    attributes: vec![
+                        pb::common::v1::KeyValue {
+                            value: text("first").value,
+                            ..text("service.name")
+                        },
+                        text("service.name"),
+                    ],
                     ..Default::default()
                 }),
                 scope_metrics: vec![ScopeMetrics {

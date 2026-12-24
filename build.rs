@@ -22,6 +22,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build_server(true)
             .build_client(true)
             .codec_path("crate::server::budget::BudgetCodec")
+            // scalo's `log_rows` reads opentelemetry-proto's own messages.
+            .extern_path(
+                ".opentelemetry.proto.common.v1",
+                "::opentelemetry_proto::tonic::common::v1",
+            )
+            .extern_path(
+                ".opentelemetry.proto.resource.v1",
+                "::opentelemetry_proto::tonic::resource::v1",
+            )
+            .extern_path(
+                ".opentelemetry.proto.logs.v1",
+                "::opentelemetry_proto::tonic::logs::v1",
+            )
+            .extern_path(
+                ".opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest",
+                "::opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest",
+            )
             .compile_protos(
                 &[
                     "proto/opentelemetry/proto/collector/logs/v1/logs_service.proto",

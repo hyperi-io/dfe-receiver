@@ -1,0 +1,71 @@
+# proto-file: opentelemetry/proto/collector/logs/v1/logs_service.proto
+# proto-message: opentelemetry.proto.collector.logs.v1.ExportLogsServiceRequest
+resource_logs {
+  resource {
+    attributes { key: "service.name" value { string_value: "checkout-api" } }
+    attributes { key: "service.version" value { string_value: "4.12.0" } }
+    attributes { key: "host.name" value { string_value: "checkout-api-7d9f" } }
+    attributes { key: "k8s.namespace.name" value { string_value: "shop" } }
+    attributes { key: "k8s.pod.name" value { string_value: "checkout-api-7d9f-x2x4q" } }
+    attributes { key: "telemetry.sdk.language" value { string_value: "go" } }
+  }
+  schema_url: "https://opentelemetry.io/schemas/1.27.0"
+  scope_logs {
+    scope {
+      name: "otelslog"
+      version: "0.9.0"
+      attributes { key: "component" value { string_value: "http" } }
+    }
+    schema_url: "https://opentelemetry.io/schemas/1.26.0"
+    log_records {
+      time_unix_nano: 1760000000123456789
+      observed_time_unix_nano: 1760000000223456789
+      severity_number: SEVERITY_NUMBER_INFO
+      severity_text: "INFO"
+      body { string_value: "GET /api/v1/orders/217 200 31ms" }
+      attributes { key: "http.request.method" value { string_value: "GET" } }
+      attributes { key: "http.route" value { string_value: "/api/v1/orders/{id}" } }
+      attributes { key: "http.response.status_code" value { int_value: 200 } }
+      attributes { key: "url.scheme" value { string_value: "https" } }
+      flags: 1
+      trace_id: "\x5b\x8e\xff\xf7\x98\x03\x81\x03\xd2\x69\xb6\x33\x81\x3f\xc6\x0c"
+      span_id: "\xee\xe1\x9b\x7e\xc3\xc1\xb1\x74"
+    }
+    log_records {
+      time_unix_nano: 1760000001000000001
+      observed_time_unix_nano: 1760000001100000000
+      severity_number: SEVERITY_NUMBER_ERROR
+      body { string_value: "payment gateway timed out after 3 retries" }
+      attributes { key: "error" value { bool_value: true } }
+      attributes { key: "retry.count" value { int_value: 3 } }
+      attributes { key: "elapsed_seconds" value { double_value: 30.125 } }
+      attributes { key: "peer.service" value { string_value: "payments" } }
+      flags: 1
+      trace_id: "\x0a\xf7\x65\x19\x16\xcd\x43\xdd\x84\x48\xeb\x21\x1c\x80\x31\x9c"
+      span_id: "\xb7\xad\x6b\x71\x69\x20\x33\x31"
+    }
+    log_records {
+      observed_time_unix_nano: 1760000002500000000
+      severity_number: SEVERITY_NUMBER_WARN
+      severity_text: "WARN"
+      body {
+        kvlist_value {
+          values { key: "cart" value { string_value: "c-4411" } }
+          values { key: "items" value { int_value: 3 } }
+          values { key: "tags" value { array_value { values { string_value: "guest" } values { string_value: "promo" } } } }
+        }
+      }
+      attributes { key: "user.role" value { string_value: "guest" } }
+      event_name: "cart.abandoned"
+    }
+    log_records {
+      time_unix_nano: 1760000003000000000
+      observed_time_unix_nano: 1760000003000000000
+      severity_number: SEVERITY_NUMBER_DEBUG
+      severity_text: "DEBUG"
+      body { string_value: "cache \"orders\" refreshed" }
+      attributes { key: "cache.keys" value { int_value: 1842 } }
+      attributes { key: "cache.etag" value { bytes_value: "\xff\x00\x10" } }
+    }
+  }
+}

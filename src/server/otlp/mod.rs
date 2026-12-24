@@ -59,7 +59,9 @@ const TRANSPORT: &str = "otlp";
 // ---------------------------------------------------------------------------
 // Generated OTLP proto types
 // ---------------------------------------------------------------------------
-// Vendored from https://github.com/open-telemetry/opentelemetry-proto v1.5.0
+// The services, metrics and traces are vendored from
+// https://github.com/open-telemetry/opentelemetry-proto v1.5.0. The log
+// messages are the opentelemetry-proto crate's, which scalo's `log_rows` reads.
 
 #[doc(hidden)]
 pub mod pb {
@@ -70,21 +72,8 @@ pub mod pb {
     // at the source; allow the lint at the module boundary instead.
     #![allow(rustdoc::invalid_html_tags)]
 
-    pub mod common {
-        pub mod v1 {
-            tonic::include_proto!("opentelemetry.proto.common.v1");
-        }
-    }
-    pub mod resource {
-        pub mod v1 {
-            tonic::include_proto!("opentelemetry.proto.resource.v1");
-        }
-    }
-    pub mod logs {
-        pub mod v1 {
-            tonic::include_proto!("opentelemetry.proto.logs.v1");
-        }
-    }
+    pub use opentelemetry_proto::tonic::{common, logs, resource};
+
     pub mod metrics {
         pub mod v1 {
             tonic::include_proto!("opentelemetry.proto.metrics.v1");
@@ -98,6 +87,8 @@ pub mod pb {
     pub mod collector {
         pub mod logs {
             pub mod v1 {
+                pub use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+
                 tonic::include_proto!("opentelemetry.proto.collector.logs.v1");
             }
         }
