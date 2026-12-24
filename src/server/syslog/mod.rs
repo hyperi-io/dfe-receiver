@@ -268,6 +268,72 @@ mod tests {
         }
     }
 
+    /// Datagrams are read while the pipeline waits on a destination that
+    /// accepts the connection and never answers.
+    #[tokio::test]
+    async fn datagrams_are_read_while_the_pipeline_is_stalled() {
+        use crate::config::{Config, DestinationSpec, GrpcDestination, SharedConfig};
+
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = Config::default();
+        config.routing.dlq.file_path = "/dev/null/dlq".to_string();
+        config.destinations.default = "alpha".into();
+        config.destinations.named.insert(
+            "alpha".to_string(),
+            DestinationSpec {
+                grpc: Some(GrpcDestination {
+                    endpoint: format!("http://{}", silent.local_addr().unwrap()),
+                    ..GrpcDestination::default()
+                }),
+                kafka: None,
+            },
+        );
+        let pipeline = Arc::new(
+            PipelineState::new(SharedConfig::new(config.clone()), CancellationToken::new())
+                .await
+                .unwrap(),
+        );
+        let metrics = Arc::new(Metrics::default());
+        let bound = BoundAddr::default();
+        let shutdown = CancellationToken::new();
+        let udp = UdpListener {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            pipeline,
+            metrics: Arc::clone(&metrics),
+            converter: Converter::new(jiff::tz::Offset::UTC, RawCapture::OFF),
+            ip_filter: IpFilter::from_config(&config.server.ip_filter),
+            bound: bound.clone(),
+            recv_buffer_size: 256 * 1024,
+            batch_size: 64,
+        };
+        let listener = tokio::spawn(udp.run(shutdown.clone()));
+        let addr = tokio::time::timeout(Duration::from_secs(5), bound.wait())
+            .await
+            .unwrap();
+
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let read = async |count: u64| {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while metrics.get_requests_total() < count && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            metrics.get_requests_total()
+        };
+        sender.send_to(b"<14>host app: first", addr).unwrap();
+        assert_eq!(read(1).await, 1);
+        for _ in 0..50 {
+            sender.send_to(b"<14>host app: behind it", addr).unwrap();
+        }
+        assert_eq!(read(51).await, 51, "the reads stopped with the pipeline");
+        assert_eq!(
+            metrics.get_requests_success(),
+            0,
+            "the pipeline never stalled"
+        );
+
+        listener.abort();
+    }
+
     /// A datagram the pipeline cannot take is counted as dropped: UDP has no
     /// answer to carry a retry, so the counter is the only trace of it.
     #[tokio::test]
