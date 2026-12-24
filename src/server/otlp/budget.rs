@@ -55,8 +55,9 @@ static METRIC: Shape = Shape::copying(&[
     (11, &SUMMARY_POINTS),
     (12, &KEY_VALUE),
 ]);
-static SCOPE_METRICS: Shape = Shape::of(&[(1, &SCOPE), (2, &METRIC)]);
-static RESOURCE_METRICS: Shape = Shape::of(&[(1, &RESOURCE), (2, &SCOPE_METRICS)]);
+// Each level's schema URL is copied into every data point.
+static SCOPE_METRICS: Shape = Shape::copying(&[(1, &SCOPE), (2, &METRIC)]);
+static RESOURCE_METRICS: Shape = Shape::copying(&[(1, &RESOURCE), (2, &SCOPE_METRICS)]);
 static METRICS: Shape = Shape::of(&[(1, &RESOURCE_METRICS)]);
 
 impl Budgeted for pb::collector::logs::v1::ExportLogsServiceRequest {
@@ -158,7 +159,24 @@ mod tests {
         let resource = field(1, &field(1, &vec![b'x'; 1 << 20]));
         let shared = field(1, &[resource, field(2, &empties(2, 100))].concat());
         const { assert!(100 << 20 > MAX_COPIED_BYTES) };
-        let cases: [(&str, Vec<u8>, Admit, Option<&str>); 8] = [
+        // One 1 MiB schema URL over 100 data points, at either level above them.
+        let url = field(3, &vec![b'x'; 1 << 20]);
+        let gauges = field(2, &field(5, &empties(1, 100)));
+        let resource_url = field(1, &[url.clone(), field(2, &gauges)].concat());
+        let scope_url = field(1, &field(2, &[url, gauges].concat()));
+        let cases: [(&str, Vec<u8>, Admit, Option<&str>); 10] = [
+            (
+                "a resource schema url copied past the cap",
+                resource_url,
+                admit::<ExportMetricsServiceRequest>,
+                Some("shared bytes"),
+            ),
+            (
+                "a scope schema url copied past the cap",
+                scope_url,
+                admit::<ExportMetricsServiceRequest>,
+                Some("shared bytes"),
+            ),
             (
                 "records at the cap",
                 logs(&empties(2, MAX_RECORDS)),
