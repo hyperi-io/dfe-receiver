@@ -57,6 +57,10 @@ const TRANSPORT: &str = "grpc";
 // The `event` package types and `vector` package service.
 pub mod pb {
     pub mod event {
+        // prost marks a field the proto deprecates with no version, and clippy
+        // before 1.101 doesn't know the lint.
+        #![allow(unknown_lints, clippy::deprecated_attributes_without_since)]
+
         tonic::include_proto!("event");
     }
     pub mod vector {
