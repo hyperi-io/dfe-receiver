@@ -229,7 +229,9 @@
         "accept_unauthenticated": false,
         "acknowledgements": {
           "enabled": true
-        }
+        },
+        "tcp_keepalive_secs": 60,
+        "idle_timeout_ms": 600000
       }
     },
     "splunk_hec": {
@@ -293,7 +295,7 @@
         "udp_batch_size": 64,
         "udp_queue_size": 16777216,
         "tcp_keepalive_secs": 60,
-        "idle_timeout_ms": 600000,
+        "idle_timeout_ms": 0,
         "tls": {
           "enabled": false,
           "profile": "cnsa2",
@@ -392,7 +394,9 @@
         "accept_unauthenticated": false,
         "acknowledgements": {
           "enabled": true
-        }
+        },
+        "tcp_keepalive_secs": 60,
+        "idle_timeout_ms": 0
       }
     },
     "gelf": {
@@ -415,7 +419,9 @@
           "ca_secret": null,
           "refresh_interval_secs": null
         },
-        "accept_unauthenticated": false
+        "accept_unauthenticated": false,
+        "tcp_keepalive_secs": 60,
+        "idle_timeout_ms": 0
       }
     },
     "flow": {
@@ -882,7 +888,7 @@
           "default": 30000
         },
         "frame_timeout_ms": {
-          "description": "How long the rest of a frame may take to arrive once its first byte\nhas, in milliseconds, on syslog TCP and TLS, Lumberjack, Fluent Forward\nand GELF. A connection whose frame is still not whole by then is\nclosed. Time between whole frames is not counted.",
+          "description": "How long the rest of a frame may take to arrive once its first byte\nhas, in milliseconds, on syslog TCP and TLS, Lumberjack, Fluent Forward\nand GELF. A connection whose frame is still not whole by then is\nclosed. Time between whole frames is not counted. A peer has as long to\ntake an acknowledgement.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
@@ -1840,6 +1846,20 @@
           "default": {
             "enabled": true
           }
+        },
+        "tcp_keepalive_secs": {
+          "description": "Seconds a connection may be quiet before keepalive probes start, one\nprobe per this interval. 0 turns keepalive off.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 60
+        },
+        "idle_timeout_ms": {
+          "description": "How long a connection may go with no frame before it is closed, in\nmilliseconds. A frame part way in is the frame timeout's\n(`server.connections.frame_timeout_ms`). 0, the default, keeps idle\nconnections.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 600000
         }
       }
     },
@@ -2052,11 +2072,11 @@
           "default": 60
         },
         "idle_timeout_ms": {
-          "description": "How long a TCP or TLS connection may go with no frame before it is\nclosed, in milliseconds. A frame part way in is the frame timeout's\n(`server.connections.frame_timeout_ms`). 0 keeps idle connections.",
+          "description": "How long a TCP or TLS connection may go with no frame before it is\nclosed, in milliseconds. A frame part way in is the frame timeout's\n(`server.connections.frame_timeout_ms`). 0, the default, keeps idle\nconnections.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "default": 600000
+          "default": 0
         },
         "tls": {
           "description": "TLS configuration (for secure syslog on port 6514).",
@@ -2266,6 +2286,20 @@
           "default": {
             "enabled": true
           }
+        },
+        "tcp_keepalive_secs": {
+          "description": "Seconds a connection may be quiet before keepalive probes start, one\nprobe per this interval. 0 turns keepalive off.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 60
+        },
+        "idle_timeout_ms": {
+          "description": "How long a connection may go with no frame before it is closed, in\nmilliseconds. A frame part way in is the frame timeout's\n(`server.connections.frame_timeout_ms`). 0, the default, keeps idle\nconnections.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
         }
       }
     },
@@ -2311,6 +2345,20 @@
           "description": "Start without client certificates, accepting every client that can\nreach the port. Without it, an enabled listener refuses to start unless\n`tls.client_auth` is `required`.",
           "type": "boolean",
           "default": false
+        },
+        "tcp_keepalive_secs": {
+          "description": "Seconds a connection may be quiet before keepalive probes start, one\nprobe per this interval. 0 turns keepalive off.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 60
+        },
+        "idle_timeout_ms": {
+          "description": "How long a connection may go with no frame before it is closed, in\nmilliseconds. A frame part way in is the frame timeout's\n(`server.connections.frame_timeout_ms`). 0, the default, keeps idle\nconnections.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 0
         }
       }
     },

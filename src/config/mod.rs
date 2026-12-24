@@ -1238,7 +1238,8 @@ pub struct ConnectionsConfig {
     /// How long the rest of a frame may take to arrive once its first byte
     /// has, in milliseconds, on syslog TCP and TLS, Lumberjack, Fluent Forward
     /// and GELF. A connection whose frame is still not whole by then is
-    /// closed. Time between whole frames is not counted.
+    /// closed. Time between whole frames is not counted. A peer has as long to
+    /// take an acknowledgement.
     pub frame_timeout_ms: u64,
 
     /// How long an HTTP connection may stay open with no request in flight,
@@ -1756,6 +1757,16 @@ pub struct LumberjackConfig {
     /// Acknowledge a window only once every destination confirmed its events
     /// (default on). Off acknowledges once they are queued.
     pub acknowledgements: AcknowledgementsConfig,
+
+    /// Seconds a connection may be quiet before keepalive probes start, one
+    /// probe per this interval. 0 turns keepalive off.
+    pub tcp_keepalive_secs: u64,
+
+    /// How long a connection may go with no frame before it is closed, in
+    /// milliseconds. A frame part way in is the frame timeout's
+    /// (`server.connections.frame_timeout_ms`). 0, the default, keeps idle
+    /// connections.
+    pub idle_timeout_ms: u64,
 }
 
 impl Default for LumberjackConfig {
@@ -1770,6 +1781,8 @@ impl Default for LumberjackConfig {
             },
             accept_unauthenticated: false,
             acknowledgements: AcknowledgementsConfig::default(),
+            tcp_keepalive_secs: 60,
+            idle_timeout_ms: 600_000,
         }
     }
 }
@@ -1889,7 +1902,8 @@ pub struct SyslogConfig {
 
     /// How long a TCP or TLS connection may go with no frame before it is
     /// closed, in milliseconds. A frame part way in is the frame timeout's
-    /// (`server.connections.frame_timeout_ms`). 0 keeps idle connections.
+    /// (`server.connections.frame_timeout_ms`). 0, the default, keeps idle
+    /// connections.
     pub idle_timeout_ms: u64,
 
     /// TLS configuration (for secure syslog on port 6514).
@@ -1938,7 +1952,7 @@ impl Default for SyslogConfig {
             udp_batch_size: 64,
             udp_queue_size: 16 * 1024 * 1024,
             tcp_keepalive_secs: 60,
-            idle_timeout_ms: 600_000,
+            idle_timeout_ms: 0,
             raw_capture: RawCaptureConfig::default(),
             tls: TlsConfig::default(),
             auth: AuthConfig {
@@ -2036,6 +2050,16 @@ pub struct FluentConfig {
     /// every destination confirmed its records (default on). Off does so once
     /// they are queued.
     pub acknowledgements: AcknowledgementsConfig,
+
+    /// Seconds a connection may be quiet before keepalive probes start, one
+    /// probe per this interval. 0 turns keepalive off.
+    pub tcp_keepalive_secs: u64,
+
+    /// How long a connection may go with no frame before it is closed, in
+    /// milliseconds. A frame part way in is the frame timeout's
+    /// (`server.connections.frame_timeout_ms`). 0, the default, keeps idle
+    /// connections.
+    pub idle_timeout_ms: u64,
 }
 
 impl Default for FluentConfig {
@@ -2047,6 +2071,8 @@ impl Default for FluentConfig {
             tls: TlsConfig::default(),
             accept_unauthenticated: false,
             acknowledgements: AcknowledgementsConfig::default(),
+            tcp_keepalive_secs: 60,
+            idle_timeout_ms: 0,
         }
     }
 }
@@ -2079,6 +2105,16 @@ pub struct GelfConfig {
     /// reach the port. Without it, an enabled listener refuses to start unless
     /// `tls.client_auth` is `required`.
     pub accept_unauthenticated: bool,
+
+    /// Seconds a connection may be quiet before keepalive probes start, one
+    /// probe per this interval. 0 turns keepalive off.
+    pub tcp_keepalive_secs: u64,
+
+    /// How long a connection may go with no frame before it is closed, in
+    /// milliseconds. A frame part way in is the frame timeout's
+    /// (`server.connections.frame_timeout_ms`). 0, the default, keeps idle
+    /// connections.
+    pub idle_timeout_ms: u64,
 }
 
 impl Default for GelfConfig {
@@ -2089,6 +2125,8 @@ impl Default for GelfConfig {
             max_message_size: 1024 * 1024,
             tls: TlsConfig::default(),
             accept_unauthenticated: false,
+            tcp_keepalive_secs: 60,
+            idle_timeout_ms: 0,
         }
     }
 }

@@ -196,6 +196,8 @@ properties:
       accept_unauthenticated: false
       acknowledgements:
         enabled: true
+      tcp_keepalive_secs: 60
+      idle_timeout_ms: 600000
   splunk_hec:
     description: Splunk HEC receiver configuration.
     $ref: "#/$defs/SplunkHecConfig"
@@ -249,7 +251,7 @@ properties:
       udp_batch_size: 64
       udp_queue_size: 16777216
       tcp_keepalive_secs: 60
-      idle_timeout_ms: 600000
+      idle_timeout_ms: 0
       tls:
         enabled: false
         profile: cnsa2
@@ -334,6 +336,8 @@ properties:
       accept_unauthenticated: false
       acknowledgements:
         enabled: true
+      tcp_keepalive_secs: 60
+      idle_timeout_ms: 0
   gelf:
     description: GELF receiver configuration.
     $ref: "#/$defs/GelfConfig"
@@ -354,6 +358,8 @@ properties:
         ca_secret: null
         refresh_interval_secs: null
       accept_unauthenticated: false
+      tcp_keepalive_secs: 60
+      idle_timeout_ms: 0
   flow:
     description: Flow (NetFlow v5/v9 + IPFIX + sFlow v5) receiver configuration.
     $ref: "#/$defs/FlowConfig"
@@ -820,7 +826,8 @@ $defs:
           How long the rest of a frame may take to arrive once its first byte
           has, in milliseconds, on syslog TCP and TLS, Lumberjack, Fluent Forward
           and GELF. A connection whose frame is still not whole by then is
-          closed. Time between whole frames is not counted.
+          closed. Time between whole frames is not counted. A peer has as long to
+          take an acknowledgement.
         type: integer
         format: uint64
         minimum: 0
@@ -1660,6 +1667,24 @@ $defs:
         $ref: "#/$defs/AcknowledgementsConfig"
         default:
           enabled: true
+      tcp_keepalive_secs:
+        description: |-
+          Seconds a connection may be quiet before keepalive probes start, one
+          probe per this interval. 0 turns keepalive off.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 60
+      idle_timeout_ms:
+        description: |-
+          How long a connection may go with no frame before it is closed, in
+          milliseconds. A frame part way in is the frame timeout's
+          (`server.connections.frame_timeout_ms`). 0, the default, keeps idle
+          connections.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 600000
   SplunkHecConfig:
     description: |-
       Splunk HEC (HTTP Event Collector) receiver configuration.
@@ -1864,11 +1889,12 @@ $defs:
         description: |-
           How long a TCP or TLS connection may go with no frame before it is
           closed, in milliseconds. A frame part way in is the frame timeout's
-          (`server.connections.frame_timeout_ms`). 0 keeps idle connections.
+          (`server.connections.frame_timeout_ms`). 0, the default, keeps idle
+          connections.
         type: integer
         format: uint64
         minimum: 0
-        default: 600000
+        default: 0
       tls:
         description: TLS configuration (for secure syslog on port 6514).
         $ref: "#/$defs/TlsConfig"
@@ -2071,6 +2097,24 @@ $defs:
         $ref: "#/$defs/AcknowledgementsConfig"
         default:
           enabled: true
+      tcp_keepalive_secs:
+        description: |-
+          Seconds a connection may be quiet before keepalive probes start, one
+          probe per this interval. 0 turns keepalive off.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 60
+      idle_timeout_ms:
+        description: |-
+          How long a connection may go with no frame before it is closed, in
+          milliseconds. A frame part way in is the frame timeout's
+          (`server.connections.frame_timeout_ms`). 0, the default, keeps idle
+          connections.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 0
   GelfConfig:
     description: |-
       GELF (Graylog Extended Log Format) receiver configuration.
@@ -2120,6 +2164,24 @@ $defs:
           `tls.client_auth` is `required`.
         type: boolean
         default: false
+      tcp_keepalive_secs:
+        description: |-
+          Seconds a connection may be quiet before keepalive probes start, one
+          probe per this interval. 0 turns keepalive off.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 60
+      idle_timeout_ms:
+        description: |-
+          How long a connection may go with no frame before it is closed, in
+          milliseconds. A frame part way in is the frame timeout's
+          (`server.connections.frame_timeout_ms`). 0, the default, keeps idle
+          connections.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 0
   FlowConfig:
     description: |-
       Unified-mode listener config -- one block applies to all decoders on

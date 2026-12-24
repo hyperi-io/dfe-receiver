@@ -38,6 +38,7 @@ pub const DEFAULT_MAX_FRAME: usize = 256 * 1024;
 /// Syslog TCP framing decoder: grippo's octet-counted stream scanner as a codec.
 pub struct SyslogFrameDecoder {
     frames: FrameScan,
+    cut: u64,
 }
 
 impl SyslogFrameDecoder {
@@ -58,8 +59,14 @@ impl SyslogFrameDecoder {
         config.carriage_returns = CarriageReturns::Keep;
         config.strip_bom = false;
         Self {
+            cut: 0,
             frames: FrameScan::new(&config),
         }
+    }
+
+    /// Partial frames given up at the end of the stream since the last call.
+    pub(crate) fn take_cut(&mut self) -> u64 {
+        std::mem::take(&mut self.cut)
     }
 
     /// Messages discarded for their size since the last call.
@@ -94,12 +101,15 @@ impl Decoder for SyslogFrameDecoder {
         if let Some(frame) = self.frames.next(src, false) {
             return Ok(Some(frame));
         }
+        let part = !src.trim_ascii().is_empty() && !self.frames.discarding();
         while let Some(last) = self.frames.next(src, true) {
             let trimmed = last.trim_ascii();
             if !trimmed.is_empty() {
                 return Ok(Some(last.slice_ref(trimmed)));
             }
         }
+        // Bytes left where no frame could be read from them are given up.
+        self.cut += u64::from(part && src.is_empty());
         Ok(None)
     }
 }

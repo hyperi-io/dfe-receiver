@@ -33,7 +33,7 @@ use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::{Acks, PipelineState};
 use crate::server::drain::Connections;
-use crate::server::frame_clock::Clocked;
+use crate::server::frame_clock::{Clocked, Framing, Quiet, keep_alive};
 use crate::server::frame_scan::FrameScan;
 use crate::server::hold::hold_until_settled;
 use crate::server::http::{Accept, ConnectionLimits};
@@ -163,6 +163,9 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let oversize = framed.decoder_mut().get_mut().take_discarded();
     metrics.add_records_dropped(TRANSPORT, DropReason::Oversize, oversize);
+    // A message its connection ended before delimiting.
+    let cut = !framed.read_buffer().is_empty() && !framed.decoder().get_ref().mid_frame();
+    metrics.add_records_dropped(TRANSPORT, DropReason::Incomplete, u64::from(cut));
 }
 
 // ---------------------------------------------------------------------------
@@ -179,6 +182,7 @@ async fn run_tcp(
     max_message_size: usize,
     ip_filter: IpFilter,
     bound: BoundAddr,
+    quiet: Quiet,
 ) -> Result<()> {
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -216,6 +220,11 @@ async fn run_tcp(
                     drop(stream);
                     continue;
                 };
+                if let Some(idle) = quiet.keepalive
+                    && let Err(e) = keep_alive(&stream, idle)
+                {
+                    debug!(peer = %peer_addr, error = %e, "keepalive not set");
+                }
 
                 let pipeline = pipeline.clone();
                 let metrics = metrics.clone();
@@ -236,7 +245,7 @@ async fn run_tcp(
                         };
 
                         handle_tcp_connection(
-                            accept.clock(tls_stream), pipeline, metrics, conn_shutdown, peer_addr,
+                            accept.clock(tls_stream).closing_idle(quiet.idle), pipeline, metrics, conn_shutdown, peer_addr,
                             max_message_size,
                         ).await;
                     });
@@ -248,7 +257,7 @@ async fn run_tcp(
                             return;
                         }
                         handle_tcp_connection(
-                            accept.clock(stream), pipeline, metrics, conn_shutdown, peer_addr,
+                            accept.clock(stream).closing_idle(quiet.idle), pipeline, metrics, conn_shutdown, peer_addr,
                             max_message_size,
                         ).await;
                     });
@@ -335,6 +344,7 @@ impl ProtocolHandler for GelfHandler {
             max_msg,
             ip_filter,
             self.bound.clone(),
+            Quiet::new(self.config.idle_timeout_ms, self.config.tcp_keepalive_secs),
         )
         .await?;
 

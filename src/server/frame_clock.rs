@@ -27,7 +27,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::BytesMut;
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::time::{Instant, Sleep};
 use tokio_util::codec::Decoder;
 
@@ -65,14 +67,48 @@ impl FrameClock {
     }
 }
 
+/// What ends a connection that has gone quiet.
+#[derive(Clone, Copy)]
+pub(crate) struct Quiet {
+    /// How long a connection may wait with no frame in hand.
+    pub(crate) idle: Option<Duration>,
+    /// Probe a peer this long after its last traffic, and this often after.
+    pub(crate) keepalive: Option<Duration>,
+}
+
+impl Quiet {
+    /// A listener's `idle_timeout_ms` and `tcp_keepalive_secs`, 0 turning
+    /// each off.
+    pub(crate) fn new(idle_timeout_ms: u64, tcp_keepalive_secs: u64) -> Self {
+        Self {
+            idle: (idle_timeout_ms > 0).then(|| Duration::from_millis(idle_timeout_ms)),
+            keepalive: (tcp_keepalive_secs > 0).then(|| Duration::from_secs(tcp_keepalive_secs)),
+        }
+    }
+}
+
+/// Turn on keepalive for `stream`: probes start after `idle` with no traffic
+/// and repeat every `idle`.
+pub(crate) fn keep_alive(stream: &TcpStream, idle: Duration) -> io::Result<()> {
+    let params = TcpKeepalive::new().with_time(idle);
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    let params = params.with_interval(idle);
+    SockRef::from(stream).set_tcp_keepalive(&params)
+}
+
 /// A raw TCP listener's socket, failing a read with [`io::ErrorKind::TimedOut`]
-/// once a frame has taken longer than its deadline.
+/// once a frame has taken longer than its deadline or, told to, once it has sat
+/// idle. A write the peer does not take within the frame deadline fails too.
 pub(crate) struct Clocked<S> {
     inner: S,
     signals: Arc<Signals>,
     limit: Duration,
     deadline: Pin<Box<Sleep>>,
     armed: bool,
+    /// The idle limit, its timer, and whether the timer is running.
+    idle: Option<(Duration, Pin<Box<Sleep>>, bool)>,
+    /// The timer of a write the peer has not taken, while one waits.
+    write_deadline: Option<Pin<Box<Sleep>>>,
     metrics: Arc<Metrics>,
     transport: &'static str,
 }
@@ -92,9 +128,17 @@ impl<S> Clocked<S> {
             limit,
             deadline: Box::pin(tokio::time::sleep(Duration::ZERO)),
             armed: false,
+            idle: None,
+            write_deadline: None,
             metrics,
             transport,
         }
+    }
+
+    /// Close this socket once it has waited `idle` with no frame in hand.
+    pub(crate) fn closing_idle(mut self, idle: Option<Duration>) -> Self {
+        self.idle = idle.map(|limit| (limit, Box::pin(tokio::time::sleep(limit)), false));
+        self
     }
 
     /// How a listener that buffers bytes itself says where its frames end.
@@ -108,11 +152,6 @@ impl<S> Clocked<S> {
             inner: codec,
             clock: self.clock(),
         }
-    }
-
-    /// The wrapped socket, for a listener's writes.
-    pub(crate) fn get_mut(&mut self) -> &mut S {
-        &mut self.inner
     }
 
     fn arm(&mut self) {
@@ -144,8 +183,13 @@ impl<S: AsyncRead + Unpin> AsyncRead for Clocked<S> {
         let before = buf.filled().len();
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
-                if buf.filled().len() > before && !this.armed {
-                    this.arm();
+                if buf.filled().len() > before {
+                    if let Some((_, _, waiting)) = &mut this.idle {
+                        *waiting = false;
+                    }
+                    if !this.armed {
+                        this.arm();
+                    }
                 }
                 Poll::Ready(Ok(()))
             }
@@ -156,6 +200,23 @@ impl<S: AsyncRead + Unpin> AsyncRead for Clocked<S> {
                 Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "a frame did not arrive whole within the frame timeout",
+                )))
+            }
+            Poll::Pending if !this.armed => {
+                let Some((limit, timer, waiting)) = &mut this.idle else {
+                    return Poll::Pending;
+                };
+                if !*waiting {
+                    timer.as_mut().reset(Instant::now() + *limit);
+                    *waiting = true;
+                }
+                if timer.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                this.metrics.inc_connection_closed(this.transport, "idle");
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the connection sat idle past its limit",
                 )))
             }
             other => other,
@@ -169,7 +230,26 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Clocked<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        let this = &mut *self;
+        let written = Pin::new(&mut this.inner).poll_write(cx, buf);
+        if written.is_ready() {
+            this.write_deadline = None;
+            return written;
+        }
+        let limit = this.limit;
+        let deadline = this
+            .write_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        if deadline.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        this.write_deadline = None;
+        this.metrics
+            .inc_connection_closed(this.transport, "write_timeout");
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the peer did not take a write within the frame timeout",
+        )))
     }
 
     fn poll_write_vectored(
@@ -427,5 +507,20 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// A peer that stops reading gets the write deadline, not the task.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_the_peer_does_not_take_times_out() {
+        use tokio::io::AsyncWriteExt;
+
+        let (server, _client) = tokio::io::duplex(8);
+        let mut socket = Clocked::new(server, LIMIT, Arc::new(Metrics::default()), "test");
+
+        let error = tokio::time::timeout(LIMIT * 4, socket.write_all(&[0; 64]))
+            .await
+            .expect("the write gave up")
+            .expect_err("nothing took the bytes");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 }
