@@ -27,6 +27,7 @@
 //! otherwise is dead-lettered, since its sender holds no copy.
 //! Enqueue counters and the per-send duration histogram stay on the enqueue.
 
+use crossbeam_utils::CachePadded;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -155,7 +156,10 @@ struct DeliveryState {
     /// Records librdkafka has queued whose delivery report is not recorded yet.
     /// Its own out-queue length also counts the stats, log and error events on
     /// its main queue, so it is not a record count.
-    awaiting_report: AtomicU64,
+    ///
+    /// Padded: every enqueue and every report writes it, beside fields every
+    /// send only reads.
+    awaiting_report: CachePadded<AtomicU64>,
 
     /// Tripped when librdkafka refuses to take a record into its queue,
     /// cleared by the next accepted enqueue.
@@ -204,7 +208,7 @@ impl DeliveryState {
             failures: FailureLatch::default(),
             unserved: UnservedTopics::new(),
             logged: RwLock::new(FxHashSet::default()),
-            awaiting_report: AtomicU64::new(0),
+            awaiting_report: CachePadded::new(AtomicU64::new(0)),
             refusing: FailureLatch::default(),
             given_up: Mutex::new(VecDeque::new()),
             resend_wake: Notify::new(),

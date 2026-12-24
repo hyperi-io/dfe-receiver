@@ -171,7 +171,11 @@ impl FailureLatch {
 
     /// Record a success.
     pub fn clear(&self) {
-        self.failed_at.store(0, Ordering::Relaxed);
+        // Every delivery calls this, and a store takes the cache line from the
+        // other cores even when nothing changes.
+        if self.failed_at.load(Ordering::Relaxed) != 0 {
+            self.failed_at.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Whether the last result recorded was a failure.
