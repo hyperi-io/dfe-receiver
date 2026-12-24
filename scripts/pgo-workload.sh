@@ -97,6 +97,8 @@ if [[ -z "$PGO_DRIVER_PATH" || ! -x "$PGO_DRIVER_PATH" ]]; then
     fi
 fi
 
+env LLVM_PROFILE_FILE=/dev/null "$SCRIPT_DIR/check-allocator.sh" "$RECEIVER_BIN"
+
 # ----------------------------------------------------------------------------
 # Cleanup
 # ----------------------------------------------------------------------------

@@ -116,7 +116,7 @@ panic = "abort"
 opt-level = 3
 ```
 
-`jemalloc` is the one allocator feature, wired in `src/main.rs` as the `#[global_allocator]`. Release builds are stripped, so `nm` sees no symbols: `strings <binary> | grep -ci jemalloc` shows the allocator is linked.
+`jemalloc` is the one allocator feature, wired in `src/main.rs` as the `#[global_allocator]`. Release builds are stripped, so `nm` sees no symbols: `strings <binary> | grep -ci jemalloc` shows the allocator is linked. Its background thread and decay times are built in, and `scripts/check-allocator.sh <binary>` reads them back from the binary itself.
 
 A PGO workload MUST exercise the receiver's data-processing hot paths -- parse, validate, route, produce to the Kafka sink. Port checks, health probes or one-shot sends make PGO worse than not running it, because the compiler then optimises startup paths over production hot paths. `scripts/pgo-workload.sh` is the orchestrator and `src/bin/pgo_driver.rs` the load generator. The workload needs Docker, for its broker, and the driver binary at `target/release/pgo-driver` or `$PGO_DRIVER_PATH`.
 
