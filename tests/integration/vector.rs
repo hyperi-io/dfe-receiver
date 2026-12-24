@@ -68,7 +68,7 @@ fn http_sink(scheme: &str, addr: SocketAddr, tls: &str, token: bool) -> String {
 
 fn grpc_sink(addr: SocketAddr, tls: &str) -> String {
     format!(
-        "    type: vector\n    address: \"{addr}\"\n{tls}    healthcheck:\n      enabled: false\n"
+        "    type: vector\n    address: \"{addr}\"\n{tls}    request:\n      timeout_secs: 10\n    healthcheck:\n      enabled: false\n"
     )
 }
 
@@ -225,8 +225,19 @@ async fn vector_ships_over_http_and_grpc_with_and_without_tls() {
             || format!("only {} arrived", sink.count(case.id)),
         );
     }
+    // Long enough for a refused sink that could deliver to have done so.
     tokio::time::sleep(Duration::from_secs(5)).await;
-    let logs = peer.logs().await;
+    // Vector can take longer to give up on a refused request than to deliver
+    // the others, so each refusal is waited for.
+    let reported = |logs: &str, id: &str| {
+        logs.lines()
+            .any(|l| l.contains(id) && (l.contains("ERROR") || l.contains("WARN")))
+    };
+    let mut logs = peer.logs().await;
+    while Instant::now() < deadline && cases.iter().any(|c| !c.arrives && !reported(&logs, c.id)) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        logs = peer.logs().await;
+    }
     for case in cases.iter().filter(|c| !c.arrives) {
         results.check(
             &format!("{}: nothing is delivered", case.id),
@@ -236,8 +247,7 @@ async fn vector_ships_over_http_and_grpc_with_and_without_tls() {
         // Without this a sink Vector never started would pass as a refusal.
         results.check(
             &format!("{}: vector tried and logged the failure", case.id),
-            logs.lines()
-                .any(|l| l.contains(case.id) && (l.contains("ERROR") || l.contains("WARN"))),
+            reported(&logs, case.id),
             || logs.clone(),
         );
     }

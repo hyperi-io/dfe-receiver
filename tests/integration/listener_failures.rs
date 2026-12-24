@@ -41,7 +41,7 @@ use scalo::transport::AcknowledgementsConfig;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::common::peers::{Cases, START_ATTEMPTS, free_addr, free_port};
+use crate::common::peers::{Cases, Receiver, START_ATTEMPTS, Sink, free_addr, free_port};
 use crate::common::{ClosedPort, HeldUdpPort};
 
 /// How long a handler gets to report that a listener could not bind.
@@ -59,6 +59,33 @@ fn base_config() -> Config {
     config.destinations.default = "loader".into();
     config.loader.transport = "memory".to_string();
     config
+}
+
+/// A test's receiver is ready only once it holds its own port: one another
+/// process holds answers a connection just as well.
+#[tokio::test]
+async fn a_port_another_process_holds_does_not_read_as_a_ready_receiver() {
+    let sink = Sink::start().await;
+    let foreign = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = foreign.local_addr().unwrap();
+    let mut first = true;
+    let (_receiver, addr) = Receiver::start(&sink, || {
+        let addr = if std::mem::take(&mut first) {
+            taken
+        } else {
+            free_addr()
+        };
+        let mut config = base_config();
+        config.server.bind_address = addr.to_string();
+        (config, vec![addr], addr)
+    })
+    .await
+    .unwrap();
+
+    assert_ne!(
+        addr, taken,
+        "the foreign listener passed for the receiver's"
+    );
 }
 
 async fn pipeline_for(config: &Config) -> Arc<PipelineState> {
