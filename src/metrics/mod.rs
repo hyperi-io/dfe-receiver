@@ -191,6 +191,8 @@ pub enum DropReason {
     Kernel,
     /// Read off a UDP socket with the queue to the pipeline full.
     QueueFull,
+    /// Part of a frame in hand when its connection ended.
+    Incomplete,
 }
 
 impl DropReason {
@@ -202,6 +204,7 @@ impl DropReason {
             Self::Oversize => "oversize",
             Self::Kernel => "kernel",
             Self::QueueFull => "queue_full",
+            Self::Incomplete => "incomplete",
         }
     }
 }

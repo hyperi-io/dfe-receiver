@@ -33,7 +33,7 @@ use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::{Acks, PipelineState};
 use crate::server::drain::Connections;
-use crate::server::frame_clock::Clocked;
+use crate::server::frame_clock::{Clocked, Quiet, keep_alive};
 use crate::server::http::Accept;
 use crate::server::tls::handshake;
 use crate::server::traits::{BoundAddr, ProtocolHandler};
@@ -214,6 +214,8 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let peer_addr = intake.peer_addr;
     let clock = reader.clock();
     let mut window = Window::default();
+    // The unsettled events, charged against the memory guard.
+    let mut held = None;
 
     loop {
         let frame = tokio::select! {
@@ -242,7 +244,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         match frame {
             Frame::Window { size } => {
                 // Events of a window the client left short are settled before the next.
-                if !intake.settle(&mut window, reader.get_mut()).await {
+                if !intake.settle(&mut window, &mut reader).await {
                     return;
                 }
                 window.open(size);
@@ -251,8 +253,13 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
             Frame::JsonData { sequence, payload } => {
                 window.push(sequence, payload);
-                if window.is_due() && !intake.settle(&mut window, reader.get_mut()).await {
-                    return;
+                drop(held.take());
+                held = intake.pipeline.hold_buffer(window.held);
+                if window.is_due() || held.is_none() {
+                    drop(held.take());
+                    if !intake.settle(&mut window, &mut reader).await {
+                        return;
+                    }
                 }
             }
 
@@ -260,7 +267,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 for inner in CompressedFrames::new(&data) {
                     let due = match inner {
                         Ok(Frame::Window { size }) => {
-                            if !intake.settle(&mut window, reader.get_mut()).await {
+                            if !intake.settle(&mut window, &mut reader).await {
                                 return;
                             }
                             window.open(size);
@@ -277,17 +284,17 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         // The events before the bad frame were sent whole, so they are settled first.
                         Err(e) => {
                             warn!(peer = %peer_addr, error = %e, "Failed to decompress Lumberjack frame");
-                            let _ = intake.settle(&mut window, reader.get_mut()).await;
+                            let _ = intake.settle(&mut window, &mut reader).await;
                             return;
                         }
                     };
-                    if due && !intake.settle(&mut window, reader.get_mut()).await {
+                    if due && !intake.settle(&mut window, &mut reader).await {
                         return;
                     }
                 }
 
                 // ACK after processing all events in compressed batch
-                if !intake.settle(&mut window, reader.get_mut()).await {
+                if !intake.settle(&mut window, &mut reader).await {
                     return;
                 }
             }
@@ -376,6 +383,7 @@ impl ProtocolHandler for LumberjackHandler {
         let _serving = self.bound.publish(&listener.local_addr());
 
         let connections = Connections::default();
+        let quiet = Quiet::new(self.config.idle_timeout_ms, self.config.tcp_keepalive_secs);
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => {
@@ -396,6 +404,11 @@ impl ProtocolHandler for LumberjackHandler {
                         drop(stream);
                         continue;
                     };
+                    if let Some(idle) = quiet.keepalive
+                        && let Err(e) = keep_alive(&stream, idle)
+                    {
+                        debug!(peer = %peer_addr, error = %e, "keepalive not set");
+                    }
 
                     let pipeline = self.pipeline.clone();
                     let metrics = self.metrics.clone();
@@ -416,7 +429,7 @@ impl ProtocolHandler for LumberjackHandler {
                                 return;
                             };
                             let intake = Intake { pipeline: &pipeline, metrics: &metrics, acks: &acks, peer_addr };
-                            handle_connection(accept.clock(BufReader::new(tls_stream)), intake, conn_shutdown).await;
+                            handle_connection(accept.clock(BufReader::new(tls_stream)).closing_idle(quiet.idle), intake, conn_shutdown).await;
                         });
                     } else {
                         let stopping = shutdown.clone();
@@ -426,7 +439,7 @@ impl ProtocolHandler for LumberjackHandler {
                                 return;
                             }
                             let intake = Intake { pipeline: &pipeline, metrics: &metrics, acks: &acks, peer_addr };
-                            handle_connection(accept.clock(BufReader::new(stream)), intake, conn_shutdown).await;
+                            handle_connection(accept.clock(BufReader::new(stream)).closing_idle(quiet.idle), intake, conn_shutdown).await;
                         });
                     }
                 }

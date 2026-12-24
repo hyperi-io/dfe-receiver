@@ -73,7 +73,7 @@ const BUS_SPOOL: &str = "kafka";
 /// reports pressure forever, `/readyz` 503s while `/livez` keeps passing, and
 /// nothing restarts the pod.
 #[must_use]
-struct MemoryLease<'a> {
+pub(crate) struct MemoryLease<'a> {
     guard: &'a MemoryGuard,
     bytes: u64,
 }
@@ -1001,6 +1001,12 @@ impl PipelineState {
         self.brake()?;
         MemoryLease::try_acquire(&self.memory_guard, bytes)
             .ok_or_else(|| Error::Buffer("request would pass the memory limit".into()))
+    }
+
+    /// Charge `bytes` a listener buffers against the memory guard until the
+    /// lease drops, or `None` when holding them would pass the limit.
+    pub(crate) fn hold_buffer(&self, bytes: usize) -> Option<MemoryLease<'_>> {
+        MemoryLease::try_acquire(&self.memory_guard, bytes as u64)
     }
 
     /// Process a message from `ingest` through the pipeline, answered at

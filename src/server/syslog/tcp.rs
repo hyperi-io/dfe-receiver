@@ -20,9 +20,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::time::Instant;
 use tokio_stream::StreamExt;
 use tokio_util::codec::{Decoder, FramedRead};
@@ -38,7 +37,7 @@ use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::{Acks, PipelineState};
 use crate::server::drain::Connections;
-use crate::server::frame_clock::{Clocked, Framing};
+use crate::server::frame_clock::{Clocked, ClockedDecoder, Framing, keep_alive};
 use crate::server::hold::{Held, hold};
 use crate::server::http::{Accept, ConnectionLimits};
 use crate::server::ip_filter::IpFilter;
@@ -68,15 +67,6 @@ pub(super) struct TcpListenerTask {
     pub(super) label: &'static str,
     pub(super) ip_filter: IpFilter,
     pub(super) bound: BoundAddr,
-}
-
-/// Turn on keepalive for `stream`: probes start after `idle` with no traffic
-/// and repeat every `idle`.
-pub(super) fn keep_alive(stream: &TcpStream, idle: Duration) -> std::io::Result<()> {
-    let params = TcpKeepalive::new().with_time(idle);
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    let params = params.with_interval(idle);
-    SockRef::from(stream).set_tcp_keepalive(&params)
 }
 
 impl TcpListenerTask {
@@ -193,6 +183,7 @@ impl Reader {
                 biased;
                 () = self.shutdown.cancelled() => {
                     debug!(peer = %self.peer_addr, "Syslog TCP connection closing (shutdown)");
+                    self.count_cut(&mut framed);
                     return;
                 }
                 () = &mut idle, if c.idle.is_some() => {
@@ -255,14 +246,27 @@ impl Reader {
                 None => idle.as_mut().reset(Instant::now() + idle_for),
                 Some(End::Closed) => {
                     debug!(peer = %self.peer_addr, "Syslog TCP client disconnected");
+                    self.count_cut(&mut framed);
                     return;
                 }
                 Some(End::Failed(e)) => {
                     warn!(peer = %self.peer_addr, error = %e, "Syslog TCP read error");
+                    self.count_cut(&mut framed);
                     return;
                 }
             }
         }
+    }
+
+    /// Count the part of a frame a connection ends with: left in the buffer,
+    /// or given up by the decoder at the end of the stream. The rest of an
+    /// oversize message is already counted.
+    fn count_cut<S>(&self, framed: &mut FramedRead<S, ClockedDecoder<SyslogFrameDecoder>>) {
+        let held = !framed.read_buffer().trim_ascii().is_empty()
+            && !framed.decoder().get_ref().mid_frame();
+        let cut = framed.decoder_mut().get_mut().take_cut() + u64::from(held);
+        self.metrics
+            .add_records_dropped(TRANSPORT, DropReason::Incomplete, cut);
     }
 
     /// Add every further frame the last read already brought in.
@@ -308,6 +312,9 @@ impl Reader {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use socket2::SockRef;
+    use tokio::net::TcpStream;
+
     use super::*;
 
     #[cfg(target_os = "linux")]

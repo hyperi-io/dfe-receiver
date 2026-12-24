@@ -31,7 +31,7 @@ use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::{Acks, PipelineState};
 use crate::server::drain::Connections;
-use crate::server::frame_clock::Clocked;
+use crate::server::frame_clock::{Clocked, Quiet, keep_alive};
 use crate::server::hold::hold_until_settled;
 use crate::server::http::{Accept, ConnectionLimits};
 use crate::server::ip_filter::IpFilter;
@@ -92,6 +92,8 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let mut buf = vec![0u8; 64 * 1024];
     let mut pending = Vec::new();
     let mut scanner = Scanner::default();
+    // What is buffered between reads, charged against the memory guard.
+    let mut buffered = None;
 
     loop {
         tokio::select! {
@@ -112,24 +114,15 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                 };
 
+                drop(buffered.take());
                 pending.extend_from_slice(&buf[..n]);
+                let mut done = 0;
                 metrics.add_bytes_received("fluent", n as u64);
-
-                // Guard against unbounded buffer growth (OOM prevention)
-                if pending.len() > max_buffer_size {
-                    warn!(
-                        peer = %peer_addr,
-                        size = pending.len(),
-                        limit = max_buffer_size,
-                        "Fluent Forward buffer exceeded max size, closing connection"
-                    );
-                    break;
-                }
 
                 // Decode each value once the scan finds its end, so a value is
                 // decoded once rather than on every read until it completes.
                 loop {
-                    let consumed = match scanner.scan(&pending) {
+                    let consumed = match scanner.scan(&pending[done..]) {
                         Scan::Complete(len) => len,
                         Scan::Incomplete => break,
                         refused @ (Scan::OverBudget | Scan::Malformed) => {
@@ -140,7 +133,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             return;
                         }
                     };
-                    let msg = match rmpv::decode::read_value(&mut &pending[..consumed]) {
+                    let msg = match rmpv::decode::read_value(&mut &pending[done..done + consumed]) {
                         Ok(val) => val,
                         Err(e) => {
                             debug!(peer = %peer_addr, error = %e, "Fluent Forward message does not decode, closing the connection");
@@ -208,15 +201,36 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                     }
 
-                    // Remove consumed bytes
-                    pending.drain(..consumed);
+                    done += consumed;
                     scanner = Scanner::default();
                     clock.frame_ended();
+                }
+                pending.drain(..done);
+                // The limit is on what is left: whole messages read with it are gone.
+                if pending.len() > max_buffer_size {
+                    warn!(
+                        peer = %peer_addr,
+                        size = pending.len(),
+                        limit = max_buffer_size,
+                        "Fluent Forward buffer exceeded max size, closing connection"
+                    );
+                    break;
+                }
+                if !pending.is_empty() {
+                    buffered = pipeline.hold_buffer(pending.len());
+                    if buffered.is_none() {
+                        warn!(peer = %peer_addr, size = pending.len(), "Fluent Forward message does not fit the memory limit, closing connection");
+                        metrics.record_backpressure();
+                        break;
+                    }
                 }
                 clock.holding(!pending.is_empty());
             }
         }
     }
+    // A message its connection ended part way through.
+    let cut = u64::from(!pending.is_empty());
+    metrics.add_records_dropped(TRANSPORT, DropReason::Incomplete, cut);
 }
 
 // ---------------------------------------------------------------------------
@@ -234,6 +248,7 @@ async fn run_tcp(
     max_buffer_size: usize,
     ip_filter: IpFilter,
     bound: BoundAddr,
+    quiet: Quiet,
 ) -> Result<()> {
     let listener = TcpListener::bind(bind_addr)
         .await
@@ -271,6 +286,11 @@ async fn run_tcp(
                     drop(stream);
                     continue;
                 };
+                if let Some(idle) = quiet.keepalive
+                    && let Err(e) = keep_alive(&stream, idle)
+                {
+                    debug!(peer = %peer_addr, error = %e, "keepalive not set");
+                }
 
                 let pipeline = pipeline.clone();
                 let metrics = metrics.clone();
@@ -292,7 +312,7 @@ async fn run_tcp(
                         };
 
                         handle_tcp_connection(
-                            accept.clock(tls_stream), pipeline, metrics, acks, conn_shutdown, peer_addr,
+                            accept.clock(tls_stream).closing_idle(quiet.idle), pipeline, metrics, acks, conn_shutdown, peer_addr,
                             max_buffer_size,
                         ).await;
                     });
@@ -304,7 +324,7 @@ async fn run_tcp(
                             return;
                         }
                         handle_tcp_connection(
-                            accept.clock(stream), pipeline, metrics, acks, conn_shutdown, peer_addr,
+                            accept.clock(stream).closing_idle(quiet.idle), pipeline, metrics, acks, conn_shutdown, peer_addr,
                             max_buffer_size,
                         ).await;
                     });
@@ -394,6 +414,7 @@ impl ProtocolHandler for FluentHandler {
             self.config.max_message_size,
             ip_filter,
             self.bound.clone(),
+            Quiet::new(self.config.idle_timeout_ms, self.config.tcp_keepalive_secs),
         )
         .await?;
 
