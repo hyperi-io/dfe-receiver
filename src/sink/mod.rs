@@ -17,11 +17,12 @@ pub mod kafka;
 
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 use crate::error::{Error, RETRY_AFTER_SECS, Result};
 
@@ -100,7 +101,8 @@ pub trait Sink: Send + Sync {
     /// Flush pending messages.
     async fn flush(&self) -> Result<()>;
 
-    /// Check if the sink is healthy.
+    /// Whether the sink is up, as reported: down from a failure until the next
+    /// success, however long that takes. Admission is the sink's own `admits`.
     fn is_healthy(&self) -> bool;
 }
 
@@ -141,19 +143,20 @@ impl Confirmation {
     }
 }
 
-/// How long a sink that failed is reported unhealthy before traffic is let
-/// through to try it again: the wait a refused sender is asked for.
+/// How long a sink that failed refuses held traffic before some is let through
+/// to try it again: the wait a refused sender is asked for.
 pub const SINK_RETRY_AFTER: Duration = Duration::from_secs(RETRY_AFTER_SECS);
 
 /// Process start, the zero of [`FailureLatch`]'s clock.
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// A sink's last failure, for a health flag that only traffic can restore.
+/// A sink's last failure, read two ways.
 ///
-/// A held record bound for an unhealthy sink is refused unsent, so a flag set
-/// by a failure and cleared only by a later success would never clear. Once
-/// [`SINK_RETRY_AFTER`] has passed since the last failure the latch admits
-/// traffic again, and the next result sets or clears it.
+/// [`is_tripped`](Self::is_tripped) is what is reported: down until a success.
+/// [`admits`](Self::admits) decides whether to send. A held record bound for a
+/// down sink is refused unsent, so refusing until a success would refuse for
+/// ever. Once [`SINK_RETRY_AFTER`] has passed since the last failure the latch
+/// admits traffic again, and the next result sets or clears it.
 #[derive(Debug, Default)]
 pub struct FailureLatch {
     /// Milliseconds since [`EPOCH`] of the last failure, plus one; zero is
@@ -202,25 +205,21 @@ impl FailureLatch {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_tripped_latch_admits_again_after_the_retry_wait() {
+    #[tokio::test(start_paused = true)]
+    async fn a_tripped_latch_admits_again_after_the_retry_wait() {
         let latch = FailureLatch::default();
-        assert!(latch.admits(Duration::from_secs(60)));
+        assert!(latch.admits(SINK_RETRY_AFTER));
         assert!(!latch.is_tripped());
 
         latch.trip();
         assert!(latch.is_tripped());
-        assert!(
-            !latch.admits(Duration::from_secs(60)),
-            "refused while fresh"
-        );
-        assert!(
-            latch.admits(Duration::ZERO),
-            "admitted once the wait has passed"
-        );
+        assert!(!latch.admits(SINK_RETRY_AFTER), "refused while fresh");
+        tokio::time::advance(SINK_RETRY_AFTER).await;
+        assert!(latch.admits(SINK_RETRY_AFTER), "the wait has passed");
+        assert!(latch.is_tripped(), "only a success clears it");
 
         latch.clear();
         assert!(!latch.is_tripped());
-        assert!(latch.admits(Duration::from_secs(60)));
+        assert!(latch.admits(SINK_RETRY_AFTER));
     }
 }

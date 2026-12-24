@@ -70,6 +70,8 @@ pub struct GrpcSink {
     max_message_size: usize,
     /// Tripped by a send the destination refused, cleared by one it took.
     failures: FailureLatch,
+    /// Tripped by any send the destination did not take, cleared by one it took.
+    outage: FailureLatch,
     /// Epoch ms of the last `unavailable` log, the debounce clock.
     unavailable_logged: AtomicU64,
     /// Epoch ms of the last `failed` log, the debounce clock.
@@ -128,9 +130,16 @@ impl GrpcSink {
             endpoint: endpoint.to_string(),
             max_message_size: config.max_message_size,
             failures: FailureLatch::default(),
+            outage: FailureLatch::default(),
             unavailable_logged: AtomicU64::new(0),
             failed_logged: AtomicU64::new(0),
         })
+    }
+
+    /// Whether to send a held record: refused for [`SINK_RETRY_AFTER`] after
+    /// the destination refused one, then let through to try it again.
+    pub(crate) fn admits(&self) -> bool {
+        self.failures.admits(SINK_RETRY_AFTER) && self.transport.is_healthy()
     }
 
     /// Record what the destination made of a send.
@@ -139,6 +148,7 @@ impl GrpcSink {
             SendResult::Ok => {
                 debug!(records, "Sent to gRPC destination");
                 self.failures.clear();
+                self.outage.clear();
             }
             SendResult::Backpressured | SendResult::RetryAfter(_) => {
                 count_failure(SendFailure::Unavailable, records);
@@ -152,6 +162,7 @@ impl GrpcSink {
                          receiver_destination_send_failures_total)"
                     );
                 }
+                self.outage.trip();
             }
             SendResult::Fatal(e) | SendResult::Reject(e) => {
                 count_failure(SendFailure::Failed, records);
@@ -166,6 +177,7 @@ impl GrpcSink {
                     );
                 }
                 self.failures.trip();
+                self.outage.trip();
             }
             SendResult::FilteredDlq => {}
         }
@@ -277,15 +289,16 @@ impl Sink for GrpcSink {
         Ok(())
     }
 
-    /// Healthy while the destination takes records, and again
-    /// [`SINK_RETRY_AFTER`] after it refused one, so traffic tries it.
+    /// Down from the first send the destination did not take until it takes one.
     fn is_healthy(&self) -> bool {
-        self.failures.admits(SINK_RETRY_AFTER) && self.transport.is_healthy()
+        !self.outage.is_tripped() && self.transport.is_healthy()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use scalo::transport::TransportError;
+
     use super::*;
 
     #[tokio::test]
@@ -295,6 +308,35 @@ mod tests {
             .await
             .unwrap();
         assert!(sink.is_healthy());
+    }
+
+    /// Through an outage the sink reports one state, while admission still lets
+    /// traffic through every [`SINK_RETRY_AFTER`] to try it.
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_reports_down_until_a_send_is_taken() {
+        // Each failure, and whether it holds traffic back until the retry.
+        let failures: [(fn() -> SendResult, bool); 2] = [
+            (
+                || SendResult::Fatal(TransportError::Send("down".into())),
+                true,
+            ),
+            (|| SendResult::Backpressured, false),
+        ];
+        for (failure, holds_traffic) in failures {
+            let sink = GrpcSink::new("http://localhost:19999", None, None)
+                .await
+                .unwrap();
+            for retry in 0..3 {
+                sink.note(&failure(), 1);
+                assert_eq!(sink.admits(), !holds_traffic, "retry {retry}");
+                assert!(!sink.is_healthy(), "retry {retry}: up after a failure");
+                tokio::time::advance(SINK_RETRY_AFTER).await;
+                assert!(sink.admits(), "retry {retry}: nothing would try the sink");
+                assert!(!sink.is_healthy(), "retry {retry}: up with nothing taken");
+            }
+            sink.note(&SendResult::Ok, 1);
+            assert!(sink.is_healthy() && sink.admits());
+        }
     }
 
     #[test]

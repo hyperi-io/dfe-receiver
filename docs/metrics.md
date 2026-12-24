@@ -69,7 +69,7 @@ Enqueue and delivery are separate counts. librdkafka takes a record into its que
 |--------|------|-------------|
 | `scaling_pressure` | Gauge | Weighted scaling score (0-100), served at `/scaling/pressure` on the metrics port as well (scalo emits this one) |
 | `scaling_memory_pressure` | Gauge | Memory the runtime guard counts, over its limit (0.0-1.0) |
-| `scaling_circuit_open` | Gauge | 1 when the Kafka sink's circuit is open, else 0 |
+| `scaling_circuit_open` | Gauge | 1 from the Kafka sink's circuit opening until a send succeeds and closes it, half open included, else 0 |
 
 The score is scalo's `ScalingPressure`, refreshed once a second. Each `scaling.*` component adds its weight in proportion to value over saturation, capped at its full weight. An open Kafka circuit forces 0, since more replicas cannot help. Otherwise memory at or past `scaling.memory_gate_threshold` forces 100. The `queue_depth` component is the outbound backlog: the records each Kafka producer holds that no broker has confirmed yet, held answers' included, plus what every buffer and spool in front of a destination holds. The `spill` component is the records a buffer has held back and not yet sent on. `config.example.yaml` lists the components and what feeds each.
 
