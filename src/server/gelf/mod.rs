@@ -32,7 +32,7 @@ use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::{Acks, PipelineState};
 use crate::server::drain::Connections;
-use crate::server::frame_clock::{Clocked, Framing, Quiet, keep_alive};
+use crate::server::frame_clock::{Clocked, Framing, Quiet, keep_alive, next_frame};
 use crate::server::frame_scan::FrameScan;
 use crate::server::hold::hold_until_settled;
 use crate::server::http::{Accept, ConnectionLimits};
@@ -112,8 +112,6 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     peer_addr: SocketAddr,
     max_message_size: usize,
 ) {
-    use tokio_stream::StreamExt;
-
     let decoder = stream
         .decoder(GelfFrameDecoder::new(max_message_size))
         .charging(pipeline.buffer_lease());
@@ -128,7 +126,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 debug!(peer = %peer_addr, "GELF TCP connection closing (shutdown)");
                 break;
             }
-            result = StreamExt::next(&mut framed) => {
+            result = next_frame(&mut framed) => {
                 let oversize = framed.decoder_mut().get_mut().take_discarded();
                 metrics.add_records_dropped(TRANSPORT, DropReason::Oversize, oversize);
                 match result {

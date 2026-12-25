@@ -118,6 +118,18 @@ pub(crate) fn growing(len: usize) -> usize {
     if len > SMALL { 2 * len } else { len }
 }
 
+/// Bytes a connection's buffer keeps between messages. A lease charges what a
+/// buffer holds and not its capacity, so every open connection has these free.
+pub(crate) const KEPT: usize = 16 * 1024;
+
+/// Give back what `buffer` has spare past twice its contents, down to [`KEPT`].
+pub(crate) fn trim<T>(buffer: &mut Vec<T>) {
+    let kept = KEPT / size_of::<T>();
+    if buffer.capacity() > kept.max(2 * buffer.len()) {
+        buffer.shrink_to(kept);
+    }
+}
+
 impl BufferLease {
     /// Charge `bytes` in all. False, with the charge as it was, when the
     /// growth would pass the limit.

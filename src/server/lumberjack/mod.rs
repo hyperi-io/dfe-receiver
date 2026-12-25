@@ -31,7 +31,7 @@ use crate::config::LumberjackConfig;
 use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::reserve::{Growth, SMALL};
-use crate::pipeline::{Acks, PipelineState, Reservation, growing};
+use crate::pipeline::{Acks, PipelineState, Reservation, growing, trim};
 use crate::server::drain::Connections;
 use crate::server::frame_clock::{Clocked, Quiet, keep_alive};
 use crate::server::http::Accept;
@@ -102,6 +102,7 @@ impl Window {
 
     fn clear(&mut self) {
         self.sequences.clear();
+        trim(&mut self.sequences);
         self.payloads.clear();
         self.held = 0;
     }

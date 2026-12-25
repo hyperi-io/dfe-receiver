@@ -17,14 +17,17 @@
 pub mod convert;
 pub mod scan;
 
+use std::future::poll_fn;
+use std::io;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use scalo::backoff::Backoff;
 use scalo::tls::{ServerTls, ServerTlsOptions};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -32,7 +35,7 @@ use tracing::{debug, info, warn};
 use crate::config::FluentConfig;
 use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
-use crate::pipeline::{Acks, PipelineState, Reservation, growing};
+use crate::pipeline::{Acks, PipelineState, Reservation, growing, trim};
 use crate::server::charged::ReserveLayer;
 use crate::server::drain::Connections;
 use crate::server::estimate::{Tally, UNCOUNTED};
@@ -137,6 +140,24 @@ impl Room {
     }
 }
 
+/// Read more of `stream` into `buf`. While it has nothing, `pending` gives back
+/// what it grew by.
+async fn read_more<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut [u8],
+    pending: &mut Vec<u8>,
+) -> io::Result<usize> {
+    let mut read = pin!(stream.read(buf));
+    poll_fn(|cx| {
+        let read = read.as_mut().poll(cx);
+        if read.is_pending() {
+            trim(pending);
+        }
+        read
+    })
+    .await
+}
+
 /// Handle a single Fluent Forward TCP connection.
 ///
 /// Reads msgpack values from the stream, converts them to JSON, and
@@ -160,8 +181,6 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     peer_addr: SocketAddr,
     max_buffer_size: usize,
 ) {
-    use tokio::io::AsyncReadExt;
-
     // A Forward frame carries no credential, and the converter writes `_source`.
     let ingest = Ingest::built(Principal::Listener(TRANSPORT), convert::SOURCE);
     let clock = stream.clock();
@@ -177,7 +196,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 debug!(peer = %peer_addr, "Fluent Forward connection closing (shutdown)");
                 break;
             }
-            result = stream.read(&mut buf) => {
+            result = read_more(&mut stream, &mut buf, &mut pending) => {
                 let n = match result {
                     Ok(0) => {
                         debug!(peer = %peer_addr, "Fluent Forward client disconnected");
