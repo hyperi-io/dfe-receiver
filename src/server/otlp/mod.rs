@@ -40,8 +40,10 @@ use tracing::{debug, info};
 use crate::config::{AuthMode, OtlpConfig};
 use crate::error::{Error, Result, unavailable_response};
 use crate::metrics::Metrics;
-use crate::pipeline::{Acks, BatchOutcome, PipelineState};
+use crate::pipeline::reserve::{ReserveLayer, take_here};
+use crate::pipeline::{Acks, BatchOutcome, PipelineState, Reservation};
 use crate::server::auth::{TokenAuth, grpc_auth_interceptor, principal_or_listener};
+use crate::server::budget::Budgeted;
 use crate::server::content_encoding;
 use crate::server::drain::{Cutter, drain_or_cut};
 use crate::server::grpc::{
@@ -160,11 +162,12 @@ impl OtlpService {
         let total_bytes: u64 = payloads.iter().map(|p| p.len() as u64).sum();
         self.metrics.add_bytes_received("otlp", total_bytes);
 
+        let records = payloads.len();
         let outcome = self
             .pipeline
-            .process_batch_acked(&payloads, &self.acks, deadline, ingest)
+            .process_reserved(payloads, &self.acks, deadline, ingest, take_here())
             .await;
-        let settled = settle(&self.metrics, payloads.len(), outcome);
+        let settled = settle(&self.metrics, records, outcome);
         match settled {
             Settled::Taken(rejected) => Ok(rejected),
             Settled::Unavailable => Err(Status::unavailable(OVERLOADED)),
@@ -246,6 +249,7 @@ impl LogsService for OtlpService {
 
         let payloads = convert::convert_logs(&req, self.mode)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        drop(req);
 
         let rejected = self.process_payloads(payloads, deadline, &ingest).await?;
         Ok(Response::new(logs_response(rejected)))
@@ -266,6 +270,7 @@ impl TraceService for OtlpService {
 
         let payloads = convert::convert_traces(&req, self.mode)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        drop(req);
 
         let rejected = self.process_payloads(payloads, deadline, &ingest).await?;
         Ok(Response::new(traces_response(rejected)))
@@ -288,6 +293,7 @@ impl MetricsService for OtlpService {
 
         let payloads = convert::convert_metrics(&req, self.mode)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        drop(req);
 
         let rejected = self.process_payloads(payloads, deadline, &ingest).await?;
         Ok(Response::new(metrics_response(rejected)))
@@ -354,6 +360,7 @@ async fn run_grpc_server(
     let shared_config = pipeline.shared_config();
     let request_timeout =
         Duration::from_millis(pipeline_server.request_timeout_ms) + acks.max_hold();
+    let reserve = ReserveLayer::new(Arc::clone(&pipeline), metrics.clone(), TRANSPORT);
     let service = OtlpService::new(pipeline, metrics.clone(), mode, acks);
 
     let tls = load_server_tls(&config.tls, &pipeline_server.connections, grpc_options()).await?;
@@ -389,7 +396,8 @@ async fn run_grpc_server(
         request_timeout,
     )
     .layer(count_oversize(metrics.clone(), TRANSPORT))
-    .layer(count_unsupported_encoding(metrics.clone(), TRANSPORT));
+    .layer(count_unsupported_encoding(metrics.clone(), TRANSPORT))
+    .layer(reserve);
 
     // Register all three OTLP services on the same server, sharing one held
     // answer ceiling. tonic requires separate service instances for each trait
@@ -511,24 +519,16 @@ async fn run_http_server(
         principal: Option<Extension<Principal>>,
         headers: HeaderMap,
         body: Bytes,
-    ) -> std::result::Result<axum::response::Response, Error> {
-        state.metrics.inc_requests_total("otlp");
-        state.metrics.add_bytes_received("otlp", body.len() as u64);
-
-        let request = decode_otlp_request::<pb::collector::logs::v1::ExportLogsServiceRequest>(
-            &state, &headers, &body,
-        )?;
-
-        let payloads = convert::convert_logs(&request, state.mode)?;
-        Ok(export_over_http(
-            &state.pipeline,
-            &state.metrics,
-            &state.acks,
-            payloads,
-            &sender(principal.as_ref().map(|Extension(p)| p)),
-            logs_response,
-        )
-        .await)
+    ) -> Result<axum::response::Response> {
+        let export = OtlpExport {
+            principal: principal.map(|Extension(p)| p),
+            headers,
+            body,
+        };
+        let convert = |request: &pb::collector::logs::v1::ExportLogsServiceRequest| {
+            convert::convert_logs(request, state.mode)
+        };
+        export_over_http(&state, export, convert, logs_response).await
     }
 
     // Handler for OTLP HTTP traces
@@ -537,24 +537,16 @@ async fn run_http_server(
         principal: Option<Extension<Principal>>,
         headers: HeaderMap,
         body: Bytes,
-    ) -> std::result::Result<axum::response::Response, Error> {
-        state.metrics.inc_requests_total("otlp");
-        state.metrics.add_bytes_received("otlp", body.len() as u64);
-
-        let request = decode_otlp_request::<pb::collector::trace::v1::ExportTraceServiceRequest>(
-            &state, &headers, &body,
-        )?;
-
-        let payloads = convert::convert_traces(&request, state.mode)?;
-        Ok(export_over_http(
-            &state.pipeline,
-            &state.metrics,
-            &state.acks,
-            payloads,
-            &sender(principal.as_ref().map(|Extension(p)| p)),
-            traces_response,
-        )
-        .await)
+    ) -> Result<axum::response::Response> {
+        let export = OtlpExport {
+            principal: principal.map(|Extension(p)| p),
+            headers,
+            body,
+        };
+        let convert = |request: &pb::collector::trace::v1::ExportTraceServiceRequest| {
+            convert::convert_traces(request, state.mode)
+        };
+        export_over_http(&state, export, convert, traces_response).await
     }
 
     // Handler for OTLP HTTP metrics
@@ -563,24 +555,16 @@ async fn run_http_server(
         principal: Option<Extension<Principal>>,
         headers: HeaderMap,
         body: Bytes,
-    ) -> std::result::Result<axum::response::Response, Error> {
-        state.metrics.inc_requests_total("otlp");
-        state.metrics.add_bytes_received("otlp", body.len() as u64);
-
-        let request = decode_otlp_request::<pb::collector::metrics::v1::ExportMetricsServiceRequest>(
-            &state, &headers, &body,
-        )?;
-
-        let payloads = convert::convert_metrics(&request, state.mode)?;
-        Ok(export_over_http(
-            &state.pipeline,
-            &state.metrics,
-            &state.acks,
-            payloads,
-            &sender(principal.as_ref().map(|Extension(p)| p)),
-            metrics_response,
-        )
-        .await)
+    ) -> Result<axum::response::Response> {
+        let export = OtlpExport {
+            principal: principal.map(|Extension(p)| p),
+            headers,
+            body,
+        };
+        let convert = |request: &pb::collector::metrics::v1::ExportMetricsServiceRequest| {
+            convert::convert_metrics(request, state.mode)
+        };
+        export_over_http(&state, export, convert, metrics_response).await
     }
 
     // `otlp.auth` and `otlp.tls` describe the OTLP receiver, not one half of
@@ -655,25 +639,47 @@ async fn run_http_server(
     Ok(())
 }
 
+/// One OTLP/HTTP export as it arrived.
+struct OtlpExport {
+    principal: Option<Principal>,
+    headers: axum::http::HeaderMap,
+    body: bytes::Bytes,
+}
+
 /// Run an OTLP/HTTP export through the pipeline and answer it: 503 with
-/// `Retry-After` when a record could not be taken, or, held, was not
-/// confirmed, 400 when every record was refused for good, otherwise 200 with
-/// the protobuf export response, carrying any refusals as a partial success.
-async fn export_over_http<R: prost::Message>(
-    pipeline: &PipelineState,
-    metrics: &Metrics,
-    acks: &Acks,
-    payloads: Vec<bytes::Bytes>,
-    ingest: &Ingest,
+/// `Retry-After` when there is no room for it, a record could not be taken,
+/// or, held, was not confirmed, 400 when every record was refused for good,
+/// otherwise 200 with the protobuf export response, carrying any refusals as a
+/// partial success.
+async fn export_over_http<T, R>(
+    state: &OtlpHttpState,
+    export: OtlpExport,
+    convert: impl Fn(&T) -> Result<Vec<bytes::Bytes>>,
     response: fn(Option<Rejected>) -> R,
-) -> axum::response::Response {
+) -> Result<axum::response::Response>
+where
+    T: prost::Message + Default + Budgeted,
+    R: prost::Message,
+{
     use axum::http::{HeaderValue, StatusCode, header};
     use axum::response::IntoResponse;
 
-    let outcome = pipeline
-        .process_batch_acked(&payloads, acks, None, ingest)
+    let (metrics, body) = (&state.metrics, export.body);
+    metrics.inc_requests_total(TRANSPORT);
+    metrics.add_bytes_received(TRANSPORT, body.len() as u64);
+    let (request, reserved) = decode_otlp_request::<T>(state, &export.headers, &body)?;
+    // Neither the body nor the decoded request is held through the send.
+    drop(body);
+    let payloads = convert(&request)?;
+    drop(request);
+
+    let ingest = sender(export.principal.as_ref());
+    let records = payloads.len();
+    let outcome = state
+        .pipeline
+        .process_reserved(payloads, &state.acks, None, &ingest, Some(reserved))
         .await;
-    match settle(metrics, payloads.len(), outcome) {
+    Ok(match settle(metrics, records, outcome) {
         Settled::Unavailable => unavailable_response(OVERLOADED),
         Settled::AllRejected(message) => (StatusCode::BAD_REQUEST, message).into_response(),
         Settled::Taken(rejected) => (
@@ -685,19 +691,20 @@ async fn export_over_http<R: prost::Message>(
             response(rejected).encode_to_vec(),
         )
             .into_response(),
-    }
+    })
 }
 
-/// Decode an OTLP HTTP request body (protobuf), gzip-compressed or not.
+/// Decode an OTLP HTTP request body (protobuf), gzip-compressed or not, with
+/// the memory it takes reserved first.
 ///
 /// Supports `application/x-protobuf` (default). The generated types carry no
 /// serde derives, so OTLP/JSON (`application/json`) and any `Content-Encoding`
 /// other than gzip are refused with a 415 naming what is read, and counted.
-fn decode_otlp_request<T: prost::Message + Default + crate::server::budget::Budgeted>(
+fn decode_otlp_request<T: prost::Message + Default + Budgeted>(
     state: &OtlpHttpState,
     headers: &axum::http::HeaderMap,
     body: &[u8],
-) -> Result<T> {
+) -> Result<(T, Reservation)> {
     let (metrics, limit) = (&state.metrics, state.max_body_size);
     let content_type = headers
         .get("content-type")
@@ -714,9 +721,16 @@ fn decode_otlp_request<T: prost::Message + Default + crate::server::budget::Budg
         e.count(metrics, TRANSPORT);
         Error::from(e)
     })?;
-    budget::admit::<T>(&body)?;
-    <T as prost::Message>::decode(&*body)
-        .map_err(|e| Error::Validation(format!("OTLP protobuf decode failed: {e}")))
+    let estimate = budget::admit::<T>(&body, state.pipeline.request_cap())?;
+    let reserved = state.pipeline.reserve(estimate).inspect_err(|e| {
+        metrics.inc_requests_error(TRANSPORT);
+        if e.is_retryable() {
+            metrics.record_backpressure();
+        }
+    })?;
+    let request = <T as prost::Message>::decode(&*body)
+        .map_err(|e| Error::Validation(format!("OTLP protobuf decode failed: {e}")))?;
+    Ok((request, reserved))
 }
 
 // ---------------------------------------------------------------------------

@@ -66,10 +66,10 @@ fn records(data: Data, mode: OtlpMode) -> Vec<Value> {
         .collect()
 }
 
-/// An exponential histogram's buckets, either side of zero, and its zero
-/// threshold reach the record in both modes, keyed as remote write keys them.
+/// A histogram's buckets reach the record in both modes, keyed as remote write
+/// keys them: the explicit bounds, or both sides of zero and its threshold.
 #[test]
-fn an_exponential_histogram_carries_its_buckets() {
+fn a_histogram_carries_its_buckets() {
     let point = ExponentialHistogramDataPoint {
         time_unix_nano: NOW,
         count: 7,
@@ -87,15 +87,32 @@ fn an_exponential_histogram_carries_its_buckets() {
         }),
         ..ExponentialHistogramDataPoint::default()
     };
-    let data = || {
-        Data::ExponentialHistogram(ExponentialHistogram {
-            data_points: vec![point.clone()],
-            aggregation_temporality: 0,
-        })
-    };
+    let exponential = Data::ExponentialHistogram(ExponentialHistogram {
+        data_points: vec![point],
+        aggregation_temporality: 0,
+    });
+    let explicit = Data::Histogram(Histogram {
+        data_points: vec![HistogramDataPoint {
+            bucket_counts: vec![4, 0, u64::MAX],
+            explicit_bounds: vec![0.5, f64::INFINITY],
+            ..HistogramDataPoint::default()
+        }],
+        aggregation_temporality: 0,
+    });
     let cases = [
         (
             OtlpMode::Generic,
+            &explicit,
+            json!({"bucket_counts": [4, 0, u64::MAX], "explicit_bounds": [0.5, null]}),
+        ),
+        (
+            OtlpMode::HyperDx,
+            &explicit,
+            json!({"BucketCounts": [4, 0, u64::MAX], "ExplicitBounds": [0.5, null]}),
+        ),
+        (
+            OtlpMode::Generic,
+            &exponential,
             json!({
                 "positive_offset": 3, "positive_bucket_counts": [2, 0, 3],
                 "negative_offset": -1, "negative_bucket_counts": [1],
@@ -104,14 +121,15 @@ fn an_exponential_histogram_carries_its_buckets() {
         ),
         (
             OtlpMode::HyperDx,
+            &exponential,
             json!({
                 "PositiveOffset": 3, "PositiveBucketCounts": [2, 0, 3],
                 "NegativeOffset": -1, "NegativeBucketCounts": [1],
             }),
         ),
     ];
-    for (mode, want) in cases {
-        let got = records(data(), mode);
+    for (mode, data, want) in cases {
+        let got = records(data.clone(), mode);
         assert_eq!(got.len(), 1, "{mode:?}");
         for (key, value) in want.as_object().unwrap() {
             assert_eq!(&got[0][key], value, "{mode:?}: {key} in {}", got[0]);

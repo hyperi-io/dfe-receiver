@@ -15,6 +15,7 @@
       "default": {
         "bind_address": "0.0.0.0:8080",
         "max_body_size": 10485760,
+        "max_request_memory": 0,
         "request_timeout_ms": 30000,
         "max_concurrent_requests": 10000,
         "rate_limit": {
@@ -667,6 +668,13 @@
           "format": "uint",
           "minimum": 0,
           "default": 10485760
+        },
+        "max_request_memory": {
+          "description": "Most memory in bytes one OTLP export, remote-write request or Vector\npush may take while it is decoded, converted and sent, estimated from\nits wire form before it is decoded. One past it is refused for good,\nwith a 400 or `INVALID_ARGUMENT`. Zero, the default, is three quarters of\nthe memory guard's limit, which is also the most it can be.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 0
         },
         "request_timeout_ms": {
           "description": "How long a request may take, in milliseconds, on the HTTP and OTLP\nHTTP listeners (408). A held answer ends inside it. Both gRPC listeners\nadd their acknowledgement hold to it, which starts once the body is\ndecoded, and answer `CANCELLED` past the sum.",

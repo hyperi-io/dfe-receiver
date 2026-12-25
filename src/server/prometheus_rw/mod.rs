@@ -45,7 +45,7 @@ use crate::error::{Error, RETRY_AFTER_SECS, Result};
 use crate::metrics::Metrics;
 use crate::pipeline::{Acks, PipelineState};
 use crate::server::auth::{TokenAuth, principal_or_listener};
-use crate::server::budget::Shape;
+use crate::server::budget::{self, Field, Shape};
 use crate::server::http::{Accept, create_auth_state};
 use crate::server::tls::{Handshake, load_server_tls};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
@@ -59,21 +59,38 @@ const TRANSPORT: &str = "prometheus_rw";
 /// Sampled counter for bodies that decoded to no series (log 1 in 100).
 static EMPTY_DECODES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-// A series' labels are copied into every sample event it emits.
-static LABEL: Shape = Shape::of(&[]);
+static LABEL: Shape = Shape::entry(&[]);
+// A series' labels are copied into every record it makes.
 static SERIES_LABEL: Shape = Shape::shared(&[]);
-static SAMPLE: Shape = Shape::record(&[]);
-static EXEMPLAR: Shape = Shape::of(&[(1, &LABEL)]);
-static BUCKET_SPAN: Shape = Shape::of(&[]);
-static HISTOGRAM: Shape = Shape::record(&[(8, &BUCKET_SPAN), (11, &BUCKET_SPAN)]);
-static TIME_SERIES: Shape = Shape::of(&[
-    (1, &SERIES_LABEL),
-    (2, &SAMPLE),
-    (3, &EXEMPLAR),
-    (4, &HISTOGRAM),
+static SAMPLE: Shape = Shape::record(256, 14, &[]);
+// A record of its own in native mode, and part of the series' last in the rest.
+static EXEMPLAR: Shape = Shape::record(256, 14, &[Field::many::<proto::Label>(1, &LABEL)]).rides();
+static BUCKET_SPAN: Shape = Shape::value(0, 0, &[]).gaps();
+static HISTOGRAM: Shape = Shape::record(
+    800,
+    40,
+    &[
+        Field::many::<proto::BucketSpan>(8, &BUCKET_SPAN),
+        Field::varints(9).valued(0, 1),
+        Field::fixed64s(10).valued(0, 1),
+        Field::many::<proto::BucketSpan>(11, &BUCKET_SPAN),
+        Field::varints(12).valued(0, 1),
+        Field::fixed64s(13).valued(0, 1),
+        Field::fixed64s(16).valued(0, 1),
+    ],
+);
+static TIME_SERIES: Shape = Shape::group(&[
+    Field::many::<proto::Label>(1, &SERIES_LABEL),
+    Field::many::<proto::Sample>(2, &SAMPLE),
+    Field::many::<proto::Exemplar>(3, &EXEMPLAR),
+    Field::many::<proto::Histogram>(4, &HISTOGRAM),
 ]);
-static METADATA: Shape = Shape::of(&[]);
-static WRITE_REQUEST: Shape = Shape::of(&[(1, &TIME_SERIES), (3, &METADATA)]);
+static METADATA: Shape = Shape::unwritten(&[]);
+static WRITE_REQUEST: Shape = Shape::group(&[
+    Field::many::<proto::TimeSeries>(1, &TIME_SERIES),
+    // Each is indexed by its metric's name as well.
+    Field::many::<(proto::MetricMetadata, [u64; 8])>(3, &METADATA),
+]);
 
 /// Prometheus Remote Write protocol handler.
 pub struct PrometheusRwHandler {
@@ -267,6 +284,18 @@ pub fn decompress(body: &[u8]) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The message on a retryable answer.
+const OVERLOADED: &str = "server is overloaded";
+
+/// The memory a decompressed write request takes, refused past `cap` bytes.
+///
+/// # Errors
+///
+/// [`Error::Validation`] naming what the request is over.
+pub fn admit(body: &[u8], cap: usize) -> Result<usize> {
+    budget::admit(body, &WRITE_REQUEST, "remote write request", cap)
+}
+
 /// `POST /api/v1/write` -- Prometheus Remote Write v1.
 ///
 /// Expects Snappy-compressed protobuf `WriteRequest` in the body.
@@ -314,12 +343,19 @@ async fn write_handler(
     })?;
 
     // Before the decode, which an over-budget request could make gigabytes of.
-    crate::server::budget::admit(&decompressed, &WRITE_REQUEST, "remote write request").map_err(
-        |e| {
-            state.metrics.inc_requests_error("prometheus_rw");
-            RwError::bad_request(&e.to_string())
-        },
-    )?;
+    let estimate = admit(&decompressed, state.pipeline.request_cap()).map_err(|e| {
+        state.metrics.inc_requests_error("prometheus_rw");
+        RwError::bad_request(&e.to_string())
+    })?;
+    let reserved = state.pipeline.reserve(estimate).map_err(|e| {
+        debug!(error = %e, "Remote Write request refused");
+        state.metrics.inc_requests_error("prometheus_rw");
+        if !e.is_retryable() {
+            return RwError::bad_request(&e.to_string());
+        }
+        state.metrics.record_backpressure();
+        RwError::service_unavailable(OVERLOADED)
+    })?;
 
     // Protobuf decode
     let request = proto::WriteRequest::decode(decompressed.as_slice()).map_err(|e| {
@@ -328,13 +364,16 @@ async fn write_handler(
         RwError::bad_request(&format!("protobuf decode failed: {e}"))
     })?;
 
+    let decoded_from = decompressed.len();
+    drop((body, decompressed));
+
     // A body that held bytes and no series or metadata read as nothing we
     // know, and the sender is told it was taken. Counted so it shows.
-    if request.timeseries.is_empty() && request.metadata.is_empty() && !decompressed.is_empty() {
+    if request.timeseries.is_empty() && request.metadata.is_empty() && decoded_from > 0 {
         state.metrics.inc_empty_decode("prometheus_rw");
         if scalo::logger::log_sampled(&EMPTY_DECODES, 100) {
             warn!(
-                bytes = decompressed.len(),
+                bytes = decoded_from,
                 "Remote Write body decoded to no series (1 in 100)"
             );
         }
@@ -355,15 +394,16 @@ async fn write_handler(
     // Remote Write senders MUST retry a 5xx and MUST NOT retry a 4xx other
     // than 429, so a sample the pipeline could not take answers 503 and one it
     // refused for good answers 400.
+    let samples = events.len();
     let outcome = state
         .pipeline
-        .process_batch_acked(&events, &state.acks, None, &ingest)
+        .process_reserved(events, &state.acks, None, &ingest, Some(reserved))
         .await;
     if let Some(e) = outcome.unavailable {
-        debug!(samples = events.len(), accepted = outcome.accepted, error = %e, "Remote Write request not fully taken");
+        debug!(samples, accepted = outcome.accepted, error = %e, "Remote Write request not fully taken");
         state.metrics.inc_requests_error("prometheus_rw");
         state.metrics.record_backpressure();
-        return Err(RwError::service_unavailable("server is overloaded"));
+        return Err(RwError::service_unavailable(OVERLOADED));
     }
     if let Some(e) = outcome.first_rejection {
         state.metrics.inc_requests_error("prometheus_rw");
@@ -453,46 +493,66 @@ mod tests {
         assert_eq!(config.request_timeout_ms, 30_000);
     }
 
-    /// A request inside the 64 MiB decompressed limit that would decode into
-    /// gigabytes is refused before the decode: one series of empty samples
-    /// past the record cap, and a 1 MiB label the native conversion copies
-    /// into each of 100 samples. A real series is admitted.
+    /// A request inside the 64 MiB decompressed limit that would take
+    /// gigabytes is refused before the decode, and a real one is admitted.
     #[test]
-    fn a_write_request_over_its_decode_budget_is_refused() {
-        use crate::server::budget::{MAX_COPIED_BYTES, MAX_RECORDS, admit};
+    fn a_write_request_over_its_budget_is_refused() {
+        use crate::pipeline::reserve::DEFAULT_CAP;
+        use crate::server::budget::MAX_RECORDS;
 
-        let series = |labels: Vec<proto::Label>, samples: usize| proto::WriteRequest {
-            timeseries: vec![proto::TimeSeries {
-                labels,
-                samples: vec![proto::Sample::default(); samples],
-                ..Default::default()
-            }],
+        let series = |labels: Vec<proto::Label>, samples: usize| proto::TimeSeries {
+            labels,
+            samples: vec![proto::Sample::default(); samples],
             ..Default::default()
         };
         let label = |value: String| proto::Label {
             name: "__name__".to_string(),
             value,
         };
-        const { assert!(100 << 20 > MAX_COPIED_BYTES) };
-        for (name, request, refused) in [
+        let long = || vec![label("x".repeat(1 << 20))];
+        let gaps = proto::Histogram {
+            positive_spans: vec![
+                proto::BucketSpan {
+                    offset: 1000,
+                    length: 0,
+                };
+                4
+            ],
+            ..Default::default()
+        };
+        let over = Some("server.max_request_memory");
+        for (name, timeseries, refused) in [
             ("a real series", series(vec![label("up".into())], 100), None),
             (
-                "samples past the cap",
+                "samples past the limit",
                 series(vec![], MAX_RECORDS + 1),
                 Some("records"),
             ),
+            ("a large label over many samples", series(long(), 128), over),
             (
-                "a large label over many samples",
-                series(vec![label("x".repeat(1 << 20))], 100),
-                Some("shared bytes"),
+                "a large label over many exemplars",
+                proto::TimeSeries {
+                    exemplars: vec![proto::Exemplar::default(); 128],
+                    ..series(long(), 1)
+                },
+                over,
+            ),
+            (
+                "histograms of nothing but gaps",
+                proto::TimeSeries {
+                    histograms: vec![gaps; 10_000],
+                    ..Default::default()
+                },
+                over,
             ),
         ] {
-            let body = request.encode_to_vec();
-            match (
-                admit(&body, &WRITE_REQUEST, "remote write request"),
-                refused,
-            ) {
-                (Ok(()), None) => {}
+            let body = proto::WriteRequest {
+                timeseries: vec![timeseries],
+                ..Default::default()
+            }
+            .encode_to_vec();
+            match (admit(&body, DEFAULT_CAP), refused) {
+                (Ok(_), None) => {}
                 (Err(e), Some(text)) => assert!(e.to_string().contains(text), "{name}: {e}"),
                 (got, want) => panic!("{name}: got {got:?}, want refusal {want:?}"),
             }

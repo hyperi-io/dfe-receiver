@@ -17,7 +17,8 @@ test:
   coverage: false
   rust:
     # bench-internals adds the instr_digests target, which holds each bench arm's committed digest to the fixtures.
-    features: bench-internals
+    # jemalloc is what a release links, and tests/allocator.rs reads its options back.
+    features: bench-internals,jemalloc
     # The APP_ENV tests rely on nextest running each test in its own process.
     nextest: true
   # A release runs the full tier, the ignored Kafka e2e tests included. docs/testing.md says which tests are which.

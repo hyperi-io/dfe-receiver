@@ -19,6 +19,7 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
 use dfe_receiver::config::RawCapture;
+use dfe_receiver::pipeline::reserve::DEFAULT_CAP;
 use dfe_receiver::routing::{Header, Received, Write, strip_org_id, strip_original};
 use dfe_receiver::server::budget::MAX_RECORDS;
 use dfe_receiver::server::client_ip::TrustedProxies;
@@ -49,8 +50,8 @@ use dfe_receiver::server::otlp::pb::collector::metrics::v1::ExportMetricsService
 #[cfg(feature = "otlp")]
 use dfe_receiver::server::otlp::pb::collector::trace::v1::ExportTraceServiceRequest;
 use dfe_receiver::server::prometheus_rw::convert::{PrometheusRwMode, write_request_to_json};
-use dfe_receiver::server::prometheus_rw::decompress;
 use dfe_receiver::server::prometheus_rw::proto::WriteRequest;
+use dfe_receiver::server::prometheus_rw::{admit, decompress};
 use dfe_receiver::server::sflow::decoder::SflowDecoder;
 use dfe_receiver::server::sflow::parser::parse_datagram;
 use dfe_receiver::server::splunk_hec::convert::{
@@ -128,21 +129,21 @@ pub fn otlp(data: &[u8]) {
     for mode in [OtlpMode::HyperDx, OtlpMode::Generic] {
         match selector % 3 {
             0 => {
-                if otlp_budget::admit::<ExportLogsServiceRequest>(body).is_ok()
+                if otlp_budget::admit::<ExportLogsServiceRequest>(body, DEFAULT_CAP).is_ok()
                     && let Ok(request) = ExportLogsServiceRequest::decode(body)
                 {
                     let _ = convert_logs(&request, mode);
                 }
             }
             1 => {
-                if otlp_budget::admit::<ExportTraceServiceRequest>(body).is_ok()
+                if otlp_budget::admit::<ExportTraceServiceRequest>(body, DEFAULT_CAP).is_ok()
                     && let Ok(request) = ExportTraceServiceRequest::decode(body)
                 {
                     let _ = convert_traces(&request, mode);
                 }
             }
             _ => {
-                if otlp_budget::admit::<ExportMetricsServiceRequest>(body).is_ok()
+                if otlp_budget::admit::<ExportMetricsServiceRequest>(body, DEFAULT_CAP).is_ok()
                     && let Ok(request) = ExportMetricsServiceRequest::decode(body)
                 {
                     let _ = convert_metrics(&request, mode);
@@ -157,6 +158,9 @@ pub fn prometheus_rw(data: &[u8]) {
     let Ok(decompressed) = decompress(data) else {
         return;
     };
+    if admit(&decompressed, DEFAULT_CAP).is_err() {
+        return;
+    }
     let Ok(request) = WriteRequest::decode(decompressed.as_slice()) else {
         return;
     };

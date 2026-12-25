@@ -16,6 +16,7 @@
 //! that answers at enqueue sends through the buffer in front of the sink.
 
 pub mod acks;
+pub mod reserve;
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -41,6 +42,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
 
 pub use acks::Acks;
+pub use reserve::Reservation;
 
 use crate::buffer::rejects::DeadLetter;
 use crate::buffer::{
@@ -51,6 +53,7 @@ use crate::config::{BufferConfig, Config, DestinationsConfig, SharedConfig};
 use crate::error::{Error, Result};
 use crate::metrics::{Metrics, ValidationFailureReason};
 use crate::routing::{self, RouteResult, Routed, Router};
+use crate::server::budget::SEND_COPIES;
 use crate::server::traits::BoundAddr;
 use crate::sink::file::FileSink;
 use crate::sink::grpc::GrpcSink;
@@ -656,6 +659,10 @@ pub struct PipelineState {
     hold_over: CancellationToken,
     file_sink: Option<Arc<FileSink>>,
     memory_guard: Arc<MemoryGuard>,
+    /// Most memory one request may take, zero for the guard's own bound.
+    max_request_memory: usize,
+    /// Locked while a reservation is decided, so that one is decided at a time.
+    ledger: Arc<Mutex<reserve::Ledger>>,
     /// Self-regulation pressure latch from the runtime governor.
     ///
     /// `Some` when self-regulation is enabled (the default): the originator
@@ -851,7 +858,11 @@ impl PipelineState {
             hold_over: hold_over_after(shutdown.clone()),
             shutdown,
             file_sink,
+            ledger: Arc::new(Mutex::new(reserve::Ledger::new(
+                memory_guard.current_bytes(),
+            ))),
             memory_guard,
+            max_request_memory: config.server.max_request_memory,
             pressure,
             dlq,
             rejects,
@@ -1077,7 +1088,7 @@ impl PipelineState {
     /// good does not stop the rest; a retryable failure does, see
     /// [`BatchOutcome`].
     pub async fn process_batch(&self, payloads: &[Bytes], ingest: &Ingest) -> BatchOutcome {
-        self.run(payloads, Target::Routed, ingest, None, Offer::First)
+        self.run(payloads, Target::Routed, ingest, None, Offer::First, None)
             .await
     }
 
@@ -1100,8 +1111,36 @@ impl PipelineState {
             ingest,
             Some((acks, sender_deadline)),
             Offer::First,
+            None,
         )
         .await
+    }
+
+    /// [`process_batch_acked`](Self::process_batch_acked) for records a
+    /// request reserved its memory for, which the batch holds in place of a
+    /// lease of its own.
+    pub async fn process_reserved(
+        &self,
+        payloads: Vec<Bytes>,
+        acks: &Acks,
+        sender_deadline: Option<Duration>,
+        ingest: &Ingest,
+        mut reserved: Option<Reservation>,
+    ) -> BatchOutcome {
+        let outcome = self
+            .run(
+                &payloads,
+                Target::Routed,
+                ingest,
+                Some((acks, sender_deadline)),
+                Offer::First,
+                reserved.as_mut(),
+            )
+            .await;
+        // The records go before the memory reserved for them is given back.
+        drop(payloads);
+        drop(reserved);
+        outcome
     }
 
     /// [`process_batch_acked`](Self::process_batch_acked) with no sender
@@ -1113,8 +1152,15 @@ impl PipelineState {
         offer: Offer,
         ingest: &Ingest,
     ) -> BatchOutcome {
-        self.run(payloads, Target::Routed, ingest, Some((acks, None)), offer)
-            .await
+        self.run(
+            payloads,
+            Target::Routed,
+            ingest,
+            Some((acks, None)),
+            offer,
+            None,
+        )
+        .await
     }
 
     /// [`process_batch_acked`](Self::process_batch_acked) to a Kafka topic
@@ -1137,6 +1183,7 @@ impl PipelineState {
             ingest,
             Some((acks, None)),
             Offer::First,
+            None,
         )
         .await
     }
@@ -1150,11 +1197,14 @@ impl PipelineState {
         ingest: &Ingest,
         hold: Option<(&Acks, Option<Duration>)>,
         offer: Offer,
+        reserved: Option<&mut Reservation>,
     ) -> BatchOutcome {
         if matches!(offer, Offer::First) {
             self.count_received(payloads.len());
         }
-        let outcome = self.run_batch(payloads, target, ingest, hold).await;
+        let outcome = self
+            .run_batch(payloads, target, ingest, hold, reserved)
+            .await;
         self.count_settled(&outcome);
         outcome
     }
@@ -1183,19 +1233,28 @@ impl PipelineState {
         target: Target<'_>,
         ingest: &Ingest,
         hold: Option<(&Acks, Option<Duration>)>,
+        reserved: Option<&mut Reservation>,
     ) -> BatchOutcome {
         let mut outcome = BatchOutcome::default();
         if payloads.is_empty() {
             return outcome;
         }
-        // One lease for the whole batch, held until its answer.
         let total_bytes: u64 = payloads.iter().map(|p| p.len() as u64).sum();
-        let _lease = match self.lease(total_bytes) {
-            Ok(lease) => lease,
-            Err(e) => {
-                outcome.unavailable = Some(e);
-                return outcome;
+        // One lease for the whole batch, held until its answer. A reservation
+        // was already weighed against the limit, and shrinks to what is left.
+        let _lease = match reserved {
+            Some(reserved) => {
+                let copies = total_bytes.saturating_mul(SEND_COPIES as u64);
+                reserved.keep(usize::try_from(copies).unwrap_or(usize::MAX));
+                None
             }
+            None => match self.lease(total_bytes) {
+                Ok(lease) => Some(lease),
+                Err(e) => {
+                    outcome.unavailable = Some(e);
+                    return outcome;
+                }
+            },
         };
 
         let ticket = match hold.and_then(|(acks, deadline)| acks.admit(total_bytes, deadline)) {
@@ -4186,6 +4245,20 @@ mod tests {
             state.memory_guard().reserved_bytes(),
             before,
             "dropping the suspended request must return its tracked bytes"
+        );
+
+        let acks = state.acks("test", AcknowledgementsConfig::default(), None);
+        let reserved = state.reserve(500).expect("an idle receiver has room");
+        let record = Bytes::from(r#"{"cancelled":true}"#);
+        let mut inflight =
+            Box::pin(state.process_reserved(vec![record], &acks, None, &ingest, Some(reserved)));
+        assert!(inflight.as_mut().poll(&mut cx).is_pending());
+        assert!(state.memory_guard().reserved_bytes() > before);
+        drop(inflight);
+        assert_eq!(
+            state.memory_guard().reserved_bytes(),
+            before,
+            "a reservation goes back with its request"
         );
 
         accepted.abort();

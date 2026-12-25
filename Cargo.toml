@@ -151,8 +151,9 @@ socket2 = ">=0.6.7, <0.7"
 quinn-udp = { version = ">=0.6.3, <0.7", default-features = false }
 dashmap = ">=6.2.1, <7"
 
-# Optional allocator. DFE policy is jemalloc only.
-tikv-jemallocator = { version = "0.8.0", optional = true }
+# Optional allocator. DFE policy is jemalloc only. Its background thread hands freed memory back while the receiver
+# is idle, and `.cargo/config.toml` sets how soon.
+tikv-jemallocator = { version = "0.8.0", optional = true, features = ["background_threads"] }
 
 reqwest = { version = "0.13.5", features = ["json"], optional = true }
 

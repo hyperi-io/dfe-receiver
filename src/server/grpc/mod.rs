@@ -42,6 +42,7 @@ use tracing::{debug, info, trace};
 use crate::config::{AuthMode, Config};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
+use crate::pipeline::reserve::{ReserveLayer, take_here};
 use crate::pipeline::{Acks, BatchOutcome, PipelineState};
 use crate::server::auth::{AuthState, grpc_auth_interceptor, principal_or_listener};
 use crate::server::drain::{Cut, Cutter, drain_or_cut};
@@ -57,6 +58,10 @@ const TRANSPORT: &str = "grpc";
 // The `event` package types and `vector` package service.
 pub mod pb {
     pub mod event {
+        // prost marks a field the proto deprecates with no version, and clippy
+        // before 1.101 doesn't know the lint.
+        #![allow(unknown_lints, clippy::deprecated_attributes_without_since)]
+
         tonic::include_proto!("event");
     }
     pub mod vector {
@@ -145,9 +150,10 @@ impl Vector for VectorService {
                 }
             }
         }
+        drop(req);
         let mut outcome = self
             .pipeline
-            .process_batch_acked(&jsons, &self.acks, deadline, &ingest)
+            .process_reserved(jsons, &self.acks, deadline, &ingest, take_here())
             .await;
         outcome.rejected += refused.rejected;
         outcome.first_rejection = outcome.first_rejection.or(refused.first_rejection);
@@ -615,6 +621,7 @@ async fn serve(
         Some(request_timeout),
     );
     let request_timeout = request_timeout + acks.max_hold();
+    let reserve = ReserveLayer::new(Arc::clone(&pipeline), metrics.clone(), TRANSPORT);
     let service = VectorService::new(pipeline, metrics.clone(), acks);
 
     let tls = load_server_tls(&config.grpc.tls, &config.server.connections, grpc_options()).await?;
@@ -625,7 +632,8 @@ async fn serve(
         &accept.limits,
         request_timeout,
     )
-    .layer(count_oversize(metrics.clone(), TRANSPORT));
+    .layer(count_oversize(metrics.clone(), TRANSPORT))
+    .layer(reserve);
 
     // Gzip on both directions: scalo's VectorCompatClient compresses
     // unconditionally, and a server without the encoding enabled rejects the RPC.

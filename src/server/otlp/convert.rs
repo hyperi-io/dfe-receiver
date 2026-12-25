@@ -19,12 +19,14 @@
 
 use bytes::Bytes;
 use data_encoding::HEXLOWER;
+use serde::ser::SerializeMap;
 
 use super::pb;
 use crate::error::{Error, Result};
 use crate::server::metric_record::{
     Exemplar, exemplar_fields, nanos_to_ch_datetime, nanos_to_rfc3339,
 };
+use crate::server::rows::Rows;
 
 /// OTLP conversion output mode.
 #[derive(
@@ -166,7 +168,7 @@ pub fn convert_logs(
     request: &pb::collector::logs::v1::ExportLogsServiceRequest,
     mode: OtlpMode,
 ) -> Result<Vec<Bytes>> {
-    let mut payloads = Vec::new();
+    let mut rows = Rows::default();
 
     for resource_logs in &request.resource_logs {
         let service_name = extract_service_name(resource_logs.resource.as_ref());
@@ -190,16 +192,14 @@ pub fn convert_logs(
                     }
                 };
 
-                let bytes = serde_json::to_vec(&json).map_err(|e| {
+                rows.push(&json).map_err(|e| {
                     Error::Validation(format!("OTLP log serialisation failed: {e}"))
                 })?;
-
-                payloads.push(Bytes::from(bytes));
             }
         }
     }
 
-    Ok(payloads)
+    Ok(rows.into_records())
 }
 
 /// Convert a single OTLP log record to HyperDX-compatible JSON.
@@ -306,7 +306,7 @@ pub fn convert_traces(
     request: &pb::collector::trace::v1::ExportTraceServiceRequest,
     mode: OtlpMode,
 ) -> Result<Vec<Bytes>> {
-    let mut payloads = Vec::new();
+    let mut rows = Rows::default();
 
     for resource_spans in &request.resource_spans {
         let service_name = extract_service_name(resource_spans.resource.as_ref());
@@ -333,16 +333,14 @@ pub fn convert_traces(
                     }
                 };
 
-                let bytes = serde_json::to_vec(&json).map_err(|e| {
+                rows.push(&json).map_err(|e| {
                     Error::Validation(format!("OTLP span serialisation failed: {e}"))
                 })?;
-
-                payloads.push(Bytes::from(bytes));
             }
         }
     }
 
-    Ok(payloads)
+    Ok(rows.into_records())
 }
 
 /// Convert a single OTLP span to HyperDX-compatible JSON.
@@ -500,7 +498,7 @@ pub fn convert_metrics(
     request: &pb::collector::metrics::v1::ExportMetricsServiceRequest,
     mode: OtlpMode,
 ) -> Result<Vec<Bytes>> {
-    let mut payloads = Vec::new();
+    let mut rows = Rows::default();
 
     for resource_metrics in &request.resource_metrics {
         let resource_attrs = resource_attributes_map(resource_metrics.resource.as_ref());
@@ -524,23 +522,66 @@ pub fn convert_metrics(
                         OtlpMode::Generic => ("description", "unit"),
                     };
 
-                    for mut json in points {
-                        if let Some(record) = json.as_object_mut() {
+                    for mut point in points {
+                        if let Some(record) = point.record.as_object_mut() {
                             record.extend(scope.iter().map(|(k, v)| (k.clone(), v.clone())));
                             insert_set(record, description, &metric.description);
                             insert_set(record, unit, &metric.unit);
                         }
-                        let bytes = serde_json::to_vec(&json).map_err(|e| {
+                        rows.push(&point).map_err(|e| {
                             Error::Validation(format!("OTLP metric serialisation failed: {e}"))
                         })?;
-                        payloads.push(Bytes::from(bytes));
                     }
                 }
             }
         }
     }
 
-    Ok(payloads)
+    Ok(rows.into_records())
+}
+
+/// A histogram's bucket array, borrowed from its data point.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum BucketArray<'a> {
+    Counts(&'a [u64]),
+    Bounds(&'a [f64]),
+}
+
+/// One data point's record. Its bucket arrays are written straight from the
+/// request, because a JSON value for each count takes many times its memory.
+struct PointRecord<'a> {
+    /// The record, null where one of `arrays` goes.
+    record: serde_json::Value,
+    arrays: Option<[(&'static str, BucketArray<'a>); 2]>,
+}
+
+impl From<serde_json::Value> for PointRecord<'_> {
+    fn from(record: serde_json::Value) -> Self {
+        Self {
+            record,
+            arrays: None,
+        }
+    }
+}
+
+impl serde::Serialize for PointRecord<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let (Some(record), Some(arrays)) = (self.record.as_object(), &self.arrays) else {
+            return self.record.serialize(serializer);
+        };
+        let mut map = serializer.serialize_map(Some(record.len()))?;
+        for (key, value) in record {
+            match arrays.iter().find(|(name, _)| *name == key.as_str()) {
+                Some((_, array)) => map.serialize_entry(key, array)?,
+                None => map.serialize_entry(key, value)?,
+            }
+        }
+        map.end()
+    }
 }
 
 /// The metric table columns every record under one scope shares, leaving out
@@ -625,41 +666,40 @@ fn with_aggregation(
     record
 }
 
-/// Render one metric's data points in the given mode.
-fn metric_points(
-    metric_name: &str,
-    data: &pb::metrics::v1::metric::Data,
-    resource_attrs: &serde_json::Map<String, serde_json::Value>,
+/// Render one metric's data points in the given mode, each as it is asked for:
+/// a record costs kilobytes until it is written.
+fn metric_points<'a>(
+    metric_name: &'a str,
+    data: &'a pb::metrics::v1::metric::Data,
+    resource_attrs: &'a serde_json::Map<String, serde_json::Value>,
     mode: OtlpMode,
-) -> Vec<serde_json::Value> {
+) -> Box<dyn Iterator<Item = PointRecord<'a>> + 'a> {
     match data {
-        pb::metrics::v1::metric::Data::Gauge(g) => {
+        pb::metrics::v1::metric::Data::Gauge(g) => Box::new(
             convert_gauge_points(metric_name, &g.data_points, resource_attrs, mode)
-        }
-        pb::metrics::v1::metric::Data::Sum(s) => {
-            convert_sum_points(metric_name, &s.data_points, resource_attrs, mode)
-                .into_iter()
-                .map(|record| {
+                .map(PointRecord::from),
+        ),
+        pb::metrics::v1::metric::Data::Sum(s) => Box::new(
+            convert_sum_points(metric_name, &s.data_points, resource_attrs, mode).map(
+                move |record| {
                     let monotonic = Some(s.is_monotonic);
-                    with_aggregation(record, s.aggregation_temporality, monotonic, mode)
-                })
-                .collect()
-        }
-        pb::metrics::v1::metric::Data::Histogram(h) => {
-            convert_histogram_points(metric_name, &h.data_points, resource_attrs, mode)
-                .into_iter()
-                .map(|record| with_aggregation(record, h.aggregation_temporality, None, mode))
-                .collect()
-        }
-        pb::metrics::v1::metric::Data::ExponentialHistogram(eh) => {
-            convert_exp_histogram_points(metric_name, &eh.data_points, resource_attrs, mode)
-                .into_iter()
-                .map(|record| with_aggregation(record, eh.aggregation_temporality, None, mode))
-                .collect()
-        }
-        pb::metrics::v1::metric::Data::Summary(s) => {
+                    with_aggregation(record, s.aggregation_temporality, monotonic, mode).into()
+                },
+            ),
+        ),
+        pb::metrics::v1::metric::Data::Histogram(h) => Box::new(convert_histogram_points(
+            metric_name,
+            h,
+            resource_attrs,
+            mode,
+        )),
+        pb::metrics::v1::metric::Data::ExponentialHistogram(eh) => Box::new(
+            convert_exp_histogram_points(metric_name, eh, resource_attrs, mode),
+        ),
+        pb::metrics::v1::metric::Data::Summary(s) => Box::new(
             convert_summary_points(metric_name, &s.data_points, resource_attrs, mode)
-        }
+                .map(PointRecord::from),
+        ),
     }
 }
 
@@ -669,36 +709,33 @@ fn convert_gauge_points(
     data_points: &[pb::metrics::v1::NumberDataPoint],
     resource_attrs: &serde_json::Map<String, serde_json::Value>,
     mode: OtlpMode,
-) -> Vec<serde_json::Value> {
-    data_points
-        .iter()
-        .map(|dp| {
-            let value = number_data_point_value(dp);
-            let attrs = attributes_to_map(&dp.attributes);
+) -> impl Iterator<Item = serde_json::Value> {
+    data_points.iter().map(move |dp| {
+        let value = number_data_point_value(dp);
+        let attrs = attributes_to_map(&dp.attributes);
 
-            let record = match mode {
-                OtlpMode::HyperDx => serde_json::json!({
-                    "TimeUnix": nanos_to_ch_datetime(dp.time_unix_nano),
-                    "MetricName": metric_name,
-                    "Value": value,
-                    "Attributes": attrs,
-                    "ResourceAttributes": resource_attrs,
-                    "_otel_metric_type": "gauge",
-                }),
-                OtlpMode::Generic => serde_json::json!({
-                    "_signal": "metric",
-                    "_timestamp": nanos_to_rfc3339(dp.time_unix_nano),
-                    "metric_name": metric_name,
-                    "metric_type": "gauge",
-                    "value": value,
-                    "attributes": attrs,
-                    "resource": resource_attrs,
-                }),
-            };
-            let record = with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode);
-            with_exemplars(record, &dp.exemplars, mode)
-        })
-        .collect()
+        let record = match mode {
+            OtlpMode::HyperDx => serde_json::json!({
+                "TimeUnix": nanos_to_ch_datetime(dp.time_unix_nano),
+                "MetricName": metric_name,
+                "Value": value,
+                "Attributes": attrs,
+                "ResourceAttributes": resource_attrs,
+                "_otel_metric_type": "gauge",
+            }),
+            OtlpMode::Generic => serde_json::json!({
+                "_signal": "metric",
+                "_timestamp": nanos_to_rfc3339(dp.time_unix_nano),
+                "metric_name": metric_name,
+                "metric_type": "gauge",
+                "value": value,
+                "attributes": attrs,
+                "resource": resource_attrs,
+            }),
+        };
+        let record = with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode);
+        with_exemplars(record, &dp.exemplars, mode)
+    })
 }
 
 /// Convert sum data points.
@@ -707,141 +744,166 @@ fn convert_sum_points(
     data_points: &[pb::metrics::v1::NumberDataPoint],
     resource_attrs: &serde_json::Map<String, serde_json::Value>,
     mode: OtlpMode,
-) -> Vec<serde_json::Value> {
-    data_points
-        .iter()
-        .map(|dp| {
-            let value = number_data_point_value(dp);
-            let attrs = attributes_to_map(&dp.attributes);
+) -> impl Iterator<Item = serde_json::Value> {
+    data_points.iter().map(move |dp| {
+        let value = number_data_point_value(dp);
+        let attrs = attributes_to_map(&dp.attributes);
 
-            let record = match mode {
-                OtlpMode::HyperDx => serde_json::json!({
-                    "TimeUnix": nanos_to_ch_datetime(dp.time_unix_nano),
-                    "MetricName": metric_name,
-                    "Value": value,
-                    "Attributes": attrs,
-                    "ResourceAttributes": resource_attrs,
-                    "_otel_metric_type": "sum",
-                }),
-                OtlpMode::Generic => serde_json::json!({
-                    "_signal": "metric",
-                    "_timestamp": nanos_to_rfc3339(dp.time_unix_nano),
-                    "metric_name": metric_name,
-                    "metric_type": "sum",
-                    "value": value,
-                    "attributes": attrs,
-                    "resource": resource_attrs,
-                }),
-            };
-            let record = with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode);
-            with_exemplars(record, &dp.exemplars, mode)
-        })
-        .collect()
+        let record = match mode {
+            OtlpMode::HyperDx => serde_json::json!({
+                "TimeUnix": nanos_to_ch_datetime(dp.time_unix_nano),
+                "MetricName": metric_name,
+                "Value": value,
+                "Attributes": attrs,
+                "ResourceAttributes": resource_attrs,
+                "_otel_metric_type": "sum",
+            }),
+            OtlpMode::Generic => serde_json::json!({
+                "_signal": "metric",
+                "_timestamp": nanos_to_rfc3339(dp.time_unix_nano),
+                "metric_name": metric_name,
+                "metric_type": "sum",
+                "value": value,
+                "attributes": attrs,
+                "resource": resource_attrs,
+            }),
+        };
+        let record = with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode);
+        with_exemplars(record, &dp.exemplars, mode)
+    })
 }
 
 /// Convert histogram data points.
-fn convert_histogram_points(
+fn convert_histogram_points<'a>(
     metric_name: &str,
-    data_points: &[pb::metrics::v1::HistogramDataPoint],
+    histogram: &'a pb::metrics::v1::Histogram,
     resource_attrs: &serde_json::Map<String, serde_json::Value>,
     mode: OtlpMode,
-) -> Vec<serde_json::Value> {
-    data_points
-        .iter()
-        .map(|dp| {
-            let attrs = attributes_to_map(&dp.attributes);
+) -> impl Iterator<Item = PointRecord<'a>> {
+    histogram.data_points.iter().map(move |dp| {
+        let attrs = attributes_to_map(&dp.attributes);
 
-            let record = match mode {
-                OtlpMode::HyperDx => serde_json::json!({
-                    "TimeUnix": nanos_to_ch_datetime(dp.time_unix_nano),
-                    "MetricName": metric_name,
-                    "Count": dp.count,
-                    "Sum": dp.sum.unwrap_or(0.0),
-                    "Min": dp.min.unwrap_or(0.0),
-                    "Max": dp.max.unwrap_or(0.0),
-                    "BucketCounts": dp.bucket_counts,
-                    "ExplicitBounds": dp.explicit_bounds,
-                    "Attributes": attrs,
-                    "ResourceAttributes": resource_attrs,
-                    "_otel_metric_type": "histogram",
-                }),
-                OtlpMode::Generic => serde_json::json!({
-                    "_signal": "metric",
-                    "_timestamp": nanos_to_rfc3339(dp.time_unix_nano),
-                    "metric_name": metric_name,
-                    "metric_type": "histogram",
-                    "count": dp.count,
-                    "sum": dp.sum,
-                    "min": dp.min,
-                    "max": dp.max,
-                    "bucket_counts": dp.bucket_counts,
-                    "explicit_bounds": dp.explicit_bounds,
-                    "attributes": attrs,
-                    "resource": resource_attrs,
-                }),
-            };
-            let record = with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode);
-            with_exemplars(record, &dp.exemplars, mode)
-        })
-        .collect()
+        let record = match mode {
+            OtlpMode::HyperDx => serde_json::json!({
+                "TimeUnix": nanos_to_ch_datetime(dp.time_unix_nano),
+                "MetricName": metric_name,
+                "Count": dp.count,
+                "Sum": dp.sum.unwrap_or(0.0),
+                "Min": dp.min.unwrap_or(0.0),
+                "Max": dp.max.unwrap_or(0.0),
+                "BucketCounts": null,
+                "ExplicitBounds": null,
+                "Attributes": attrs,
+                "ResourceAttributes": resource_attrs,
+                "_otel_metric_type": "histogram",
+            }),
+            OtlpMode::Generic => serde_json::json!({
+                "_signal": "metric",
+                "_timestamp": nanos_to_rfc3339(dp.time_unix_nano),
+                "metric_name": metric_name,
+                "metric_type": "histogram",
+                "count": dp.count,
+                "sum": dp.sum,
+                "min": dp.min,
+                "max": dp.max,
+                "bucket_counts": null,
+                "explicit_bounds": null,
+                "attributes": attrs,
+                "resource": resource_attrs,
+            }),
+        };
+        let record = with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode);
+        let record = with_exemplars(record, &dp.exemplars, mode);
+        let arrays = match mode {
+            OtlpMode::HyperDx => [
+                ("BucketCounts", BucketArray::Counts(&dp.bucket_counts)),
+                ("ExplicitBounds", BucketArray::Bounds(&dp.explicit_bounds)),
+            ],
+            OtlpMode::Generic => [
+                ("bucket_counts", BucketArray::Counts(&dp.bucket_counts)),
+                ("explicit_bounds", BucketArray::Bounds(&dp.explicit_bounds)),
+            ],
+        };
+        PointRecord {
+            record: with_aggregation(record, histogram.aggregation_temporality, None, mode),
+            arrays: Some(arrays),
+        }
+    })
 }
 
 /// Convert exponential histogram data points.
-fn convert_exp_histogram_points(
+fn convert_exp_histogram_points<'a>(
     metric_name: &str,
-    data_points: &[pb::metrics::v1::ExponentialHistogramDataPoint],
+    histogram: &'a pb::metrics::v1::ExponentialHistogram,
     resource_attrs: &serde_json::Map<String, serde_json::Value>,
     mode: OtlpMode,
-) -> Vec<serde_json::Value> {
-    data_points
-        .iter()
-        .map(|dp| {
-            let attrs = attributes_to_map(&dp.attributes);
-            let (positive_offset, positive_counts) = buckets(dp.positive.as_ref());
-            let (negative_offset, negative_counts) = buckets(dp.negative.as_ref());
+) -> impl Iterator<Item = PointRecord<'a>> {
+    histogram.data_points.iter().map(move |dp| {
+        let attrs = attributes_to_map(&dp.attributes);
+        let (positive_offset, positive_counts) = buckets(dp.positive.as_ref());
+        let (negative_offset, negative_counts) = buckets(dp.negative.as_ref());
 
-            let record = match mode {
-                OtlpMode::HyperDx => serde_json::json!({
-                    "TimeUnix": nanos_to_ch_datetime(dp.time_unix_nano),
-                    "MetricName": metric_name,
-                    "Count": dp.count,
-                    "Sum": dp.sum.unwrap_or(0.0),
-                    "Min": dp.min.unwrap_or(0.0),
-                    "Max": dp.max.unwrap_or(0.0),
-                    "Scale": dp.scale,
-                    "ZeroCount": dp.zero_count,
-                    "PositiveOffset": positive_offset,
-                    "PositiveBucketCounts": positive_counts,
-                    "NegativeOffset": negative_offset,
-                    "NegativeBucketCounts": negative_counts,
-                    "Attributes": attrs,
-                    "ResourceAttributes": resource_attrs,
-                    "_otel_metric_type": "exponential_histogram",
-                }),
-                OtlpMode::Generic => serde_json::json!({
-                    "_signal": "metric",
-                    "_timestamp": nanos_to_rfc3339(dp.time_unix_nano),
-                    "metric_name": metric_name,
-                    "metric_type": "exponential_histogram",
-                    "count": dp.count,
-                    "sum": dp.sum,
-                    "min": dp.min,
-                    "max": dp.max,
-                    "scale": dp.scale,
-                    "zero_count": dp.zero_count,
-                    "zero_threshold": dp.zero_threshold,
-                    "positive_offset": positive_offset,
-                    "positive_bucket_counts": positive_counts,
-                    "negative_offset": negative_offset,
-                    "negative_bucket_counts": negative_counts,
-                    "attributes": attrs,
-                    "resource": resource_attrs,
-                }),
-            };
-            let record = with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode);
-            with_exemplars(record, &dp.exemplars, mode)
-        })
-        .collect()
+        let record = match mode {
+            OtlpMode::HyperDx => serde_json::json!({
+                "TimeUnix": nanos_to_ch_datetime(dp.time_unix_nano),
+                "MetricName": metric_name,
+                "Count": dp.count,
+                "Sum": dp.sum.unwrap_or(0.0),
+                "Min": dp.min.unwrap_or(0.0),
+                "Max": dp.max.unwrap_or(0.0),
+                "Scale": dp.scale,
+                "ZeroCount": dp.zero_count,
+                "PositiveOffset": positive_offset,
+                "PositiveBucketCounts": null,
+                "NegativeOffset": negative_offset,
+                "NegativeBucketCounts": null,
+                "Attributes": attrs,
+                "ResourceAttributes": resource_attrs,
+                "_otel_metric_type": "exponential_histogram",
+            }),
+            OtlpMode::Generic => serde_json::json!({
+                "_signal": "metric",
+                "_timestamp": nanos_to_rfc3339(dp.time_unix_nano),
+                "metric_name": metric_name,
+                "metric_type": "exponential_histogram",
+                "count": dp.count,
+                "sum": dp.sum,
+                "min": dp.min,
+                "max": dp.max,
+                "scale": dp.scale,
+                "zero_count": dp.zero_count,
+                "zero_threshold": dp.zero_threshold,
+                "positive_offset": positive_offset,
+                "positive_bucket_counts": null,
+                "negative_offset": negative_offset,
+                "negative_bucket_counts": null,
+                "attributes": attrs,
+                "resource": resource_attrs,
+            }),
+        };
+        let record = with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode);
+        let record = with_exemplars(record, &dp.exemplars, mode);
+        let arrays = match mode {
+            OtlpMode::HyperDx => [
+                ("PositiveBucketCounts", BucketArray::Counts(positive_counts)),
+                ("NegativeBucketCounts", BucketArray::Counts(negative_counts)),
+            ],
+            OtlpMode::Generic => [
+                (
+                    "positive_bucket_counts",
+                    BucketArray::Counts(positive_counts),
+                ),
+                (
+                    "negative_bucket_counts",
+                    BucketArray::Counts(negative_counts),
+                ),
+            ],
+        };
+        PointRecord {
+            record: with_aggregation(record, histogram.aggregation_temporality, None, mode),
+            arrays: Some(arrays),
+        }
+    })
 }
 
 /// One side of an exponential histogram: its offset and bucket counts, none
@@ -860,44 +922,41 @@ fn convert_summary_points(
     data_points: &[pb::metrics::v1::SummaryDataPoint],
     resource_attrs: &serde_json::Map<String, serde_json::Value>,
     mode: OtlpMode,
-) -> Vec<serde_json::Value> {
-    data_points
-        .iter()
-        .map(|dp| {
-            let attrs = attributes_to_map(&dp.attributes);
-            let values = &dp.quantile_values;
+) -> impl Iterator<Item = serde_json::Value> {
+    data_points.iter().map(move |dp| {
+        let attrs = attributes_to_map(&dp.attributes);
+        let values = &dp.quantile_values;
 
-            let record = match mode {
-                OtlpMode::HyperDx => serde_json::json!({
-                    "TimeUnix": nanos_to_ch_datetime(dp.time_unix_nano),
-                    "MetricName": metric_name,
-                    "Count": dp.count,
-                    "Sum": dp.sum,
-                    "ValueAtQuantiles.Quantile":
-                        values.iter().map(|q| q.quantile).collect::<Vec<_>>(),
-                    "ValueAtQuantiles.Value": values.iter().map(|q| q.value).collect::<Vec<_>>(),
-                    "Attributes": attrs,
-                    "ResourceAttributes": resource_attrs,
-                    "_otel_metric_type": "summary",
-                }),
-                OtlpMode::Generic => serde_json::json!({
-                    "_signal": "metric",
-                    "_timestamp": nanos_to_rfc3339(dp.time_unix_nano),
-                    "metric_name": metric_name,
-                    "metric_type": "summary",
-                    "count": dp.count,
-                    "sum": dp.sum,
-                    "quantile_values": values
-                        .iter()
-                        .map(|q| serde_json::json!({"quantile": q.quantile, "value": q.value}))
-                        .collect::<Vec<_>>(),
-                    "attributes": attrs,
-                    "resource": resource_attrs,
-                }),
-            };
-            with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode)
-        })
-        .collect()
+        let record = match mode {
+            OtlpMode::HyperDx => serde_json::json!({
+                "TimeUnix": nanos_to_ch_datetime(dp.time_unix_nano),
+                "MetricName": metric_name,
+                "Count": dp.count,
+                "Sum": dp.sum,
+                "ValueAtQuantiles.Quantile":
+                    values.iter().map(|q| q.quantile).collect::<Vec<_>>(),
+                "ValueAtQuantiles.Value": values.iter().map(|q| q.value).collect::<Vec<_>>(),
+                "Attributes": attrs,
+                "ResourceAttributes": resource_attrs,
+                "_otel_metric_type": "summary",
+            }),
+            OtlpMode::Generic => serde_json::json!({
+                "_signal": "metric",
+                "_timestamp": nanos_to_rfc3339(dp.time_unix_nano),
+                "metric_name": metric_name,
+                "metric_type": "summary",
+                "count": dp.count,
+                "sum": dp.sum,
+                "quantile_values": values
+                    .iter()
+                    .map(|q| serde_json::json!({"quantile": q.quantile, "value": q.value}))
+                    .collect::<Vec<_>>(),
+                "attributes": attrs,
+                "resource": resource_attrs,
+            }),
+        };
+        with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode)
+    })
 }
 
 /// A data point's exemplars as the metric record carries them.
