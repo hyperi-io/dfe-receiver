@@ -18,7 +18,11 @@ use rmpv::Value;
 
 use crate::error::{Error, Result};
 use crate::server::budget::{MAX_COPIED_BYTES, MAX_RECORDS, json_len};
+use crate::server::charged::{cap_here, hold_here};
+use crate::server::content_encoding::gunzip_held;
+use crate::server::estimate::{self, Tally, UNCOUNTED};
 use crate::server::fluent::scan::{Scan, Scanner};
+use crate::server::rows::exact;
 
 /// The `_source` this listener stamps on a record that carries none.
 pub const SOURCE: &str = "fluent";
@@ -63,6 +67,22 @@ pub enum Refused {
     /// the chunk is acknowledged.
     #[error(transparent)]
     Malformed(#[from] Error),
+    /// No room yet for the `bytes` of memory it takes.
+    #[error("no room for the {0} bytes of memory the message takes")]
+    NoRoom(usize),
+}
+
+/// Hold `bytes` for the message being read.
+pub(super) fn hold(bytes: usize) -> std::result::Result<(), Refused> {
+    let too_big = |e: Error| Refused::TooBig(e.public_message());
+    let bytes = estimate::admit(bytes, "Fluent Forward message", cap_here()).map_err(too_big)?;
+    hold_here(bytes).map_err(|e| {
+        if e.is_retryable() {
+            Refused::NoRoom(bytes)
+        } else {
+            too_big(e)
+        }
+    })
 }
 
 /// A msgpack string as text. Bytes that are not UTF-8 become U+FFFD and set `lossy`.
@@ -180,7 +200,7 @@ fn entry_to_json(tag: &str, timestamp: f64, record: &Value) -> Result<Bytes> {
     }
 
     serde_json::to_vec(&obj)
-        .map(Bytes::from)
+        .map(exact)
         .map_err(|e| Error::Validation(format!("Fluent JSON serialisation failed: {e}")))
 }
 
@@ -228,9 +248,10 @@ pub fn unsupported_compression(msg: &Value) -> Option<String> {
 }
 
 /// Inflate a gzip PackedForward blob, which may hold several concatenated
-/// gzip members, refusing one that inflates past `limit` bytes.
-fn inflate(blob: &[u8], limit: usize) -> std::result::Result<Vec<u8>, Refused> {
-    crate::server::content_encoding::gunzip(blob, limit).map_err(|e| {
+/// gzip members, refusing one that inflates past `limit` bytes. `decoded` is
+/// what its message already takes.
+fn inflate(blob: &[u8], decoded: usize, limit: usize) -> std::result::Result<Vec<u8>, Refused> {
+    gunzip_held(blob, limit, |inflated| hold(decoded + inflated))?.map_err(|e| {
         if e.kind() == std::io::ErrorKind::FileTooLarge {
             Refused::TooBig(format!(
                 "Fluent PackedForward entries are past {limit} bytes once decompressed"
@@ -271,6 +292,18 @@ pub fn fluent_to_json(
     msg: &Value,
     max_decompressed: usize,
 ) -> std::result::Result<Vec<Bytes>, Refused> {
+    records(msg, None, max_decompressed)
+}
+
+/// [`fluent_to_json`], holding the memory the records take before it makes
+/// them. `tally` is of the message on the wire, `None` for one too small to
+/// count.
+pub(super) fn records(
+    msg: &Value,
+    tally: Option<&Tally>,
+    max_decompressed: usize,
+) -> std::result::Result<Vec<Bytes>, Refused> {
+    let decoded = tally.map_or(0, |tally| tally.decoded);
     let arr = msg
         .as_array()
         .ok_or_else(|| Error::Validation("Fluent Forward message is not an array".into()))?;
@@ -297,6 +330,9 @@ pub fn fluent_to_json(
         // Message-mode time is never an array, so a bad first entry is still Forward.
         Value::Array(entries) => {
             within_budget(tag, entries.len())?;
+            if let Some(tally) = tally {
+                hold(tally.forward(tag.as_bytes(), entries.len()))?;
+            }
             let mut payloads = Vec::with_capacity(entries.len());
             let mut skipped = 0;
             for entry in entries {
@@ -314,7 +350,7 @@ pub fn fluent_to_json(
             let blob = blob_bytes(blob);
             let packed = match compression(arr) {
                 Compression::None => Cow::Borrowed(blob),
-                Compression::Gzip => Cow::Owned(inflate(blob, max_decompressed)?),
+                Compression::Gzip => Cow::Owned(inflate(blob, decoded, max_decompressed)?),
                 Compression::Other(codec) => {
                     return Err(Error::Validation(format!(
                         "Fluent PackedForward compressed with {codec:?} is not supported"
@@ -322,7 +358,11 @@ pub fn fluent_to_json(
                     .into());
                 }
             };
-            within_budget(tag, packed_entries(&packed)?)?;
+            let entries = packed_entries(&packed)?;
+            within_budget(tag, entries)?;
+            if tally.is_some() || packed.len() > UNCOUNTED {
+                hold(Tally::packed(decoded, &packed, tag.as_bytes(), entries))?;
+            }
             let mut payloads = Vec::new();
             let mut skipped = 0;
             let mut cursor = &packed[..];
@@ -346,6 +386,9 @@ pub fn fluent_to_json(
                     "Fluent Message mode requires at least 3 elements".into(),
                 )
                 .into());
+            }
+            if let Some(tally) = tally {
+                hold(tally.message(tag.as_bytes()))?;
             }
             let ts = extract_timestamp(&arr[1]);
             let payload = entry_to_json(tag, ts, &arr[2])?;

@@ -42,9 +42,9 @@ use tracing::{debug, info, trace};
 use crate::config::{AuthMode, Config};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
-use crate::pipeline::reserve::{ReserveLayer, take_here};
 use crate::pipeline::{Acks, BatchOutcome, PipelineState};
 use crate::server::auth::{AuthState, grpc_auth_interceptor, principal_or_listener};
+use crate::server::charged::{ReserveLayer, take_here};
 use crate::server::drain::{Cut, Cutter, drain_or_cut};
 use crate::server::http::{Accept, Admitted, ConnectionLimits, create_auth_state};
 use crate::server::tls::{Handshake, grpc_options, handshake, load_server_tls};
@@ -151,9 +151,10 @@ impl Vector for VectorService {
             }
         }
         drop(req);
+        let reserved = take_here(&self.pipeline);
         let mut outcome = self
             .pipeline
-            .process_reserved(jsons, &self.acks, deadline, &ingest, take_here())
+            .process_reserved(reserved, jsons, &self.acks, deadline, &ingest)
             .await;
         outcome.rejected += refused.rejected;
         outcome.first_rejection = outcome.first_rejection.or(refused.first_rejection);
@@ -621,7 +622,8 @@ async fn serve(
         Some(request_timeout),
     );
     let request_timeout = request_timeout + acks.max_hold();
-    let reserve = ReserveLayer::new(Arc::clone(&pipeline), metrics.clone(), TRANSPORT);
+    let limit = config.grpc.max_message_size;
+    let reserve = ReserveLayer::grpc(Arc::clone(&pipeline), metrics.clone(), TRANSPORT, limit);
     let service = VectorService::new(pipeline, metrics.clone(), acks);
 
     let tls = load_server_tls(&config.grpc.tls, &config.server.connections, grpc_options()).await?;
@@ -640,7 +642,7 @@ async fn serve(
     let vector_server = VectorServer::new(service)
         .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
         .send_compressed(tonic::codec::CompressionEncoding::Gzip)
-        .max_decoding_message_size(config.grpc.max_message_size);
+        .max_decoding_message_size(limit);
 
     let router = if let Some(auth) = auth_state {
         let interceptor = grpc_auth_interceptor(auth, metrics, TRANSPORT);

@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 use crate::server::autoparse::{self, Autoparser, Place};
 use crate::server::budget::{MAX_COPIED_BYTES, MAX_RECORDS, json_len};
 use crate::server::raw_capture;
+use crate::server::rows::exact;
 
 /// A single Splunk HEC event as sent to `/services/collector/event`.
 ///
@@ -145,7 +146,7 @@ pub fn hec_event_to_json(event: HecEvent) -> Result<Bytes> {
     let json =
         serde_json::to_vec(&obj).map_err(|e| Error::Server(format!("JSON serialize: {e}")))?;
 
-    Ok(Bytes::from(json))
+    Ok(exact(json))
 }
 
 /// HEC `time`, epoch seconds, as RFC 3339 UTC to the microsecond, `None` past
@@ -170,7 +171,8 @@ pub struct RawMetadata {
 
 impl RawMetadata {
     /// Bytes of JSON text the metadata adds to every line's record.
-    fn copied_bytes(&self) -> usize {
+    #[must_use]
+    pub fn copied_bytes(&self) -> usize {
         [&self.host, &self.source, &self.sourcetype, &self.index]
             .into_iter()
             .flatten()
@@ -229,7 +231,7 @@ pub fn raw_to_json(
             insert_metadata(&mut obj, line, metadata, raw_capture);
             let mut json = out.into_bytes();
             autoparse::close_object(&mut json, &obj).map_err(|e| serialise_failed(&e))?;
-            return Ok(Bytes::from(json));
+            return Ok(exact(json));
         }
     }
 
@@ -241,7 +243,7 @@ pub fn raw_to_json(
     insert_metadata(&mut obj, line, metadata, raw_capture);
 
     let json = serde_json::to_vec(&obj).map_err(|e| serialise_failed(&e))?;
-    Ok(Bytes::from(json))
+    Ok(exact(json))
 }
 
 fn serialise_failed(e: &serde_json::Error) -> Error {

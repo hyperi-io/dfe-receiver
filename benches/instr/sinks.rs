@@ -204,9 +204,12 @@ impl Pipeline {
     }
 
     /// One batch through the pipeline, run to completion on this thread.
-    pub fn offer(&self, payloads: &[Bytes], acks: &Acks, ingest: &Ingest) -> BatchOutcome {
-        self.runtime
-            .block_on(self.state.process_batch_acked(payloads, acks, None, ingest))
+    pub fn offer(&self, payloads: Vec<Bytes>, acks: &Acks, ingest: &Ingest) -> BatchOutcome {
+        let reserved = self.state.reservation();
+        self.runtime.block_on(
+            self.state
+                .process_reserved(reserved, payloads, acks, None, ingest),
+        )
     }
 }
 

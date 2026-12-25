@@ -19,7 +19,7 @@
 //! listener that buffers bytes above it says where its frames end, through
 //! [`FrameClock`] or through [`ClockedDecoder`] around its framing codec.
 
-use crate::pipeline::BufferLease;
+use crate::pipeline::{BufferLease, growing};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -322,7 +322,7 @@ impl<D: Framing> Decoder for ClockedDecoder<D> {
             self.clock
                 .holding(!src.is_empty() || self.inner.mid_frame());
             if let Some(lease) = &mut self.lease
-                && !lease.resize(src.len())
+                && !lease.resize(growing(src.len()))
             {
                 return Err(io::Error::from(io::ErrorKind::OutOfMemory).into());
             }

@@ -21,7 +21,7 @@ The deployment contract (`contract` in `src/deployment.rs`) sets the receiver's 
 
 Two bounds decide it, and both follow the memory limit:
 
-- The memory guard counts 85% of the pod's limit, 435 MiB at the default. Each OTLP export, remote-write request and Vector push reserves what it will take from that before it decodes.
+- The memory guard counts 85% of the pod's limit, 435 MiB at the default. Each request reserves from that as its body arrives, and what it will take before it is parsed.
 - A listener holds a quarter of that in unanswered rows, 108 MiB at the default.
 
 So memory follows the rows a batch becomes, and an OTLP row has its resource's attributes in it. The figures below are OTLP exports in HyperDX mode, with a resource of 30 Kubernetes attributes and a long command line. Each row is about 5 KB. The container had the default memory limit and 4 CPUs, and each sender sent six batches and waited as `Retry-After` asked.
@@ -40,7 +40,7 @@ The kernel kills a pod on the charged figure ([memory.max](https://docs.kernel.o
 
 - No room yet: 503 with `Retry-After`, or `UNAVAILABLE` on gRPC. The sender keeps the batch and sends it again.
 - One batch past `server.max_request_memory`: 400, or `INVALID_ARGUMENT`, for good. Send smaller batches or raise the pod's memory limit.
-- One batch with nothing else under way that still doesn't fit: the answer is to retry for the 2 seconds freed memory may take to go back. The receiver then takes the batch if that keeps the pod 32 MiB under its limit. The 32 MiB is for the binary's own pages. Past that the answer is still to retry. Only a batch an idle receiver couldn't hold gets the 400 above, with its size and the limit logged.
+- One batch with nothing else under way that still doesn't fit: the answer is to retry for the 2 seconds freed memory may take to go back. The receiver then takes the batch if that keeps the pod 32 MiB under its limit. The 32 MiB is for the binary's own pages. Past that the answer is still to retry. Only a batch an idle receiver couldn't hold gets the 400 above, with its size and the limit logged. Under traffic a batch like that can get a 503 first.
 
 Smaller batches from more senders wait less than a few large ones. A batch of more than 16 MiB of rows goes to the loader in several calls, and a call the loader doesn't take makes the sender send the whole batch again ([delivery.md](delivery.md)).
 

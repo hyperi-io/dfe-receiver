@@ -217,7 +217,7 @@ fn pipeline_step(http: &mut Http) -> (u64, u64) {
     let Some((pipeline, acks)) = &http.pipeline else {
         return (0, 0);
     };
-    let outcome = pipeline.offer(&split_body(&http.body), acks, &http.ingest);
+    let outcome = pipeline.offer(split_body(&http.body), acks, &http.ingest);
     (0, outcome.accepted as u64)
 }
 

@@ -219,6 +219,7 @@ impl Reader {
             if !payloads.is_empty() {
                 let held = hold(
                     &self.pipeline,
+                    &mut self.pipeline.reservation(),
                     &payloads,
                     &self.metrics,
                     TRANSPORT,

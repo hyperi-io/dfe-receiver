@@ -1,13 +1,13 @@
 // Project:   dfe-receiver
 // File:      tests/request_memory.rs
-// Purpose:   A protobuf request's memory estimate covers what it allocates
+// Purpose:   A request's memory estimate covers what it allocates
 // Language:  Rust
 //
 // License:   BUSL-1.1
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Generated requests for every protobuf listener, each decoded and converted
-//! under a counting allocator: the most it held never passes what the walk
+//! Generated requests for every listener that takes one, each decoded and
+//! converted under a counting allocator: the most it held never passes what was
 //! estimated from its wire form.
 //!
 //! A test binary of its own because the allocator counts everything in it.
@@ -20,17 +20,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use dfe_receiver::config::{Config, SharedConfig};
+use dfe_receiver::config::raw_capture::{OversizePolicy, RawCaptureConfig};
+use dfe_receiver::config::{Config, SharedConfig, autoparse};
 use dfe_receiver::error::Result;
+use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
 use dfe_receiver::pipeline::reserve::DEFAULT_CAP;
-use dfe_receiver::server::budget::{self, Budgeted};
+use dfe_receiver::server::autoparse::Autoparser;
+use dfe_receiver::server::budget::{self, Budgeted, MAX_RECORDS};
+use dfe_receiver::server::estimate::{self, Tally};
+use dfe_receiver::server::fluent::convert::fluent_to_json;
+use dfe_receiver::server::http::{autoparse_lines, split_batch_body};
 use dfe_receiver::server::otlp::convert::{
     OtlpMode, convert_logs, convert_metrics, convert_traces,
 };
 use dfe_receiver::server::prometheus_rw::convert::{PrometheusRwMode, write_request_to_json};
 use dfe_receiver::server::prometheus_rw::{self, proto};
-use dfe_receiver::server::{grpc, otlp};
+use dfe_receiver::server::splunk_hec::convert::{
+    RawMetadata, hec_event_to_json, parse_hec_events, raw_lines, raw_to_json,
+};
+use dfe_receiver::server::{grpc, otlp, xml};
 use otlp::pb::collector::logs::v1::ExportLogsServiceRequest;
 use otlp::pb::collector::metrics::v1::ExportMetricsServiceRequest;
 use otlp::pb::collector::trace::v1::ExportTraceServiceRequest;
@@ -579,6 +588,205 @@ impl Maker {
     }
 }
 
+/// The text and MessagePack bodies.
+impl Maker {
+    fn quoted(&mut self) -> String {
+        serde_json::to_string(&self.string()).unwrap()
+    }
+
+    fn write_json(&mut self, depth: usize, out: &mut String) {
+        let nested = if depth < 4 { 7 } else { 5 };
+        match self.below(nested) {
+            0 => out.push_str(["null", "true"][self.below(2)]),
+            1 => out.push_str(&self.whole().to_string()),
+            2 => out.push_str(["1e300", "2E-5", "0.1", "-1e16"][self.below(4)]),
+            3 | 4 => out.push_str(&self.quoted()),
+            5 => self.write_all(['[', ']'], out, |m, out| m.write_json(depth + 1, out)),
+            _ => self.write_object(depth + 1, out),
+        }
+    }
+
+    fn write_object(&mut self, depth: usize, out: &mut String) {
+        self.write_all(['{', '}'], out, |m, out| {
+            out.push_str(&m.quoted());
+            out.push(':');
+            m.write_json(depth, out);
+        });
+    }
+
+    /// One element over and over for half the lists, as [`Self::records`] is.
+    fn write_all(
+        &mut self,
+        ends: [char; 2],
+        out: &mut String,
+        mut write: impl FnMut(&mut Self, &mut String),
+    ) {
+        out.push(ends[0]);
+        let count = self.count();
+        let repeats = self.one_in(2);
+        let mut one = String::new();
+        for index in 0..count {
+            if index > 0 {
+                out.push(',');
+            }
+            if repeats && index > 0 {
+                if self.copies < one.len() + 1 {
+                    out.pop();
+                    break;
+                }
+                self.copies -= one.len() + 1;
+            } else {
+                one.clear();
+                write(self, &mut one);
+            }
+            out.push_str(&one);
+        }
+        out.push(ends[1]);
+    }
+
+    /// Bytes joined from `lines` of `make`, half of them one over and over.
+    fn lines(&mut self, between: &str, mut make: impl FnMut(&mut Self) -> String) -> Vec<u8> {
+        let mut lines = Vec::new();
+        for _ in 0..=self.below(3) {
+            let line = make(self);
+            let count = 1 + self.count().min(self.copies / (line.len() + 1));
+            self.copies -= (count - 1) * (line.len() + 1);
+            lines.resize(lines.len() + count, line);
+        }
+        lines.join(between).into_bytes()
+    }
+
+    fn hec(&mut self) -> Vec<u8> {
+        let between = ["\n", ""][self.below(2)];
+        self.lines(between, |m| {
+            let mut event = r#"{"time":1447828325.123456,"host":"#.to_string();
+            event.push_str(&m.quoted());
+            if m.one_in(2) {
+                event.push_str(r#","fields":"#);
+                m.write_object(1, &mut event);
+            }
+            event.push_str(r#","event":"#);
+            if m.one_in(4) {
+                event.push('1');
+            } else {
+                m.write_object(0, &mut event);
+            }
+            event.push('}');
+            event
+        })
+    }
+
+    /// Lines of text, or of one of the formats a line is parsed as.
+    fn text_lines(&mut self) -> Vec<u8> {
+        let mut body = self.lines("\n", |m| match m.below(7) {
+            0 | 1 => m.string().replace('\n', " "),
+            5 => format!("CEF:0|a|b|c|1|name|5|{}", "a=1 ".repeat(m.count())),
+            6 => {
+                let (name, inner) = ("n".repeat(m.below(400)), "<a/>".repeat(m.count()));
+                format!("<e{name}>{inner}</e{name}>")
+            }
+            2 => {
+                let pairs = m.list(|m| format!("k{}={}", m.below(9999), m.below(99)));
+                format!("CEF:0|a|b|c|1|name|5|{}", pairs.join(" "))
+            }
+            3 => {
+                let pairs = m.list(|m| format!("k{}={}", m.below(9999), m.below(99)));
+                format!("LEEF:1.0|a|b|1|id|{}", pairs.join("\t"))
+            }
+            _ => String::from_utf8(m.xml()).unwrap().replace('\n', " "),
+        });
+        if self.one_in(3) {
+            // Not UTF-8, so its text isn't its bytes.
+            body.iter_mut()
+                .filter(|byte| **byte == b'a')
+                .for_each(|byte| *byte = 0xff);
+        }
+        body
+    }
+
+    fn write_xml(&mut self, depth: usize, out: &mut String) {
+        let name = if self.one_in(3) {
+            "n".repeat(1 + self.below(200))
+        } else {
+            format!("e{}", self.below(3))
+        };
+        out.push('<');
+        out.push_str(&name);
+        for index in 0..self.below(4) {
+            out.push_str(&format!(" a{index}='{}'", self.below(99)));
+        }
+        match self.below(if depth < 6 { 4 } else { 2 }) {
+            0 => return out.push_str("/>"),
+            1 => {
+                out.push('>');
+                out.push_str(&"t\\".repeat(self.below(200)));
+            }
+            _ => {
+                out.push('>');
+                let mut one = String::new();
+                self.write_xml(depth + 1, &mut one);
+                let count = 1 + self.count().min(self.copies / one.len());
+                self.copies -= (count - 1) * one.len();
+                out.push_str(&one.repeat(count));
+            }
+        }
+        out.push_str("</");
+        out.push_str(&name);
+        out.push('>');
+    }
+
+    fn xml(&mut self) -> Vec<u8> {
+        let mut out = "<feed>".to_string();
+        self.write_xml(0, &mut out);
+        out.push_str("</feed>");
+        out.into_bytes()
+    }
+
+    fn unpacked(&mut self, depth: usize) -> rmpv::Value {
+        use rmpv::Value;
+        match self.below(if depth < 4 { 9 } else { 7 }) {
+            0 => Value::Nil,
+            1 => Value::from(self.whole()),
+            2 => Value::F64(self.number()),
+            3 => Value::F32(1e-30),
+            4 => Value::Binary(vec![0xff; self.below(400)]),
+            5 => Value::from(self.string()),
+            // A string that isn't UTF-8, which only the wire can hold.
+            6 => {
+                let length = u8::try_from(self.below(256)).unwrap();
+                let mut text = vec![0xd9, length];
+                text.resize(2 + usize::from(length), 0xff);
+                rmpv::decode::read_value(&mut &text[..]).unwrap()
+            }
+            7 => Value::Array(self.repeated(|m| m.unpacked(depth + 1))),
+            _ => self.unpacked_map(depth + 1),
+        }
+    }
+
+    fn unpacked_map(&mut self, depth: usize) -> rmpv::Value {
+        rmpv::Value::Map(self.repeated(|m| {
+            let key = if m.one_in(12) {
+                m.unpacked(depth)
+            } else {
+                rmpv::Value::from(m.string())
+            };
+            (key, m.unpacked(depth))
+        }))
+    }
+
+    fn repeated<T: Clone>(&mut self, mut make: impl FnMut(&mut Self) -> T) -> Vec<T> {
+        if self.one_in(2) {
+            let one = make(self);
+            return vec![one; self.count().min(2000)];
+        }
+        self.list(make)
+    }
+
+    fn entries(&mut self) -> Vec<rmpv::Value> {
+        self.repeated(|m| rmpv::Value::Array(vec![1_700_000_000.into(), m.unpacked_map(0)]))
+    }
+}
+
 /// Every record of `request`, converted.
 fn push_to_json(request: &grpc::pb::vector::PushEventsRequest) -> Result<Vec<Bytes>> {
     request
@@ -732,6 +940,152 @@ fn a_vector_push_holds_no_more_than_its_estimate() {
             |r: grpc::pb::vector::PushEventsRequest| push_to_json(&r),
         ))
     });
+}
+
+/// The most `convert` held beside `body`, as a share of `estimate`.
+#[allow(clippy::cast_precision_loss)]
+fn share_of<T>(body: &Bytes, estimate: usize, convert: impl Fn(&Bytes) -> T) -> Option<f64> {
+    if estimate > DEFAULT_CAP {
+        return None;
+    }
+    let info = allocation_counter::measure(|| {
+        // A record the converter refuses ends the request there.
+        drop(std::hint::black_box(convert(body)));
+    });
+    Some((info.bytes_max as f64 + body.len() as f64) / estimate as f64)
+}
+
+#[test]
+fn a_json_batch_holds_no_more_than_its_estimate() {
+    cases("json batch", |seed| {
+        let mut maker = Maker::new(seed);
+        let body = if maker.one_in(2) {
+            let mut body = String::new();
+            maker.write_all(['[', ']'], &mut body, |m, out| m.write_object(0, out));
+            body.into()
+        } else {
+            maker.lines("\n", |m| {
+                let mut line = String::new();
+                m.write_object(0, &mut line);
+                line
+            })
+        };
+        let body = Bytes::from(body);
+        share_of(&body, estimate::json_rows(&body), split_batch_body)
+    });
+}
+
+#[test]
+fn a_hec_event_request_holds_no_more_than_its_estimate() {
+    cases("hec events", |seed| {
+        let body = Bytes::from(Maker::new(seed).hec());
+        share_of(&body, estimate::hec_events(&body), |body| {
+            let records = parse_hec_events(body)?.into_iter().map(hec_event_to_json);
+            records.collect::<Result<Vec<Bytes>>>()
+        })
+    });
+}
+
+#[test]
+fn a_hec_raw_request_holds_no_more_than_its_estimate() {
+    for (captured, parsed) in [(false, false), (true, false), (true, true)] {
+        let capture = RawCaptureConfig::new(captured, 0, OversizePolicy::Truncate);
+        let capture = capture.resolve(&RawCaptureConfig::default());
+        let parser = Autoparser::build(&parsing(parsed), &autoparse::HEC_RAW).unwrap();
+        cases(&format!("hec raw {captured} {parsed}"), |seed| {
+            let mut maker = Maker::new(seed);
+            let metadata = RawMetadata {
+                host: maker.one_in(2).then(|| maker.string()),
+                source: maker.one_in(2).then(|| maker.string()),
+                ..Default::default()
+            };
+            let body = Bytes::from(maker.text_lines());
+            let copied = metadata.copied_bytes();
+            let estimate = estimate::hec_lines(&body, copied, captured, parsed);
+            share_of(&body, estimate, |body| {
+                raw_lines(body, &metadata)?
+                    .into_iter()
+                    .map(|line| raw_to_json(line, &metadata, capture, parser.as_deref()))
+                    .collect::<Result<Vec<Bytes>>>()
+            })
+        });
+    }
+}
+
+fn parsing(enabled: bool) -> autoparse::AutoparseConfig {
+    autoparse::AutoparseConfig {
+        enabled,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_parsed_text_request_holds_no_more_than_its_estimate() {
+    let parser = Autoparser::build(&parsing(true), &autoparse::INGEST).unwrap();
+    let parser = parser.unwrap();
+    cases("parsed lines", |seed| {
+        let body = Bytes::from(Maker::new(seed).text_lines());
+        let estimate = estimate::parsed_lines(&body);
+        share_of(&body, estimate, |body| autoparse_lines(&parser, body))
+    });
+}
+
+#[test]
+fn an_xml_request_holds_no_more_than_its_estimate() {
+    let reader = Arc::new(xml::reader(&Config::default().server.xml, 1 << 20));
+    cases("xml", |seed| {
+        let body = Bytes::from(Maker::new(seed).xml());
+        share_of(&body, estimate::xml_records(&body, &reader), |body| {
+            xml::records(body, &reader, MAX_RECORDS, "http", &Metrics::default())
+        })
+    });
+}
+
+/// Each Fluent mode against its estimate, and the decode on its own against
+/// what is held before the entries are counted.
+#[test]
+fn a_fluent_message_holds_no_more_than_its_estimate() {
+    use rmpv::Value;
+    let packed_len = |value: &Value| {
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(&mut bytes, value).unwrap();
+        bytes
+    };
+    for mode in ["message", "forward", "packed"] {
+        cases(&format!("fluent {mode}"), |seed| {
+            let mut maker = Maker::new(seed);
+            let tag = maker.string();
+            let mut entries = 1;
+            let mut blob = Vec::new();
+            let message = match mode {
+                "message" => vec![Value::from(tag.clone()), 7.into(), maker.unpacked_map(0)],
+                "forward" => {
+                    let list = maker.entries();
+                    entries = list.len();
+                    vec![Value::from(tag.clone()), Value::Array(list)]
+                }
+                _ => {
+                    let list = maker.entries();
+                    entries = list.len();
+                    blob = list.iter().flat_map(packed_len).collect();
+                    vec![Value::from(tag.clone()), Value::Binary(blob.clone())]
+                }
+            };
+            let body = Bytes::from(packed_len(&Value::Array(message)));
+            let tally = Tally::of(&body);
+            let estimate = match mode {
+                "message" => tally.message(tag.as_bytes()),
+                "forward" => tally.forward(tag.as_bytes(), entries),
+                _ => Tally::packed(tally.decoded, &blob, tag.as_bytes(), entries),
+            };
+            let decode = |body: &Bytes| rmpv::decode::read_value(&mut &body[..]).unwrap();
+            let decoded = share_of(&body, tally.decoded, decode)?;
+            assert!(decoded <= 1.0, "{mode} {seed}: decodes to {decoded}");
+            share_of(&body, estimate, |body| {
+                fluent_to_json(&decode(body), 32 << 20)
+            })
+        });
+    }
 }
 
 /// Two requests under way at once, the second weighed after the guard has read

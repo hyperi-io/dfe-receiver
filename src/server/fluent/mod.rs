@@ -19,18 +19,24 @@ pub mod scan;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
+use bytes::Bytes;
+use scalo::backoff::Backoff;
 use scalo::tls::{ServerTls, ServerTlsOptions};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::config::FluentConfig;
 use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
-use crate::pipeline::{Acks, PipelineState};
+use crate::pipeline::{Acks, PipelineState, Reservation, growing};
+use crate::server::charged::ReserveLayer;
 use crate::server::drain::Connections;
+use crate::server::estimate::{Tally, UNCOUNTED};
 use crate::server::frame_clock::{Clocked, Quiet, keep_alive};
 use crate::server::hold::hold_until_settled;
 use crate::server::http::{Accept, ConnectionLimits};
@@ -38,7 +44,7 @@ use crate::server::ip_filter::IpFilter;
 use crate::server::tls::handshake;
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
-use convert::{Refused, extract_chunk_id, fluent_to_json, unsupported_compression};
+use convert::{Refused, extract_chunk_id, unsupported_compression};
 use scan::{Scan, Scanner};
 
 /// The transport label the Fluent Forward listener counts under.
@@ -63,6 +69,74 @@ async fn send_ack<S: AsyncWrite + Unpin>(stream: &mut S, chunk: &str, peer_addr:
     }
 }
 
+/// What one message off the wire came to.
+enum Read {
+    /// Its chunk id, and its records or why there are none.
+    Message(Option<String>, std::result::Result<Vec<Bytes>, Refused>),
+    /// Not MessagePack.
+    Undecodable(rmpv::decode::Error),
+    /// Compressed with a codec the receiver can't read.
+    Unsupported(String),
+}
+
+/// Decode `message` and make its records, holding the memory each step takes
+/// ahead of it, and `room` bytes to start with.
+fn read_message(message: &[u8], tally: Option<&Tally>, room: usize, limit: usize) -> Read {
+    let decoded = tally.map_or(0, |tally| tally.decoded);
+    if let Err(refused) = convert::hold(decoded.max(room)) {
+        return Read::Message(None, Err(refused));
+    }
+    let msg = match rmpv::decode::read_value(&mut &message[..]) {
+        Ok(msg) => msg,
+        Err(e) => return Read::Undecodable(e),
+    };
+    if let Some(codec) = unsupported_compression(&msg) {
+        return Read::Unsupported(codec);
+    }
+    Read::Message(extract_chunk_id(&msg), convert::records(&msg, tally, limit))
+}
+
+/// How a connection's messages find room in memory.
+#[derive(Clone)]
+struct Room {
+    reserve: ReserveLayer,
+    /// How long a message waits for it: `server.connections.frame_timeout_ms`.
+    patience: Duration,
+}
+
+impl Room {
+    /// Read `message` with the memory it takes reserved. One there is no room
+    /// for is tried again until the wait runs out, and holds nothing between
+    /// tries, so two connections can't block each other. `None` at shutdown.
+    async fn read(
+        &self,
+        message: &[u8],
+        limit: usize,
+        metrics: &Metrics,
+        shutdown: &CancellationToken,
+    ) -> Option<(Read, Reservation)> {
+        let tally = (message.len() > UNCOUNTED).then(|| Tally::of(message));
+        let give_up = Instant::now() + self.patience;
+        let (mut room, mut failures) = (0, 0_u32);
+        loop {
+            let (read, reserved) = self
+                .reserve
+                .run(|| read_message(message, tally.as_ref(), room, limit));
+            match &read {
+                Read::Message(_, Err(Refused::NoRoom(bytes))) if Instant::now() < give_up => {
+                    room = room.max(*bytes);
+                }
+                _ => return Some((read, reserved)),
+            }
+            drop((read, reserved));
+            failures = failures.saturating_add(1);
+            metrics.record_backpressure();
+            let wait = tokio::time::sleep(Backoff::TRANSIENT.delay(failures));
+            shutdown.run_until_cancelled(wait).await?;
+        }
+    }
+}
+
 /// Handle a single Fluent Forward TCP connection.
 ///
 /// Reads msgpack values from the stream, converts them to JSON, and
@@ -72,11 +146,13 @@ async fn send_ack<S: AsyncWrite + Unpin>(stream: &mut S, chunk: &str, peer_addr:
 /// pipeline has settled every record in it, and, with `acks` holding, every
 /// destination confirmed them. One it could not take gets no ack and the
 /// connection closes, which the Forward protocol's senders read as "resend the
-/// chunk". A message without `chunk` has no ack to withhold, so it is held, and
-/// the socket not read, until the pipeline takes it.
+/// chunk". A message without `chunk` has no ack to withhold, so its records are
+/// held, and the socket not read, until the pipeline takes them. Either kind
+/// that finds no room to decode closes the connection once [`Room`] gives up.
 #[allow(clippy::too_many_arguments)]
 async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: Clocked<S>,
+    room: Room,
     pipeline: Arc<PipelineState>,
     metrics: Arc<Metrics>,
     acks: Acks,
@@ -133,33 +209,34 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             return;
                         }
                     };
-                    let msg = match rmpv::decode::read_value(&mut &pending[done..done + consumed]) {
-                        Ok(val) => val,
-                        Err(e) => {
+                    metrics.inc_requests_total("fluent");
+                    let message = &pending[done..done + consumed];
+                    let Some((read, mut reserved)) = room.read(message, max_buffer_size, &metrics, &shutdown).await else {
+                        debug!(peer = %peer_addr, "Fluent Forward connection closing (shutdown before a message had room)");
+                        metrics.inc_requests_error("fluent");
+                        metrics.add_records_dropped(TRANSPORT, DropReason::Shutdown, 1);
+                        return;
+                    };
+                    let (chunk_id, records) = match read {
+                        Read::Message(chunk_id, records) => (chunk_id, records),
+                        Read::Undecodable(e) => {
                             debug!(peer = %peer_addr, error = %e, "Fluent Forward message does not decode, closing the connection");
-                            metrics.inc_requests_total("fluent");
+                            metrics.inc_parse_failure("fluent");
+                            metrics.inc_requests_error("fluent");
+                            return;
+                        }
+                        // Not acknowledged, so the sender keeps the chunk and resends.
+                        Read::Unsupported(codec) => {
+                            warn!(peer = %peer_addr, codec = ?codec, "Fluent Forward chunk uses an unsupported compression codec (gzip only), closing the connection without an ack");
                             metrics.inc_parse_failure("fluent");
                             metrics.inc_requests_error("fluent");
                             return;
                         }
                     };
-                    metrics.inc_requests_total("fluent");
 
-                    // A chunk compressed with a codec the receiver cannot read is not
-                    // acknowledged, so the sender keeps it and resends.
-                    if let Some(codec) = unsupported_compression(&msg) {
-                        warn!(peer = %peer_addr, codec = ?codec, "Fluent Forward chunk uses an unsupported compression codec (gzip only), closing the connection without an ack");
-                        metrics.inc_parse_failure("fluent");
-                        metrics.inc_requests_error("fluent");
-                        return;
-                    }
-
-                    // Check for chunk ACK before processing
-                    let chunk_id = extract_chunk_id(&msg);
-
-                    match (fluent_to_json(&msg, max_buffer_size), chunk_id.as_deref()) {
+                    match (records, chunk_id.as_deref()) {
                         (Ok(payloads), Some(chunk)) => {
-                            let outcome = pipeline.process_batch_acked(&payloads, &acks, None, &ingest).await;
+                            let outcome = pipeline.process_reserved(reserved, payloads, &acks, None, &ingest).await;
                             if let Some(e) = outcome.unavailable {
                                 // No ack is the Forward protocol's retry signal; closing makes the
                                 // sender see it now rather than at its ack timeout.
@@ -179,10 +256,16 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             send_ack(&mut stream, chunk, peer_addr).await;
                         }
                         (Ok(payloads), None) => {
-                            if !hold_until_settled(&pipeline, &payloads, &metrics, "fluent", &shutdown, &acks, &ingest).await {
+                            if !hold_until_settled(&pipeline, &mut reserved, &payloads, &metrics, "fluent", &shutdown, &acks, &ingest).await {
                                 debug!(peer = %peer_addr, "Fluent Forward connection closing (shutdown during a hold)");
                                 return;
                             }
+                        }
+                        (Err(e @ Refused::NoRoom(_)), _) => {
+                            warn!(peer = %peer_addr, error = %e, "Fluent Forward message not taken, closing the connection without an ack");
+                            metrics.inc_requests_error("fluent");
+                            metrics.record_backpressure();
+                            return;
                         }
                         (Err(Refused::TooBig(reason)), _) => {
                             warn!(peer = %peer_addr, reason = %reason, "Fluent Forward message past a limit, closing the connection without an ack");
@@ -216,7 +299,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     );
                     break;
                 }
-                if !buffered.resize(pending.len()) {
+                if !buffered.resize(growing(pending.len())) {
                     warn!(peer = %peer_addr, size = pending.len(), "Fluent Forward message does not fit the memory limit, closing connection");
                     metrics.record_backpressure();
                     break;
@@ -255,11 +338,16 @@ async fn run_tcp(
     let tls_enabled = tls.is_some();
     info!(addr = %bind_addr, tls = tls_enabled, "Fluent Forward listener started");
 
+    let limits = pipeline.config().server.connections;
     let accept = Accept {
         ip_filter,
         metrics: metrics.clone(),
         transport: TRANSPORT,
-        limits: ConnectionLimits::new(&pipeline.config().server.connections),
+        limits: ConnectionLimits::new(&limits),
+    };
+    let room = Room {
+        reserve: ReserveLayer::new(pipeline.clone(), metrics.clone(), TRANSPORT),
+        patience: Duration::from_millis(limits.frame_timeout_ms),
     };
 
     let connections = Connections::default();
@@ -289,6 +377,7 @@ async fn run_tcp(
                     debug!(peer = %peer_addr, error = %e, "keepalive not set");
                 }
 
+                let room = room.clone();
                 let pipeline = pipeline.clone();
                 let metrics = metrics.clone();
                 let acks = acks.clone();
@@ -309,7 +398,7 @@ async fn run_tcp(
                         };
 
                         handle_tcp_connection(
-                            accept.clock(tls_stream).closing_idle(quiet.idle), pipeline, metrics, acks, conn_shutdown, peer_addr,
+                            accept.clock(tls_stream).closing_idle(quiet.idle), room, pipeline, metrics, acks, conn_shutdown, peer_addr,
                             max_buffer_size,
                         ).await;
                     });
@@ -321,7 +410,7 @@ async fn run_tcp(
                             return;
                         }
                         handle_tcp_connection(
-                            accept.clock(stream).closing_idle(quiet.idle), pipeline, metrics, acks, conn_shutdown, peer_addr,
+                            accept.clock(stream).closing_idle(quiet.idle), room, pipeline, metrics, acks, conn_shutdown, peer_addr,
                             max_buffer_size,
                         ).await;
                     });
@@ -428,6 +517,7 @@ impl ProtocolHandler for FluentHandler {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::pipeline::reserve::tests::pipeline;
 
     #[test]
     fn test_default_config() {
@@ -436,5 +526,62 @@ mod tests {
         assert_eq!(config.bind_address, "0.0.0.0:24224");
         assert_eq!(config.max_message_size, 32 * 1024 * 1024);
         assert!(!config.tls.enabled);
+    }
+
+    /// `[tag, [[time, {"m": text}], ...]]` on the wire.
+    fn forward(entries: usize) -> Vec<u8> {
+        use rmpv::Value;
+        let record = Value::Map(vec![("m".into(), "x".repeat(100).into())]);
+        let entry = Value::Array(vec![1_700_000_000.into(), record]);
+        let message = Value::Array(vec!["tag".into(), Value::Array(vec![entry; entries])]);
+        let mut wire = Vec::new();
+        rmpv::encode::write_value(&mut wire, &message).unwrap();
+        wire
+    }
+
+    /// Two messages with no room wait for it holding nothing, so either could
+    /// be read. Each is read once there is room, holding what it takes, and one
+    /// that never gets it gives up.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_with_no_room_waits_and_holds_nothing() {
+        let pipeline = Arc::new(pipeline(4 << 20, 0).await);
+        let guard = Arc::clone(pipeline.memory_guard());
+        let metrics = Arc::new(Metrics::default());
+        let room = Room {
+            reserve: ReserveLayer::new(Arc::clone(&pipeline), Arc::clone(&metrics), TRANSPORT),
+            patience: Duration::from_secs(30),
+        };
+        let (message, shutdown) = (forward(500), CancellationToken::new());
+        let read = || room.read(&message, 1 << 20, &metrics, &shutdown);
+        let records = |read: Option<(Read, Reservation)>| match read {
+            Some((Read::Message(None, Ok(records)), held)) => (records.len(), !held.is_empty()),
+            _ => (0, false),
+        };
+
+        let other = pipeline.reserve(3 << 20).unwrap();
+        let mut waiting = (Box::pin(read()), Box::pin(read()));
+        for wait in [&mut waiting.0, &mut waiting.1] {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), wait)
+                    .await
+                    .is_err(),
+                "read with no room"
+            );
+        }
+        assert_eq!(guard.reserved_bytes(), 3 << 20, "held while waiting");
+        drop(other);
+        assert_eq!(records(waiting.0.await), (500, true));
+        assert_eq!(records(waiting.1.await), (500, true));
+        assert_eq!(guard.reserved_bytes(), 0);
+
+        let _other = pipeline.reserve(3 << 20).unwrap();
+        let gave_up = tokio::time::timeout(Duration::from_secs(40), read()).await;
+        assert!(matches!(
+            gave_up.unwrap(),
+            Some((Read::Message(_, Err(Refused::NoRoom(_))), _))
+        ));
+        let stopped = Box::pin(read());
+        shutdown.cancel();
+        assert!(stopped.await.is_none(), "waited past the shutdown");
     }
 }

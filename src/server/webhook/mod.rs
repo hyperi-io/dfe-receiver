@@ -49,6 +49,8 @@ use crate::error::{Error, Result, unavailable_response};
 use crate::metrics::Metrics;
 use crate::pipeline::{Acks, PipelineState};
 use crate::server::auth::record_auth_failure;
+use crate::server::charged::{count_refusal, hold_parsed, take_here};
+use crate::server::estimate;
 use crate::server::http::{Accept, apply_request_limits, split_json_array};
 use crate::server::tls::load_server_tls;
 use crate::server::traits::{BoundAddr, ProtocolHandler};
@@ -267,7 +269,7 @@ pub async fn build_router(
     let state = WebhookState {
         callers: Arc::new(callers),
         acks: pipeline.acks(TRANSPORT, config.acknowledgements, Some(request_timeout)),
-        pipeline,
+        pipeline: Arc::clone(&pipeline),
         metrics: metrics.clone(),
     };
 
@@ -276,6 +278,7 @@ pub async fn build_router(
         .with_state(state);
     let app = apply_request_limits(
         app,
+        pipeline,
         config.max_body_size,
         request_timeout,
         metrics.clone(),
@@ -431,8 +434,12 @@ async fn webhook_handler(
         return e.into_response();
     }
 
+    if let Err(e) = hold_parsed(&body, "webhook body", estimate::json_rows) {
+        count_refusal(&state.metrics, TRANSPORT, &e);
+        return e.into_response();
+    }
     let records = match caller.body {
-        WebhookBody::Single => vec![body],
+        WebhookBody::Single => vec![body.clone()],
         WebhookBody::Array => match split_json_array(&body) {
             Some(Ok(records)) => records,
             Some(Err(e)) => {
@@ -449,6 +456,19 @@ async fn webhook_handler(
             }
         },
     };
+
+    // A filter reads one record at a time as a value.
+    if caller.filter.is_some() {
+        let largest = |body: &[u8]| {
+            let filtered = records.iter().map(|record| estimate::json_value(record));
+            estimate::json_rows(body) + filtered.max().unwrap_or(0)
+        };
+        if let Err(e) = hold_parsed(&body, "webhook body", largest) {
+            count_refusal(&state.metrics, TRANSPORT, &e);
+            return e.into_response();
+        }
+    }
+    drop(body);
 
     let Prepared { records, dropped } = match caller.prepare(records) {
         Ok(prepared) => prepared,
@@ -475,7 +495,14 @@ async fn webhook_handler(
     let start = std::time::Instant::now();
     let outcome = state
         .pipeline
-        .process_batch_to_topic(&records, &caller.topic, &caller.name, &state.acks, &ingest)
+        .process_batch_to_topic(
+            take_here(&state.pipeline),
+            records,
+            &caller.topic,
+            &caller.name,
+            &state.acks,
+            &ingest,
+        )
         .await;
     let elapsed = start.elapsed();
     state

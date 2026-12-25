@@ -25,6 +25,11 @@ use serde::Serialize;
 use crate::config::AutoparseConfig;
 use crate::config::autoparse::Site;
 use crate::error::Result;
+use crate::server::estimate::{UNCOUNTED, line_fields};
+
+/// The most memory a record's fields may take for this thread to keep the
+/// buffers that held them.
+const KEPT: usize = 1024 * 1024;
 
 thread_local! {
     /// The field buffers of the record this thread is parsing, kept between records.
@@ -84,12 +89,20 @@ impl Autoparser {
     /// Parse `input` and, when a format takes it, append its fields' JSON to
     /// `out` as `place` says and return the format. On a miss `out` is left
     /// as it was. A record that opens a JSON document is a miss without a
-    /// parse, as no candidate reads JSON.
+    /// parse, as no candidate reads JSON, and so is one whose fields would
+    /// take too much memory.
     pub fn parse(&self, input: &[u8], place: Place, out: &mut String) -> Option<&'static str> {
-        if opens_json(input) {
+        let takes = if opens_json(input) {
+            None
+        } else if input.len() > UNCOUNTED {
+            line_fields(input)
+        } else {
+            Some(0)
+        };
+        let Some(takes) = takes else {
             self.misses.increment(1);
             return None;
-        }
+        };
         let format = BUFFERS.with_borrow_mut(|buffers| {
             let mut fields = std::mem::take(buffers).open(input);
             let outcome = self.plan.parse(input, &mut fields);
@@ -111,7 +124,9 @@ impl Autoparser {
                 }
                 ok
             });
-            *buffers = fields.close();
+            if takes <= KEPT {
+                *buffers = fields.close();
+            }
             written
         });
         match format {
@@ -217,7 +232,9 @@ mod tests {
         let text = event.to_string();
         assert!(text.contains("\"1\"") && text.contains("\"2\""), "{out}");
 
-        for miss in ["a plain message", r#"{"a":1}"#, ""] {
+        // Well formed, with more fields than a line may take memory for.
+        let costly = format!("CEF:0|a|b|c|1|name|5|{}", "a=1 ".repeat(1 << 16));
+        for miss in ["a plain message", r#"{"a":1}"#, "", &costly] {
             let mut out = String::from("kept");
             assert_eq!(
                 body.parse(miss.as_bytes(), Place::UnderFormat, &mut out),

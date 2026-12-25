@@ -258,7 +258,7 @@ fn pipeline_step(syslog: &mut Syslog) -> (u64, u64) {
     let Some((pipeline, acks)) = &syslog.pipeline else {
         return (0, 0);
     };
-    let outcome = pipeline.offer(&records, acks, &syslog.ingest);
+    let outcome = pipeline.offer(records, acks, &syslog.ingest);
     (0, outcome.accepted as u64)
 }
 

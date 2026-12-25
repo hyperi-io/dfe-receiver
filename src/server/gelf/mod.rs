@@ -139,7 +139,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         match gelf_to_json(&raw) {
                             Ok(payload) => {
                                 let held = [payload];
-                                if !hold_until_settled(&pipeline, &held, &metrics, "gelf", &shutdown, &Acks::at_enqueue(), &Ingest::built(Principal::Listener(TRANSPORT), convert::SOURCE)).await {
+                                if !hold_until_settled(&pipeline, &mut pipeline.reservation(), &held, &metrics, "gelf", &shutdown, &Acks::at_enqueue(), &Ingest::built(Principal::Listener(TRANSPORT), convert::SOURCE)).await {
                                     debug!(peer = %peer_addr, "GELF TCP connection closing (shutdown during a hold)");
                                     break;
                                 }

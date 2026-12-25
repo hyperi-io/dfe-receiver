@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::metrics::{DropReason, Metrics};
-use crate::pipeline::{Acks, Offer, PipelineState};
+use crate::pipeline::{Acks, Offer, PipelineState, Reservation};
 use crate::tenancy::Ingest;
 
 /// How a hold ended.
@@ -38,11 +38,15 @@ pub(crate) enum Held {
 /// -- taken, or refused for good -- holding the caller, and the socket it
 /// reads, until then.
 ///
+/// `reserved` is what the records hold already, and shrinks as they settle.
+///
 /// Counts every record dropped. The pipeline counts each record as received on
 /// the first offer alone. The caller counts the request, and on
 /// [`Held::Shutdown`] must stop reading.
+#[expect(clippy::too_many_arguments, reason = "one value from each listener")]
 pub(crate) async fn hold(
     pipeline: &PipelineState,
+    reserved: &mut Reservation,
     payloads: &[Bytes],
     metrics: &Metrics,
     transport: &str,
@@ -56,7 +60,7 @@ pub(crate) async fn hold(
     let mut offer = Offer::First;
     loop {
         let outcome = pipeline
-            .offer_batch_acked(pending, acks, offer, ingest)
+            .offer_reserved(reserved, pending, acks, offer, ingest)
             .await;
         offer = Offer::Again;
         rejected += outcome.rejected;
@@ -91,8 +95,10 @@ pub(crate) async fn hold(
 
 /// [`hold`], counting the whole batch as one request. Returns false when
 /// shutdown came first, and the caller must stop reading.
+#[expect(clippy::too_many_arguments, reason = "one value from each listener")]
 pub(crate) async fn hold_until_settled(
     pipeline: &PipelineState,
+    reserved: &mut Reservation,
     payloads: &[Bytes],
     metrics: &Metrics,
     transport: &str,
@@ -101,7 +107,7 @@ pub(crate) async fn hold_until_settled(
     ingest: &Ingest,
 ) -> bool {
     match hold(
-        pipeline, payloads, metrics, transport, shutdown, acks, ingest,
+        pipeline, reserved, payloads, metrics, transport, shutdown, acks, ingest,
     )
     .await
     {
@@ -222,6 +228,7 @@ mod tests {
             async move {
                 hold_until_settled(
                     &pipeline,
+                    &mut pipeline.reservation(),
                     &[Bytes::from_static(br#"{"held":true}"#)],
                     &metrics,
                     "test",
@@ -264,6 +271,7 @@ mod tests {
             async move {
                 hold_until_settled(
                     &pipeline,
+                    &mut pipeline.reservation(),
                     &[Bytes::from_static(br#"{"held":true}"#)],
                     &metrics,
                     "test",
@@ -301,6 +309,7 @@ mod tests {
 
         let kept_reading = hold_until_settled(
             &pipeline,
+            &mut pipeline.reservation(),
             &[Bytes::from_static(br#"{"held":true}"#)],
             &metrics,
             "test",
@@ -354,6 +363,7 @@ mod tests {
             Duration::from_secs(1),
             hold_until_settled(
                 &pipeline,
+                &mut pipeline.reservation(),
                 &[Bytes::from_static(b"not json")],
                 &metrics,
                 "test",
@@ -385,6 +395,7 @@ mod tests {
             Duration::from_secs(5),
             hold_until_settled(
                 &pipeline,
+                &mut pipeline.reservation(),
                 &[Bytes::from_static(br#"{"held":true}"#)],
                 &metrics,
                 "test",

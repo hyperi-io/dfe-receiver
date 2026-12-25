@@ -1147,11 +1147,12 @@ pub struct ServerConfig {
     /// Maximum request body size in bytes.
     pub max_body_size: usize,
 
-    /// Most memory in bytes one OTLP export, remote-write request or Vector
-    /// push may take while it is decoded, converted and sent, estimated from
-    /// its wire form before it is decoded. One past it is refused for good,
-    /// with a 400 or `INVALID_ARGUMENT`. Zero, the default, is three quarters of
-    /// the memory guard's limit, which is also the most it can be.
+    /// Most memory in bytes one request, or one Fluent Forward message, may take
+    /// while it is decoded, converted and sent, estimated from its wire form
+    /// before it is decoded. One past it is refused for good: a 400,
+    /// `INVALID_ARGUMENT`, or a closed Fluent connection. Zero, the default, is
+    /// three quarters of the memory guard's limit, which is also the most it can
+    /// be.
     pub max_request_memory: usize,
 
     /// How long a request may take, in milliseconds, on the HTTP and OTLP

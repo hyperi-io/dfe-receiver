@@ -40,11 +40,11 @@ use tracing::{debug, info};
 use crate::config::{AuthMode, OtlpConfig};
 use crate::error::{Error, Result, unavailable_response};
 use crate::metrics::Metrics;
-use crate::pipeline::reserve::{ReserveLayer, take_here};
-use crate::pipeline::{Acks, BatchOutcome, PipelineState, Reservation};
+use crate::pipeline::{Acks, BatchOutcome, PipelineState};
 use crate::server::auth::{TokenAuth, grpc_auth_interceptor, principal_or_listener};
 use crate::server::budget::Budgeted;
-use crate::server::content_encoding;
+use crate::server::charged::{ReserveLayer, count_refusal, hold_here, take_here};
+use crate::server::content_encoding::{self, Unread};
 use crate::server::drain::{Cutter, drain_or_cut};
 use crate::server::grpc::{
     count_oversize, count_unsupported_encoding, plain_connections, tls_connections,
@@ -163,9 +163,10 @@ impl OtlpService {
         self.metrics.add_bytes_received("otlp", total_bytes);
 
         let records = payloads.len();
+        let reserved = take_here(&self.pipeline);
         let outcome = self
             .pipeline
-            .process_reserved(payloads, &self.acks, deadline, ingest, take_here())
+            .process_reserved(reserved, payloads, &self.acks, deadline, ingest)
             .await;
         let settled = settle(&self.metrics, records, outcome);
         match settled {
@@ -360,7 +361,8 @@ async fn run_grpc_server(
     let shared_config = pipeline.shared_config();
     let request_timeout =
         Duration::from_millis(pipeline_server.request_timeout_ms) + acks.max_hold();
-    let reserve = ReserveLayer::new(Arc::clone(&pipeline), metrics.clone(), TRANSPORT);
+    let limit = config.max_message_size;
+    let reserve = ReserveLayer::grpc(Arc::clone(&pipeline), metrics.clone(), TRANSPORT, limit);
     let service = OtlpService::new(pipeline, metrics.clone(), mode, acks);
 
     let tls = load_server_tls(&config.tls, &pipeline_server.connections, grpc_options()).await?;
@@ -589,7 +591,7 @@ async fn run_http_server(
         .route("/v1/traces", post(traces_handler))
         .route("/v1/metrics", post(metrics_handler))
         .layer(axum::middleware::from_fn_with_state(
-            (pipeline, metrics.clone(), TRANSPORT),
+            (Arc::clone(&pipeline), metrics.clone(), TRANSPORT),
             crate::server::http::shed_under_pressure,
         ))
         .layer(axum::middleware::from_fn_with_state(
@@ -601,6 +603,7 @@ async fn run_http_server(
     // OtlpConfig has no body or time limit of its own, so the server-wide ones apply.
     let app = crate::server::http::apply_request_limits(
         app,
+        pipeline,
         server.max_body_size,
         Duration::from_millis(server.request_timeout_ms),
         metrics.clone(),
@@ -667,9 +670,8 @@ where
     let (metrics, body) = (&state.metrics, export.body);
     metrics.inc_requests_total(TRANSPORT);
     metrics.add_bytes_received(TRANSPORT, body.len() as u64);
-    let (request, reserved) = decode_otlp_request::<T>(state, &export.headers, &body)?;
     // Neither the body nor the decoded request is held through the send.
-    drop(body);
+    let request = decode_otlp_request::<T>(state, &export.headers, body)?;
     let payloads = convert(&request)?;
     drop(request);
 
@@ -677,7 +679,13 @@ where
     let records = payloads.len();
     let outcome = state
         .pipeline
-        .process_reserved(payloads, &state.acks, None, &ingest, Some(reserved))
+        .process_reserved(
+            take_here(&state.pipeline),
+            payloads,
+            &state.acks,
+            None,
+            &ingest,
+        )
         .await;
     Ok(match settle(metrics, records, outcome) {
         Settled::Unavailable => unavailable_response(OVERLOADED),
@@ -703,8 +711,8 @@ where
 fn decode_otlp_request<T: prost::Message + Default + Budgeted>(
     state: &OtlpHttpState,
     headers: &axum::http::HeaderMap,
-    body: &[u8],
-) -> Result<(T, Reservation)> {
+    body: bytes::Bytes,
+) -> Result<T> {
     let (metrics, limit) = (&state.metrics, state.max_body_size);
     let content_type = headers
         .get("content-type")
@@ -717,20 +725,20 @@ fn decode_otlp_request<T: prost::Message + Default + Budgeted>(
             "OTLP/JSON is not supported; send application/x-protobuf".into(),
         ));
     }
-    let body = content_encoding::decode(headers, body, limit).map_err(|e| {
-        e.count(metrics, TRANSPORT);
-        Error::from(e)
-    })?;
-    let estimate = budget::admit::<T>(&body, state.pipeline.request_cap())?;
-    let reserved = state.pipeline.reserve(estimate).inspect_err(|e| {
-        metrics.inc_requests_error(TRANSPORT);
-        if e.is_retryable() {
-            metrics.record_backpressure();
+    let body = content_encoding::decode_here(headers, body, limit).map_err(|e| match e {
+        Unread::Encoding(e) => {
+            e.count(metrics, TRANSPORT);
+            Error::from(e)
+        }
+        Unread::NoRoom(e) => {
+            count_refusal(metrics, TRANSPORT, &e);
+            e
         }
     })?;
-    let request = <T as prost::Message>::decode(&*body)
-        .map_err(|e| Error::Validation(format!("OTLP protobuf decode failed: {e}")))?;
-    Ok((request, reserved))
+    let estimate = budget::admit::<T>(&body, state.pipeline.request_cap())?;
+    hold_here(estimate).inspect_err(|e| count_refusal(metrics, TRANSPORT, e))?;
+    <T as prost::Message>::decode(&*body)
+        .map_err(|e| Error::Validation(format!("OTLP protobuf decode failed: {e}")))
 }
 
 // ---------------------------------------------------------------------------

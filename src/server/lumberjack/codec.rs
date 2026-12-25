@@ -162,7 +162,7 @@ async fn read_json_data_frame<R: AsyncRead + Unpin>(
 const READ_CHUNK: usize = 64 * 1024;
 
 /// Read the `len` bytes a frame header declared, growing the buffer as they
-/// arrive.
+/// arrive and never past `len`, because the event keeps the buffer.
 async fn read_declared<R: AsyncRead + Unpin>(
     reader: &mut R,
     len: u32,
@@ -170,9 +170,9 @@ async fn read_declared<R: AsyncRead + Unpin>(
 ) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity((len as usize).min(READ_CHUNK));
     let mut body = (&mut *reader).take(u64::from(len));
-    loop {
+    while buf.len() < len as usize {
         if buf.len() == buf.capacity() {
-            buf.reserve(READ_CHUNK);
+            buf.reserve_exact(buf.len().min(len as usize - buf.len()));
         }
         if body.read_buf(&mut buf).await? == 0 {
             break;
@@ -376,6 +376,30 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    /// An event keeps the buffer it was read into, so the buffer is no larger
+    /// than the event.
+    #[tokio::test]
+    async fn a_body_is_read_into_a_buffer_of_its_own_size() {
+        for len in [0, 1, 7, READ_CHUNK - 1, READ_CHUNK, 5 * READ_CHUNK + 3] {
+            let sent = vec![b'x'; len + 10];
+            let declared = u32::try_from(len).unwrap();
+            let read = read_declared(&mut sent.as_slice(), declared, |_| true)
+                .await
+                .unwrap();
+            assert_eq!((read.len(), read.capacity()), (len, len));
+
+            let read = read_declared_sync(&mut sent.as_slice(), declared).unwrap();
+            assert_eq!(read.len(), len);
+            assert!(
+                read.capacity() < 2 * len.max(1),
+                "{len} took {}",
+                read.capacity()
+            );
+        }
+        let cut = read_declared(&mut [b'x'; 5].as_slice(), 7, |_| true).await;
+        assert_eq!(cut.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    }
 
     /// Build a window frame: version + 'W' + 4-byte BE size.
     fn build_window_frame(size: u32) -> Vec<u8> {

@@ -56,11 +56,14 @@ use crate::server::auth::{
     AuthState, BearerTokenProvider, TokenAuth, principal_or_listener, token_auth_middleware,
 };
 use crate::server::autoparse::{Autoparser, Place, opens_json};
+use crate::server::charged::{self, ReserveLayer, count_refusal, hold_parsed, take_here};
 use crate::server::client_ip::{ClientIpKey, TrustedProxies, attribute_client};
-use crate::server::content_encoding;
+use crate::server::content_encoding::{self, Unread};
 use crate::server::drain::Connections;
+use crate::server::estimate;
 use crate::server::frame_clock::Clocked;
 use crate::server::ip_filter::IpFilter;
+use crate::server::rows::exact;
 use crate::server::tls::{Handshake, handshake, load_server_tls};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::server::xml;
@@ -402,6 +405,7 @@ async fn serve(
         .with_state(state);
     let mut app = apply_request_limits(
         app,
+        pipeline.clone(),
         max_body_size,
         request_timeout,
         metrics.clone(),
@@ -455,14 +459,16 @@ async fn serve(
     }
 }
 
-/// Bound every request on `app` to `max_body_size` bytes and `request_timeout`,
-/// counting each 413 and 408 on `metrics` under `transport`.
+/// Bound every request on `app` to `max_body_size` bytes, `request_timeout` and
+/// the memory `pipeline` has room for, counting each 413 and 408 on `metrics`
+/// under `transport`.
 ///
 /// Every HTTP listener's own limits go through here. `DefaultBodyLimit` holds
 /// the body extractors to the same limit as the tower layer, which would
 /// otherwise stop at axum's 2 MiB whatever the configuration says.
 pub(crate) fn apply_request_limits(
     app: Router,
+    pipeline: Arc<PipelineState>,
     max_body_size: usize,
     request_timeout: Duration,
     metrics: Arc<Metrics>,
@@ -475,9 +481,10 @@ pub(crate) fn apply_request_limits(
             request_timeout,
         ))
         .layer(middleware::map_response_with_state(
-            (metrics, transport),
-            count_limit_refusals,
+            (metrics.clone(), transport),
+            answer_limits,
         ))
+        .layer(ReserveLayer::new(pipeline, metrics, transport))
 }
 
 /// What [`shed_under_pressure`] reads: the pipeline, and where to count a refusal.
@@ -502,14 +509,20 @@ pub(crate) async fn shed_under_pressure(
 }
 
 /// Count a 413 or a 408 from the layers [`apply_request_limits`] adds: they
-/// answer before any handler runs, so nothing else records them.
-async fn count_limit_refusals(
+/// answer before any handler runs, so nothing else records them. A body there
+/// was no room for is a 400 by its extractor, and gets its own answer here.
+async fn answer_limits(
     State((metrics, transport)): State<(Arc<Metrics>, &'static str)>,
     response: Response,
 ) -> Response {
     match response.status() {
         StatusCode::PAYLOAD_TOO_LARGE => metrics.inc_body_size_rejected(transport),
         StatusCode::REQUEST_TIMEOUT => metrics.inc_request_timeout(transport),
+        StatusCode::BAD_REQUEST => {
+            if let Some(refused) = charged::refused_here() {
+                return refused.into_response();
+            }
+        }
         _ => {}
     }
     response
@@ -1115,10 +1128,13 @@ async fn ingest_handler(
 
     // gzip is undone, any other encoding is refused: compressed bytes would
     // otherwise be stored as the event.
-    let body = match content_encoding::decode(&headers, &body, state.max_body_size) {
-        Ok(std::borrow::Cow::Borrowed(_)) => body,
-        Ok(std::borrow::Cow::Owned(decoded)) => Bytes::from(decoded),
-        Err(e) => {
+    let body = match content_encoding::decode_here(&headers, body, state.max_body_size) {
+        Ok(decoded) => decoded,
+        Err(Unread::NoRoom(e)) => {
+            count_refusal(&state.metrics, TRANSPORT, &e);
+            return Err(e);
+        }
+        Err(Unread::Encoding(e)) => {
             e.count(&state.metrics, TRANSPORT);
             state.metrics.inc_requests_error("http");
             let answer = axum::Json(serde_json::json!({ "error": e.to_string() }));
@@ -1128,19 +1144,25 @@ async fn ingest_handler(
 
     // Process through pipeline (timed)
     let start = std::time::Instant::now();
-    let batch = if xml::is_xml_request(&headers) {
-        Some(xml::records(
+    let is_xml = xml::is_xml_request(&headers);
+    let autoparser = state.autoparse.as_ref().filter(|_| !opens_json(&body));
+    let estimate = |body: &[u8]| match autoparser {
+        _ if is_xml => estimate::xml_records(body, &state.xml),
+        Some(_) => estimate::parsed_lines(body),
+        None => estimate::json_rows(body),
+    };
+    hold_parsed(&body, "batch", estimate)
+        .inspect_err(|e| count_refusal(&state.metrics, TRANSPORT, e))?;
+    let batch = match autoparser {
+        _ if is_xml => Some(xml::records(
             &body,
             &state.xml,
             MAX_BATCH_EVENTS,
             TRANSPORT,
             &state.metrics,
-        ))
-    } else {
-        match &state.autoparse {
-            Some(autoparser) if !opens_json(&body) => autoparse_lines(autoparser, &body),
-            _ => split_batch_body(&body),
-        }
+        )),
+        Some(autoparser) => autoparse_lines(autoparser, &body),
+        None => split_batch_body(&body),
     };
     let events = match &batch {
         Some(Ok(payloads)) => payloads.len(),
@@ -1151,8 +1173,11 @@ async fn ingest_handler(
     // earlier refusal, so the sender resends rather than dropping the batch.
     let (accepted, result) = match batch {
         Some(Err(oversize)) => (0, Err(oversize)),
-        Some(Ok(payloads)) => ingest_records(&state, &payloads, &ingest).await,
-        None => ingest_records(&state, std::slice::from_ref(&body), &ingest).await,
+        Some(Ok(payloads)) => {
+            drop(body);
+            ingest_records(&state, payloads, &ingest).await
+        }
+        None => ingest_records(&state, vec![body], &ingest).await,
     };
     let elapsed = start.elapsed();
     state
@@ -1191,12 +1216,13 @@ async fn ingest_handler(
 /// took, and the one error the answer reports.
 async fn ingest_records(
     state: &HttpState,
-    payloads: &[Bytes],
+    payloads: Vec<Bytes>,
     ingest: &Ingest,
 ) -> (usize, Result<()>) {
+    let reserved = take_here(&state.pipeline);
     let outcome = state
         .pipeline
-        .process_batch_acked(payloads, &state.acks, None, ingest)
+        .process_reserved(reserved, payloads, &state.acks, None, ingest)
         .await;
     (outcome.accepted, outcome.into_error().map_or(Ok(()), Err))
 }
@@ -1216,7 +1242,7 @@ pub fn split_batch_body(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
 /// One payload per non-blank line of a text body: the line's fields as JSON
 /// when a format takes it, else the line as it came, which the pipeline
 /// refuses as not JSON. `None` for a blank body.
-fn autoparse_lines(autoparser: &Autoparser, body: &Bytes) -> Option<Result<Vec<Bytes>>> {
+pub fn autoparse_lines(autoparser: &Autoparser, body: &Bytes) -> Option<Result<Vec<Bytes>>> {
     let mut payloads = Vec::new();
     let lines = body
         .split(|&b| b == b'\n')
@@ -1230,7 +1256,7 @@ fn autoparse_lines(autoparser: &Autoparser, body: &Bytes) -> Option<Result<Vec<B
         }
         let mut out = String::new();
         payloads.push(match autoparser.parse(line, Place::Whole, &mut out) {
-            Some(_) => Bytes::from(out),
+            Some(_) => exact(out.into_bytes()),
             None => body.slice_ref(line),
         });
     }

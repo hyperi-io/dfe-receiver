@@ -15,9 +15,11 @@
 pub mod auth;
 pub mod autoparse;
 pub mod budget;
+pub(crate) mod charged;
 pub mod client_ip;
 pub mod content_encoding;
 mod drain;
+pub mod estimate;
 pub mod flow;
 pub mod fluent;
 mod frame_clock;

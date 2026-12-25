@@ -46,6 +46,7 @@ use crate::metrics::Metrics;
 use crate::pipeline::{Acks, PipelineState};
 use crate::server::auth::{TokenAuth, principal_or_listener};
 use crate::server::budget::{self, Field, Shape};
+use crate::server::charged::{count_refusal, hold_here, take_here};
 use crate::server::http::{Accept, create_auth_state};
 use crate::server::tls::{Handshake, load_server_tls};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
@@ -206,7 +207,7 @@ async fn run_prometheus_rw_server(
     let app = Router::new()
         .route("/api/v1/write", post(write_handler))
         .layer(axum::middleware::from_fn_with_state(
-            (pipeline, metrics.clone(), TRANSPORT),
+            (Arc::clone(&pipeline), metrics.clone(), TRANSPORT),
             crate::server::http::shed_under_pressure,
         ))
         .layer(axum::middleware::from_fn_with_state(
@@ -217,6 +218,7 @@ async fn run_prometheus_rw_server(
 
     let app = crate::server::http::apply_request_limits(
         app,
+        pipeline,
         max_body_size,
         request_timeout,
         metrics.clone(),
@@ -333,6 +335,20 @@ async fn write_handler(
         ));
     }
 
+    let no_room = |e: Error| {
+        debug!(error = %e, "Remote Write request refused");
+        count_refusal(&state.metrics, TRANSPORT, &e);
+        if e.is_retryable() {
+            RwError::service_unavailable(OVERLOADED)
+        } else {
+            RwError::bad_request(&e.to_string())
+        }
+    };
+    // A block opens with its decoded length. A longer claim is refused below.
+    let claimed = prost::decode_length_delimiter(&*body).unwrap_or(0);
+    if claimed <= MAX_DECOMPRESSED_SIZE {
+        hold_here(body.len() + claimed).map_err(no_room)?;
+    }
     let decompressed = decompress(&body).map_err(|e| {
         // A claim past the limit is valid snappy, so only a bad block is a parse failure.
         if e.kind() != std::io::ErrorKind::FileTooLarge {
@@ -341,21 +357,12 @@ async fn write_handler(
         state.metrics.inc_requests_error("prometheus_rw");
         RwError::bad_request(&format!("snappy decompression failed: {e}"))
     })?;
+    drop(body);
 
     // Before the decode, which an over-budget request could make gigabytes of.
-    let estimate = admit(&decompressed, state.pipeline.request_cap()).map_err(|e| {
-        state.metrics.inc_requests_error("prometheus_rw");
-        RwError::bad_request(&e.to_string())
-    })?;
-    let reserved = state.pipeline.reserve(estimate).map_err(|e| {
-        debug!(error = %e, "Remote Write request refused");
-        state.metrics.inc_requests_error("prometheus_rw");
-        if !e.is_retryable() {
-            return RwError::bad_request(&e.to_string());
-        }
-        state.metrics.record_backpressure();
-        RwError::service_unavailable(OVERLOADED)
-    })?;
+    admit(&decompressed, state.pipeline.request_cap())
+        .and_then(hold_here)
+        .map_err(no_room)?;
 
     // Protobuf decode
     let request = proto::WriteRequest::decode(decompressed.as_slice()).map_err(|e| {
@@ -365,7 +372,7 @@ async fn write_handler(
     })?;
 
     let decoded_from = decompressed.len();
-    drop((body, decompressed));
+    drop(decompressed);
 
     // A body that held bytes and no series or metadata read as nothing we
     // know, and the sender is told it was taken. Counted so it shows.
@@ -395,9 +402,10 @@ async fn write_handler(
     // than 429, so a sample the pipeline could not take answers 503 and one it
     // refused for good answers 400.
     let samples = events.len();
+    let reserved = take_here(&state.pipeline);
     let outcome = state
         .pipeline
-        .process_reserved(events, &state.acks, None, &ingest, Some(reserved))
+        .process_reserved(reserved, events, &state.acks, None, &ingest)
         .await;
     if let Some(e) = outcome.unavailable {
         debug!(samples, accepted = outcome.accepted, error = %e, "Remote Write request not fully taken");
