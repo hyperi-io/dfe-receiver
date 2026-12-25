@@ -40,7 +40,7 @@ The kernel kills a pod on the charged figure ([memory.max](https://docs.kernel.o
 
 - No room yet: 503 with `Retry-After`, or `UNAVAILABLE` on gRPC. The sender keeps the batch and sends it again.
 - One batch past `server.max_request_memory`: 400, or `INVALID_ARGUMENT`, for good. Send smaller batches or raise the pod's memory limit.
-- One batch with nothing else under way that still doesn't fit: the answer is to retry for the 2 seconds freed memory may take to go back. The receiver then takes the batch if that keeps the pod 32 MiB under its limit. The 32 MiB is for the binary's own pages. Past that the answer is the 400 above, and the size and the limit are logged.
+- One batch with nothing else under way that still doesn't fit: the answer is to retry for the 2 seconds freed memory may take to go back. The receiver then takes the batch if that keeps the pod 32 MiB under its limit. The 32 MiB is for the binary's own pages. Past that the answer is still to retry. Only a batch an idle receiver couldn't hold gets the 400 above, with its size and the limit logged.
 
 Smaller batches from more senders wait less than a few large ones. A batch of more than 16 MiB of rows goes to the loader in several calls, and a call the loader doesn't take makes the sender send the whole batch again ([delivery.md](delivery.md)).
 

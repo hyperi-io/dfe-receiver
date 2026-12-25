@@ -858,9 +858,11 @@ impl PipelineState {
             hold_over: hold_over_after(shutdown.clone()),
             shutdown,
             file_sink,
+            ledger: Arc::new(Mutex::new(reserve::Ledger::new(
+                memory_guard.current_bytes(),
+            ))),
             memory_guard,
             max_request_memory: config.server.max_request_memory,
-            ledger: Arc::new(Mutex::new(reserve::Ledger::new())),
             pressure,
             dlq,
             rejects,
@@ -4243,6 +4245,20 @@ mod tests {
             state.memory_guard().reserved_bytes(),
             before,
             "dropping the suspended request must return its tracked bytes"
+        );
+
+        let acks = state.acks("test", AcknowledgementsConfig::default(), None);
+        let reserved = state.reserve(500).expect("an idle receiver has room");
+        let record = Bytes::from(r#"{"cancelled":true}"#);
+        let mut inflight =
+            Box::pin(state.process_reserved(vec![record], &acks, None, &ingest, Some(reserved)));
+        assert!(inflight.as_mut().poll(&mut cx).is_pending());
+        assert!(state.memory_guard().reserved_bytes() > before);
+        drop(inflight);
+        assert_eq!(
+            state.memory_guard().reserved_bytes(),
+            before,
+            "a reservation goes back with its request"
         );
 
         accepted.abort();

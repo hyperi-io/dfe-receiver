@@ -54,6 +54,8 @@ static REFUSAL_LOGGED: AtomicU64 = AtomicU64::new(0);
 pub(super) struct Ledger {
     /// What the receiver holds without its requests, at the last idle moment.
     idle: u64,
+    /// The least it has held without them, read first before a listener opens.
+    floor: u64,
     /// Reserved by requests that may not have allocated all of it yet.
     converting: u64,
     /// When a request last gave memory back.
@@ -66,16 +68,18 @@ pub(super) struct Ledger {
 #[derive(Debug, PartialEq, Eq)]
 enum Room {
     Yes,
-    /// Once other requests end, or freed memory is handed back.
+    /// Once other requests end, or the receiver holds less.
     Later,
-    /// Waiting brings nothing back.
+    /// An idle receiver couldn't take it either.
     Never,
 }
 
 impl Ledger {
-    pub(super) fn new() -> Self {
+    /// `used` is what the receiver holds before any request.
+    pub(super) fn new(used: u64) -> Self {
         Self {
-            idle: 0,
+            idle: used,
+            floor: used,
             converting: 0,
             freed: Instant::now(),
             ceiling: match detect_memory_limit() {
@@ -100,6 +104,8 @@ impl Ledger {
             Room::Later
         } else if used.saturating_add(bytes) <= self.ceiling {
             Room::Yes
+        } else if self.floor.saturating_add(bytes) <= self.ceiling {
+            Room::Later
         } else {
             Room::Never
         }
@@ -158,7 +164,7 @@ impl PipelineState {
     /// # Errors
     ///
     /// [`Error::Buffer`], which a sender retries, when there is no room yet, and
-    /// [`Error::Validation`] when there is none with nothing else under way.
+    /// [`Error::Validation`] when an idle receiver would have none.
     pub fn reserve(&self, bytes: usize) -> Result<Reservation> {
         let bytes = bytes as u64;
         let guard = &self.memory_guard;
@@ -168,6 +174,7 @@ impl PipelineState {
         let used = guard.current_bytes();
         if reserved == 0 {
             ledger.idle = used;
+            ledger.floor = ledger.floor.min(used);
         } else {
             self.brake()?;
             // Memory freed since the last idle moment.
@@ -179,17 +186,17 @@ impl PipelineState {
                 return Err(Error::Buffer("request would pass the memory limit".into()));
             }
             Room::Never => {
-                let ceiling = ledger.ceiling;
+                let (idle, ceiling) = (ledger.floor, ledger.ceiling);
                 if log_debounced(&REFUSAL_LOGGED, REFUSAL_LOG_INTERVAL_MS) {
                     tracing::warn!(
                         bytes,
-                        used,
+                        idle,
                         ceiling,
                         "Request refused: past the pod's memory"
                     );
                 }
                 return Err(Error::Validation(format!(
-                    "request would take {bytes} bytes of memory, more than the receiver has left, \
+                    "request would take {bytes} bytes of memory, more than the receiver can hold, \
                      send smaller batches"
                 )));
             }
@@ -453,7 +460,7 @@ mod tests {
     /// What decides between taking a request, a retry and a refusal for good.
     /// Each row: used, reserved, still converting and asked for, whether memory
     /// was freed just now, and the answer in a limit of 1000 and a ceiling of
-    /// 1100, with 100 held idle.
+    /// 1100, with 100 held idle and never less than 90.
     #[tokio::test]
     async fn room_counts_freed_memory_and_a_converting_request() {
         for (used, reserved, converting, bytes, freed, room) in [
@@ -474,7 +481,11 @@ mod tests {
             (400, 0, 0, 700, true, Room::Later),
             // Alone, up to the ceiling and past it.
             (400, 0, 0, 700, false, Room::Yes),
-            (400, 0, 0, 701, false, Room::Never),
+            (400, 0, 0, 701, false, Room::Later),
+            // Alone, the most an idle receiver could take, and one more.
+            (400, 0, 0, 1010, false, Room::Later),
+            (400, 0, 0, 1011, false, Room::Never),
+            (400, 0, 0, 1011, true, Room::Later),
             // Past the limit beside a connection's buffer.
             (400, 1, 0, 700, false, Room::Later),
             (400, 1, 0, 701, false, Room::Later),
@@ -482,6 +493,7 @@ mod tests {
             let now = Instant::now();
             let ledger = Ledger {
                 idle: 100,
+                floor: 90,
                 converting,
                 freed: if freed { now } else { now - SETTLE },
                 ceiling: 1100,
@@ -492,7 +504,7 @@ mod tests {
                 "{bytes} beside {used} used, {reserved} reserved, {converting} converting"
             );
         }
-        assert_eq!(Ledger::new().room(400, 0, 700, 0), Room::Yes, "no limit");
+        assert_eq!(Ledger::new(0).room(400, 0, 700, 0), Room::Yes, "no limit");
     }
 
     /// A request counts as converting until its reservation shrinks or drops.
@@ -514,24 +526,68 @@ mod tests {
     }
 
     /// A request alone that is larger than what's left waits while freed memory
-    /// may still be handed back, then gets an answer it doesn't have to retry.
+    /// may still be handed back, then is taken up to the ceiling. Past that it's
+    /// refused for good only where an idle receiver couldn't take it either.
     #[tokio::test(start_paused = true)]
     async fn a_request_alone_does_not_wait_for_ever() {
-        let (_usage, source) = Usage::of(700);
+        let (usage, source) = Usage::of(200);
         let state = pipeline_reading(source, 1000, 0).await;
         state.ledger.lock().ceiling = 1100;
 
-        tokio::time::advance(SETTLE).await;
         drop(state.reserve(100).unwrap());
+        usage.set(700);
         let refused = state.reserve(400).err().unwrap();
         assert!(refused.is_retryable(), "memory was freed just now");
         tokio::time::advance(SETTLE).await;
-        let refused = state.reserve(401).err().unwrap();
-        assert!(!refused.is_retryable(), "{refused}");
+        for (bytes, retryable) in [(401, true), (900, true), (901, false)] {
+            let refused = state.reserve(bytes).err().unwrap();
+            assert_eq!(refused.is_retryable(), retryable, "{bytes}: {refused}");
+        }
         let alone = state.reserve(400).unwrap();
         let refused = state.reserve(400).err().unwrap();
         assert!(refused.is_retryable(), "another is under way");
         drop(alone);
+    }
+
+    /// Bodies still arriving are in the kernel's figure with nothing reserved
+    /// for them, and go as they finish. The first request beside them is told to
+    /// retry, and only one an empty receiver couldn't hold is refused for good.
+    #[tokio::test(start_paused = true)]
+    async fn memory_nobody_reserved_never_refuses_for_good() {
+        let (usage, source) = Usage::of(100);
+        let state = pipeline_reading(source, 1000, 0).await;
+        state.ledger.lock().ceiling = 1100;
+        tokio::time::advance(SETTLE).await;
+
+        usage.set(900);
+        for (bytes, retryable) in [(400, true), (1000, true), (1001, false)] {
+            let refused = state.reserve(bytes).err().unwrap();
+            assert_eq!(refused.is_retryable(), retryable, "{bytes}: {refused}");
+        }
+        usage.set(100);
+        drop(state.reserve(400).unwrap());
+    }
+
+    /// A gRPC call the sender gives up on gives back what it reserved.
+    #[tokio::test]
+    async fn a_cancelled_grpc_call_gives_its_reservation_back() {
+        let state = Arc::new(pipeline(1000, 0).await);
+        let layer = ReserveLayer::new(Arc::clone(&state), Arc::new(Metrics::default()), "otlp");
+        let service = tower::service_fn(|bytes: usize| async move {
+            hold_here(bytes)?;
+            std::future::pending::<std::result::Result<(), Status>>().await
+        });
+        let mut call = Box::pin(tower::Service::call(
+            &mut tower::Layer::layer(&layer, service),
+            500,
+        ));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(call.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(state.memory_guard().reserved_bytes(), 500);
+
+        drop(call);
+        assert_eq!(state.memory_guard().reserved_bytes(), 0);
+        assert_eq!(state.ledger.lock().converting, 0);
     }
 
     /// A record that notes what is reserved as it's freed.
@@ -573,9 +629,11 @@ mod tests {
     /// A gRPC sender is told to retry only where a retry can be taken.
     #[tokio::test(start_paused = true)]
     async fn a_grpc_refusal_says_whether_to_retry() {
-        let (_usage, source) = Usage::of(700);
+        let (usage, source) = Usage::of(200);
         let state = Arc::new(pipeline_reading(source, 1000, 0).await);
         state.ledger.lock().ceiling = 1100;
+        drop(state.reserve(100).unwrap());
+        usage.set(700);
         let here = Here {
             pipeline: Arc::clone(&state),
             metrics: Arc::new(Metrics::default()),
@@ -585,13 +643,14 @@ mod tests {
 
         let answers = HERE
             .scope(here, async {
-                let early = hold_here(401);
+                let early = hold_here(400);
                 tokio::time::advance(SETTLE).await;
-                [early, hold_here(401), hold_here(400)].map(|answer| answer.err().map(|e| e.code()))
+                [early, hold_here(401), hold_here(901), hold_here(400)]
+                    .map(|answer| answer.err().map(|e| e.code()))
             })
             .await;
         let (retry, never) = (tonic::Code::Unavailable, tonic::Code::InvalidArgument);
-        assert_eq!(answers, [Some(retry), Some(never), None]);
+        assert_eq!(answers, [Some(retry), Some(retry), Some(never), None]);
     }
 
     /// Memory in use leaves an idle receiver no room until it's handed back,
