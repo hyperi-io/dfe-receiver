@@ -369,10 +369,13 @@ mod tests {
     use axum::http::StatusCode;
     use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
     use tonic::Code;
+    use tonic::codec::Codec;
     use tower::{Layer, Service};
 
     use super::*;
     use crate::pipeline::reserve::tests::pipeline;
+    use crate::server::budget::{BudgetCodec, Budgeted, admit};
+    use crate::server::grpc::pb::vector::PushEventsRequest as Push;
 
     const KB: usize = 1024;
 
@@ -593,6 +596,52 @@ mod tests {
 
         drop(call);
         assert_eq!(pipeline.memory_guard().reserved_bytes(), 0);
+    }
+
+    /// A body large enough to count is held at its estimate before the parse,
+    /// and one past the cap is refused for good.
+    #[tokio::test]
+    async fn a_body_is_held_at_its_estimate_before_the_parse() {
+        let pipeline = Arc::new(pipeline(MB as u64, 0).await);
+        let reserved = || pipeline.memory_guard().reserved_bytes();
+        let body = [b'x'; UNCOUNTED + 1];
+        let ((), held) = http(&pipeline).run(|| {
+            hold_parsed(&body[1..], "body", |_| usize::MAX).unwrap();
+            assert_eq!(reserved(), 0, "a small body is not estimated");
+            hold_parsed(&body, "body", |_| 300 * KB).unwrap();
+            assert_eq!(reserved(), 300 * KB as u64);
+            let refused = hold_parsed(&body, "body", |_| MB).unwrap_err();
+            assert!(!refused.is_retryable(), "{refused}");
+        });
+        assert_eq!(reserved(), 300 * KB as u64);
+        drop(held);
+    }
+
+    /// A gRPC message is held at its estimate before it is decoded.
+    #[tokio::test]
+    async fn a_message_is_held_at_its_estimate_before_the_decode() {
+        let pipeline = Arc::new(pipeline(64 << 20, 0).await);
+        let events = 1000;
+        // Each event is field 1 and empty.
+        let message = [0x0a, 0].repeat(events);
+        let estimate = admit(&message, Push::shape(), Push::WHAT, DEFAULT_CAP).unwrap();
+        assert!(estimate > SMALL, "{estimate} is not counted");
+        let mut wire = vec![0];
+        wire.extend(u32::try_from(message.len()).unwrap().to_be_bytes());
+        wire.extend(message);
+
+        let layer = ReserveLayer::grpc(Arc::clone(&pipeline), Arc::default(), "grpc", 4 * MB);
+        let mut service = layer.layer(tower::service_fn(|request: Request<_>| async {
+            let body: ChargedBody<Frames> = request.into_body();
+            let decoder = BudgetCodec::<Push, Push>::default().decoder();
+            let mut stream = tonic::Streaming::new_request(decoder, body, None, None);
+            let push = stream.message().await?.unwrap();
+            let reserved = pipeline.memory_guard().reserved_bytes();
+            Ok::<_, Status>((push.events.len(), reserved))
+        }));
+        let body = Frames(VecDeque::from([Bytes::from(wire)]));
+        let read = service.call(Request::new(body)).await.unwrap();
+        assert_eq!(read, (events, estimate as u64));
     }
 
     /// Outside a request there is a cap and nothing to charge, and inside one

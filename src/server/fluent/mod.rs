@@ -538,6 +538,22 @@ mod tests {
         wire
     }
 
+    /// A message with no room for its decoded values is refused before they
+    /// are made.
+    #[tokio::test]
+    async fn a_message_is_held_at_its_decoded_size_before_the_decode() {
+        let pipeline = Arc::new(pipeline(4 << 20, 0).await);
+        let reserve = ReserveLayer::new(Arc::clone(&pipeline), Arc::default(), TRANSPORT);
+        let message = forward(1000);
+        let tally = Tally::of(&message);
+        let _other = pipeline.reserve((4 << 20) - tally.decoded + 1).unwrap();
+        let (read, _) = reserve.run(|| read_message(&message, Some(&tally), 0, 1 << 20));
+        let Read::Message(None, Err(Refused::NoRoom(bytes))) = read else {
+            panic!("read with no room");
+        };
+        assert_eq!(bytes, tally.decoded);
+    }
+
     /// Two messages with no room wait for it holding nothing, so either could
     /// be read. Each is read once there is room, holding what it takes, and one
     /// that never gets it gives up.
