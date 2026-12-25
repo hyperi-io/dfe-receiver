@@ -26,10 +26,11 @@ docker compose -f docker-compose.test.yaml down -v
 |---|---|---|
 | Kafka | `apache/kafka` | 9092 PLAINTEXT |
 | OpenBao | `openbao/openbao` | 8200, dev server |
+| ClickHouse | `clickhouse/clickhouse-server` | 8123, open to the default user |
 
-The Kafka pin is scalo's `transport::kafka::test_support::KAFKA_IMAGE`. The OpenBao pin is `OPENBAO_IMAGE` in `tests/common/mod.rs`.
+The Kafka pin is scalo's `transport::kafka::test_support::KAFKA_IMAGE`. The OpenBao and ClickHouse pins are `OPENBAO_IMAGE` and `CLICKHOUSE_IMAGE` in `tests/common/mod.rs`.
 
-Both come from scalo's `test_support::shared_service`, through `shared_kafka` and `shared_openbao` in `tests/common/mod.rs`:
+Each comes from scalo's `test_support::shared_service`, through `shared_kafka`, `shared_openbao` and `shared_clickhouse` in `tests/common/mod.rs`:
 
 - The first test process to ask starts the container, called `dfe-receiver-test-integration-<service>-r<run>`, and every other process joins it by that name.
 - The starter runs a watcher that removes the container once the nextest process exits, on a pass, a failure or Ctrl-C. Each start and removal is logged to `shared-services-<run>.log` under the target's `tmp/`.

@@ -44,7 +44,7 @@ A record the pipeline could not take -- memory pressure, a full queue, a destina
 
 No answer reveals the receiver's internals: a refused record is told why when the record itself is at fault. Every other cause is logged and answered with the protocol's generic wording.
 
-"Counted dropped" is `receiver_records_dropped_total{transport,reason}`: a record gone with no way to tell its sender, `reason` one of `unavailable`, `rejected`, `shutdown` (a held record dropped at shutdown), `oversize` or `kernel`. The flow listeners count their drops in `transport_drops_total`.
+"Counted dropped" is `receiver_records_dropped_total{transport,reason}`: a record gone with no way to tell its sender, `reason` one of `unavailable`, `rejected`, `shutdown` (a held record dropped at shutdown), `oversize`, `kernel`, `queue_full` or `incomplete`. The flow listeners count their drops in `transport_drops_total`.
 
 With acknowledgements on (the default), each answer above is given once the destinations confirmed the records, and with them off, once the record is in the receiver's buffer. See [delivery.md](delivery.md).
 

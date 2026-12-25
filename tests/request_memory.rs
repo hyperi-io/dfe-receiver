@@ -626,6 +626,11 @@ fn cases(name: &str, case: impl Fn(u64) -> Option<f64>) {
         held.len(),
         &over[..over.len().min(8)]
     );
+    assert!(
+        held.len() * 2 >= cases as usize,
+        "{name}: {} of {cases} admitted, too few to say anything",
+        held.len()
+    );
     println!(
         "{name}: {} of {cases} requests admitted, closest {:.3?}",
         held.len(),

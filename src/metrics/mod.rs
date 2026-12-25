@@ -768,7 +768,8 @@ impl Metrics {
     }
 
     /// Record a connection `transport` closed for a connection limit:
-    /// `over_limit`, `no_first_byte`, `frame_timeout` or `idle`.
+    /// `over_limit`, `no_first_byte`, `frame_timeout`, `write_timeout` or
+    /// `idle`.
     #[inline]
     pub fn inc_connection_closed(&self, transport: &str, reason: &'static str) {
         metrics::counter!(
@@ -1097,7 +1098,7 @@ const RECEIVER_SERIES: &[SeriesSpec] = &[
         "receiver_records_dropped_total",
         MetricType::Counter,
         &["transport", "reason"],
-        "Records dropped with no way to tell the sender, by transport and reason: unavailable, rejected, shutdown, oversize, kernel",
+        "Records dropped with no way to tell the sender, by transport and reason: unavailable, rejected, shutdown, oversize, kernel, queue_full, incomplete",
     ),
     (
         "receiver_prometheus_rw_unrecorded_total",
@@ -1163,7 +1164,7 @@ const RECEIVER_SERIES: &[SeriesSpec] = &[
         "receiver_connections_closed_total",
         MetricType::Counter,
         &["transport", "reason"],
-        "Connections closed for a connection limit (server.connections), by transport and reason: over_limit, no_first_byte, frame_timeout, idle",
+        "Connections closed for a connection limit (server.connections), by transport and reason: over_limit, no_first_byte, frame_timeout, write_timeout, idle",
     ),
     (
         "receiver_header_replaced_total",

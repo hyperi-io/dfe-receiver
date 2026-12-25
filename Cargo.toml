@@ -13,7 +13,7 @@ edition = "2024"
 rust-version = "1.100"
 description = "The front door of a DFE deployment: takes events in the protocols agents already speak and hands them on as JSON."
 repository = "https://github.com/hyperi-io/dfe-receiver"
-exclude = [".github/", "docs/", "reference/", "scripts/", "benches/"]
+exclude = [".github/", "docs/", "scripts/", "benches/"]
 license = "LicenseRef-BUSL-1.1-HyperI"
 
 [lib]
@@ -23,7 +23,7 @@ doctest = false
 
 [dependencies]
 # The floor moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.14.84, <3", features = [
+scalo = { version = ">=2.14.86, <3", features = [
     "config",
     "config-reload",
     "config-schema",
@@ -164,7 +164,6 @@ tonic-prost-build = "0.14.11"
 criterion = { version = "0.8.2", features = ["html_reports"] }
 tempfile = "3.27.0"
 proptest = "1.12.0"
-tokio-test = "0.4.6"
 reqwest = { version = "0.13.5", features = ["json"] }
 dotenvy = "0.15.7"
 # The TLS client the listener tests handshake with.
@@ -180,11 +179,13 @@ pcap-file = ">=3.0.0, <4"
 # The netflow tests build netgauze's chrono timestamps.
 chrono = "0.4.46"
 sha2 = ">=0.11.3, <0.12"
-# Allocation counts for benches/syslog_allocs.rs only.
+# The paused clock the timing tests run on, which `full` leaves out.
+tokio = { version = "1.54.2", features = ["test-util"] }
+# Allocation counts for benches/syslog_allocs.rs and tests/request_memory.rs.
 allocation-counter = "0.8.1"
 
 # Test support: contract e2e helpers, the Vector-compat gRPC client and the shared Kafka broker.
-scalo = { version = ">=2.14.84, <3", features = [
+scalo = { version = ">=2.14.86, <3", features = [
     "deployment-test-support",
     "transport-grpc-vector-compat",
     "transport-kafka-test-support",
