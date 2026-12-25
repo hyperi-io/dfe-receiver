@@ -19,6 +19,7 @@ How dfe-receiver is built, hardened and tuned, and how to point a caller at it.
 - [dfe-receiver metrics](metrics.md)
 - [Keeping failure logs bounded](log-spamming.md)
 - [Performance Optimisation Guide](performance.md)
+- [Resources](resources.md) -- the pod's requests and limits, what fits in them, and what a sender sees past that
 - [Sidecar Transport Pattern](sidecar-transports.md)
 - [Testing](testing.md) -- the core and full tiers, and the containers a run shares
 - [config-schema.yaml](config-schema.yaml) -- the configuration as a JSON Schema (YAML)
