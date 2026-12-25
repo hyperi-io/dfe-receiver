@@ -47,6 +47,7 @@ use crate::server::auth::{AuthState, grpc_auth_interceptor, principal_or_listene
 use crate::server::charged::{ReserveLayer, take_here};
 use crate::server::drain::{Cut, Cutter, drain_or_cut};
 use crate::server::http::{Accept, Admitted, ConnectionLimits, create_auth_state};
+use crate::server::listen::listen;
 use crate::server::tls::{Handshake, grpc_options, handshake, load_server_tls};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::Ingest;
@@ -653,9 +654,8 @@ async fn serve(
 
     // Bound here rather than inside tonic, which keeps the address it took to itself.
     // serve_with_incoming_shutdown drops the builder's TCP settings, so they go on the TcpIncoming.
-    let incoming = TcpIncoming::bind(addr)
-        .map_err(|e| Error::Server(format!("gRPC server error: {e}")))?
-        .with_nodelay(Some(true));
+    let listener = listen(addr).map_err(|e| Error::Server(format!("gRPC server error: {e}")))?;
+    let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
     let _serving = bound.publish(&incoming.local_addr());
 
     info!(addr = %addr, tls = tls.is_some(), "gRPC server listening");

@@ -50,6 +50,7 @@ use crate::server::grpc::{
     count_oversize, count_unsupported_encoding, plain_connections, tls_connections,
 };
 use crate::server::http::{Accept, create_auth_state};
+use crate::server::listen::listen;
 use crate::server::tls::{Handshake, grpc_options, load_server_tls};
 use crate::server::traits::{BoundAddr, Listeners, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
@@ -436,9 +437,9 @@ async fn run_grpc_server(
 
     // Bound here rather than inside tonic, which keeps the address it took to itself.
     // serve_with_incoming_shutdown drops the builder's TCP settings, so they go on the TcpIncoming.
-    let incoming = TcpIncoming::bind(addr)
-        .map_err(|e| Error::Server(format!("OTLP gRPC server error: {e}")))?
-        .with_nodelay(Some(true));
+    let listener =
+        listen(addr).map_err(|e| Error::Server(format!("OTLP gRPC server error: {e}")))?;
+    let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
     let _serving = bound.publish(&incoming.local_addr());
 
     info!(addr = %addr, mode = ?mode, tls = tls.is_some(), "OTLP gRPC server listening");
@@ -493,7 +494,6 @@ async fn run_http_server(
     use axum::http::HeaderMap;
     use axum::routing::post;
     use axum::{Extension, Router};
-    use tokio::net::TcpListener;
 
     let addr: SocketAddr = config
         .http_bind_address
@@ -611,9 +611,8 @@ async fn run_http_server(
     );
     let app = crate::server::http::apply_server_limits(app, &server, metrics.clone(), TRANSPORT)?;
 
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|e| Error::Server(format!("failed to bind OTLP HTTP: {e}")))?;
+    let listener =
+        listen(addr).map_err(|e| Error::Server(format!("failed to bind OTLP HTTP: {e}")))?;
 
     // The same `tls:` block the gRPC endpoint uses.
     let tls = load_server_tls(

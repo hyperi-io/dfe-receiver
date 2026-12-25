@@ -36,6 +36,19 @@ The first two rows are 15 runs of logs, traces and metrics, the last is 5 runs o
 
 The kernel kills a pod on the charged figure ([memory.max](https://docs.kernel.org/admin-guide/cgroup-v2.html)). The pass mark is 480 MiB charged and under 512 MiB resident. Resident also has the mapped binary, about 35 MiB. The kernel charges the pod for the part of it the pod read first, 16 to 29 MiB in three runs, and can drop those pages before it kills.
 
+## What a connection takes
+
+The kernel charges the pod for bytes a connection has received and the receiver hasn't read. The memory guard can't refuse those. So the HTTP, gRPC, Fluent Forward, Lumberjack and GELF listeners fix each connection's receive buffer at 128 KiB, which the kernel counts as up to 256 KiB. The default limit leaves 77 MiB above the guard, enough for about 300 connections with full buffers. A pod that takes more at once needs a higher limit.
+
+The buffer also bounds how fast one connection goes over a long link. These are 10 MB bodies to `/ingest` on one connection, the median of 3 runs:
+
+| Round trip | 128 KiB buffer | Kernel's own sizing |
+|---|---|---|
+| Loopback | 248 MB/s | 255 MB/s |
+| 50 ms | 3.1 MB/s | 50 MB/s |
+
+A sender a long way off needs several connections.
+
 ## What a sender sees past that
 
 - No room yet: 503 with `Retry-After`, or `UNAVAILABLE` on gRPC. The sender keeps the batch and sends it again.

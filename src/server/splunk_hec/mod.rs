@@ -31,7 +31,6 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use scalo::tls::ServerTlsOptions;
 use serde::Serialize;
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -45,6 +44,7 @@ use crate::server::charged::{count_refusal, hold_parsed, take_here};
 use crate::server::content_encoding::{self, EncodingError, Unread};
 use crate::server::estimate;
 use crate::server::http::{Accept, create_auth_state};
+use crate::server::listen::listen;
 use crate::server::tls::{Handshake, load_server_tls};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
@@ -363,9 +363,7 @@ async fn run_hec_server(
         .parse()
         .map_err(|e| Error::Config(format!("invalid HEC bind address: {e}")))?;
 
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|e| Error::Server(format!("HEC failed to bind: {e}")))?;
+    let listener = listen(addr).map_err(|e| Error::Server(format!("HEC failed to bind: {e}")))?;
 
     let tls = load_server_tls(
         &config.tls,

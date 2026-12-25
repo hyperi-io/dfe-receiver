@@ -23,7 +23,6 @@ use bytes::{Bytes, BytesMut};
 use scalo::grippo::framing::{StreamConfig, StreamSplit};
 use scalo::tls::{ServerTls, ServerTlsOptions};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
 use tokio_util::codec::{Decoder, FramedRead};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -38,6 +37,7 @@ use crate::server::frame_scan::FrameScan;
 use crate::server::hold::hold_until_settled;
 use crate::server::http::{Accept, ConnectionLimits};
 use crate::server::ip_filter::IpFilter;
+use crate::server::listen::listen;
 use crate::server::tls::handshake;
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
@@ -189,8 +189,7 @@ async fn run_tcp(
     bound: BoundAddr,
     quiet: Quiet,
 ) -> Result<()> {
-    let listener = TcpListener::bind(bind_addr)
-        .await
+    let listener = listen(bind_addr)
         .map_err(|e| Error::Server(format!("failed to bind GELF TCP listener: {e}")))?;
     let _serving = bound.publish(&listener.local_addr());
 

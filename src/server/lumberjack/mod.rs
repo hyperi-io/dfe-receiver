@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use scalo::tls::ServerTlsOptions;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -36,6 +35,7 @@ use crate::pipeline::{Acks, PipelineState, Reservation, growing};
 use crate::server::drain::Connections;
 use crate::server::frame_clock::{Clocked, Quiet, keep_alive};
 use crate::server::http::Accept;
+use crate::server::listen::listen;
 use crate::server::tls::handshake;
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
@@ -406,8 +406,7 @@ impl ProtocolHandler for LumberjackHandler {
             .parse()
             .map_err(|e| Error::Config(format!("invalid Lumberjack bind address: {e}")))?;
 
-        let listener = TcpListener::bind(addr)
-            .await
+        let listener = listen(addr)
             .map_err(|e| Error::Server(format!("failed to bind Lumberjack listener: {e}")))?;
 
         // A Lumberjack frame carries no credential, so the IP filter and the

@@ -40,7 +40,6 @@ use axum::routing::post;
 use axum::{Json, Router};
 use rustc_hash::FxHashMap;
 use scalo::tls::ServerTlsOptions;
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -52,6 +51,7 @@ use crate::server::auth::record_auth_failure;
 use crate::server::charged::{count_refusal, hold_parsed, take_here};
 use crate::server::estimate;
 use crate::server::http::{Accept, apply_request_limits, split_json_array};
+use crate::server::listen::listen;
 use crate::server::tls::load_server_tls;
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
@@ -328,9 +328,8 @@ async fn run_webhook_server(
     let addr: SocketAddr = bind_address
         .parse()
         .map_err(|e| Error::Config(format!("invalid webhook bind address: {e}")))?;
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|e| Error::Server(format!("webhook failed to bind: {e}")))?;
+    let listener =
+        listen(addr).map_err(|e| Error::Server(format!("webhook failed to bind: {e}")))?;
 
     let accept = Accept::new(&config.server, metrics, TRANSPORT);
 

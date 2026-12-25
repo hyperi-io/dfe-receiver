@@ -63,6 +63,7 @@ use crate::server::drain::Connections;
 use crate::server::estimate;
 use crate::server::frame_clock::Clocked;
 use crate::server::ip_filter::IpFilter;
+use crate::server::listen::listen;
 use crate::server::rows::exact;
 use crate::server::tls::{Handshake, handshake, load_server_tls};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
@@ -439,9 +440,7 @@ async fn serve(
         .parse()
         .map_err(|e| Error::Config(format!("invalid bind address: {e}")))?;
 
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|e| Error::Server(format!("failed to bind: {e}")))?;
+    let listener = listen(addr).map_err(|e| Error::Server(format!("failed to bind: {e}")))?;
     let _serving = bound.publish(&listener.local_addr());
 
     let accept = Accept {
