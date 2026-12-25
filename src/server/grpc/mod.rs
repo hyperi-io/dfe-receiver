@@ -153,7 +153,7 @@ impl Vector for VectorService {
         drop(req);
         let mut outcome = self
             .pipeline
-            .process_reserved(&jsons, &self.acks, deadline, &ingest, take_here())
+            .process_reserved(jsons, &self.acks, deadline, &ingest, take_here())
             .await;
         outcome.rejected += refused.rejected;
         outcome.first_rejection = outcome.first_rejection.or(refused.first_rejection);

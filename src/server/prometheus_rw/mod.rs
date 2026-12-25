@@ -350,6 +350,9 @@ async fn write_handler(
     let reserved = state.pipeline.reserve(estimate).map_err(|e| {
         debug!(error = %e, "Remote Write request refused");
         state.metrics.inc_requests_error("prometheus_rw");
+        if !e.is_retryable() {
+            return RwError::bad_request(&e.to_string());
+        }
         state.metrics.record_backpressure();
         RwError::service_unavailable(OVERLOADED)
     })?;
@@ -391,12 +394,13 @@ async fn write_handler(
     // Remote Write senders MUST retry a 5xx and MUST NOT retry a 4xx other
     // than 429, so a sample the pipeline could not take answers 503 and one it
     // refused for good answers 400.
+    let samples = events.len();
     let outcome = state
         .pipeline
-        .process_reserved(&events, &state.acks, None, &ingest, Some(reserved))
+        .process_reserved(events, &state.acks, None, &ingest, Some(reserved))
         .await;
     if let Some(e) = outcome.unavailable {
-        debug!(samples = events.len(), accepted = outcome.accepted, error = %e, "Remote Write request not fully taken");
+        debug!(samples, accepted = outcome.accepted, error = %e, "Remote Write request not fully taken");
         state.metrics.inc_requests_error("prometheus_rw");
         state.metrics.record_backpressure();
         return Err(RwError::service_unavailable(OVERLOADED));

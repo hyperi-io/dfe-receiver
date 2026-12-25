@@ -661,9 +661,8 @@ pub struct PipelineState {
     memory_guard: Arc<MemoryGuard>,
     /// Most memory one request may take, zero for the guard's own bound.
     max_request_memory: usize,
-    /// Memory in use besides what requests under way reserved, locked while a
-    /// reservation is decided so that one is decided at a time.
-    idle_usage: Mutex<u64>,
+    /// Locked while a reservation is decided, so that one is decided at a time.
+    ledger: Arc<Mutex<reserve::Ledger>>,
     /// Self-regulation pressure latch from the runtime governor.
     ///
     /// `Some` when self-regulation is enabled (the default): the originator
@@ -861,7 +860,7 @@ impl PipelineState {
             file_sink,
             memory_guard,
             max_request_memory: config.server.max_request_memory,
-            idle_usage: Mutex::new(0),
+            ledger: Arc::new(Mutex::new(reserve::Ledger::new())),
             pressure,
             dlq,
             rejects,
@@ -1120,21 +1119,26 @@ impl PipelineState {
     /// lease of its own.
     pub async fn process_reserved(
         &self,
-        payloads: &[Bytes],
+        payloads: Vec<Bytes>,
         acks: &Acks,
         sender_deadline: Option<Duration>,
         ingest: &Ingest,
-        reserved: Option<Reservation>,
+        mut reserved: Option<Reservation>,
     ) -> BatchOutcome {
-        self.run(
-            payloads,
-            Target::Routed,
-            ingest,
-            Some((acks, sender_deadline)),
-            Offer::First,
-            reserved,
-        )
-        .await
+        let outcome = self
+            .run(
+                &payloads,
+                Target::Routed,
+                ingest,
+                Some((acks, sender_deadline)),
+                Offer::First,
+                reserved.as_mut(),
+            )
+            .await;
+        // The records go before the memory reserved for them is given back.
+        drop(payloads);
+        drop(reserved);
+        outcome
     }
 
     /// [`process_batch_acked`](Self::process_batch_acked) with no sender
@@ -1191,7 +1195,7 @@ impl PipelineState {
         ingest: &Ingest,
         hold: Option<(&Acks, Option<Duration>)>,
         offer: Offer,
-        reserved: Option<Reservation>,
+        reserved: Option<&mut Reservation>,
     ) -> BatchOutcome {
         if matches!(offer, Offer::First) {
             self.count_received(payloads.len());
@@ -1227,7 +1231,7 @@ impl PipelineState {
         target: Target<'_>,
         ingest: &Ingest,
         hold: Option<(&Acks, Option<Duration>)>,
-        mut reserved: Option<Reservation>,
+        reserved: Option<&mut Reservation>,
     ) -> BatchOutcome {
         let mut outcome = BatchOutcome::default();
         if payloads.is_empty() {
@@ -1236,7 +1240,7 @@ impl PipelineState {
         let total_bytes: u64 = payloads.iter().map(|p| p.len() as u64).sum();
         // One lease for the whole batch, held until its answer. A reservation
         // was already weighed against the limit, and shrinks to what is left.
-        let _lease = match &mut reserved {
+        let _lease = match reserved {
             Some(reserved) => {
                 let copies = total_bytes.saturating_mul(SEND_COPIES as u64);
                 reserved.keep(usize::try_from(copies).unwrap_or(usize::MAX));

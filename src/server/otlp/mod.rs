@@ -162,11 +162,12 @@ impl OtlpService {
         let total_bytes: u64 = payloads.iter().map(|p| p.len() as u64).sum();
         self.metrics.add_bytes_received("otlp", total_bytes);
 
+        let records = payloads.len();
         let outcome = self
             .pipeline
-            .process_reserved(&payloads, &self.acks, deadline, ingest, take_here())
+            .process_reserved(payloads, &self.acks, deadline, ingest, take_here())
             .await;
-        let settled = settle(&self.metrics, payloads.len(), outcome);
+        let settled = settle(&self.metrics, records, outcome);
         match settled {
             Settled::Taken(rejected) => Ok(rejected),
             Settled::Unavailable => Err(Status::unavailable(OVERLOADED)),
@@ -673,11 +674,12 @@ where
     drop(request);
 
     let ingest = sender(export.principal.as_ref());
+    let records = payloads.len();
     let outcome = state
         .pipeline
-        .process_reserved(&payloads, &state.acks, None, &ingest, Some(reserved))
+        .process_reserved(payloads, &state.acks, None, &ingest, Some(reserved))
         .await;
-    Ok(match settle(metrics, payloads.len(), outcome) {
+    Ok(match settle(metrics, records, outcome) {
         Settled::Unavailable => unavailable_response(OVERLOADED),
         Settled::AllRejected(message) => (StatusCode::BAD_REQUEST, message).into_response(),
         Settled::Taken(rejected) => (
@@ -720,9 +722,11 @@ fn decode_otlp_request<T: prost::Message + Default + Budgeted>(
         Error::from(e)
     })?;
     let estimate = budget::admit::<T>(&body, state.pipeline.request_cap())?;
-    let reserved = state.pipeline.reserve(estimate).inspect_err(|_| {
+    let reserved = state.pipeline.reserve(estimate).inspect_err(|e| {
         metrics.inc_requests_error(TRANSPORT);
-        metrics.record_backpressure();
+        if e.is_retryable() {
+            metrics.record_backpressure();
+        }
     })?;
     let request = <T as prost::Message>::decode(&*body)
         .map_err(|e| Error::Validation(format!("OTLP protobuf decode failed: {e}")))?;
