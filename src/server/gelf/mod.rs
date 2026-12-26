@@ -113,7 +113,9 @@ async fn room(
         return Some(Ok(pipeline.reservation()));
     }
     match estimate::admit(estimate::gelf(raw), "GELF message", pipeline.request_cap()) {
-        Ok(bytes) => reserve_when_free(pipeline, raw.len(), bytes, metrics, shutdown).await,
+        Ok(bytes) => {
+            reserve_when_free(pipeline, raw.len(), bytes, metrics, TRANSPORT, shutdown).await
+        }
         Err(e) => Some(Err(e)),
     }
 }
@@ -206,10 +208,14 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
-    let oversize = framed.decoder_mut().get_mut().take_discarded();
-    metrics.add_records_dropped(TRANSPORT, DropReason::Oversize, oversize);
+    // Only a shutdown leaves whole messages behind the one in hand.
+    let mut left = std::mem::take(framed.read_buffer_mut());
+    let decoder = framed.decoder_mut().get_mut();
+    let whole = std::iter::from_fn(|| decoder.decode(&mut left).ok().flatten()).count();
+    metrics.add_records_dropped(TRANSPORT, DropReason::Shutdown, whole as u64);
+    metrics.add_records_dropped(TRANSPORT, DropReason::Oversize, decoder.take_discarded());
     // A message its connection ended before delimiting.
-    let cut = !framed.read_buffer().is_empty() && !framed.decoder().get_ref().mid_frame();
+    let cut = !left.is_empty() && !decoder.mid_frame();
     metrics.add_records_dropped(TRANSPORT, DropReason::Incomplete, u64::from(cut));
 }
 
@@ -404,6 +410,8 @@ impl ProtocolHandler for GelfHandler {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use tokio::io::AsyncWriteExt;
+
     use super::*;
     use crate::server::frame_clock::Framing;
     use crate::server::frame_scan::equivalence::{Read, chunks, read};
@@ -449,6 +457,42 @@ mod tests {
         let mut decoder = GelfFrameDecoder::new(1024);
         let mut buf = BytesMut::from(&b"partial data"[..]);
         assert!(decoder.decode(&mut buf).unwrap().is_none());
+    }
+
+    /// Messages in hand at shutdown are counted one by one: the one that waits
+    /// for room, the whole ones read with it and a part.
+    #[tokio::test]
+    async fn every_message_in_hand_at_shutdown_is_counted() {
+        let pipeline = crate::pipeline::reserve::tests::pipeline(4 << 20, 0).await;
+        let pipeline = Arc::new(pipeline);
+        let _other = pipeline.reserve(3 << 20).unwrap();
+        let mut sent = format!(r#"{{"short_message":"{}"}}"#, "x".repeat(250_000)).into_bytes();
+        let takes = estimate::gelf(&sent);
+        assert!((1 << 20..3 << 20).contains(&takes), "{takes}");
+        sent.extend_from_slice(b"\0{\"a\":1}\0{\"a\":2}\0{\"a\":");
+
+        let (metrics, shutdown) = (Arc::new(Metrics::default()), CancellationToken::new());
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        client.write_all(&sent).await.unwrap();
+        let limit = std::time::Duration::from_secs(30);
+        let connection = tokio::spawn(handle_tcp_connection(
+            Clocked::new(server, limit, Arc::clone(&metrics), TRANSPORT),
+            pipeline,
+            Arc::clone(&metrics),
+            shutdown.clone(),
+            "127.0.0.1:12201".parse().unwrap(),
+            1 << 20,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while metrics.get_requests_total() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        shutdown.cancel();
+        connection.await.unwrap();
+        assert_eq!(metrics.get_records_dropped(), 1 + 2 + 1);
     }
 
     fn read_new(max: usize, chunks: &[&[u8]]) -> Read {

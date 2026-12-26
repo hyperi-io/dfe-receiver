@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use scalo::logger::log_debounced;
-use scalo::memory::detect_memory_limit;
+use scalo::memory::{MemoryGuard, detect_memory_limit};
 use tokio::time::Instant;
 
 use super::{BufferLease, PipelineState};
@@ -36,8 +36,8 @@ pub(crate) const SMALL: usize = 64 * 1024;
 /// `.cargo/config.toml` builds the allocator with.
 const SETTLE: Duration = Duration::from_secs(2);
 
-/// How long a message waits for the ones beside it to be read before it can be
-/// given up.
+/// How long a message waits for memory to be given back before it can be given
+/// up.
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Kept free under the pod's limit for the receiver's own file pages, which the
@@ -176,28 +176,33 @@ impl Drop for Reservation {
 #[must_use]
 pub(crate) struct Waiting {
     ledger: Arc<Mutex<Ledger>>,
-    limit: u64,
+    guard: Arc<MemoryGuard>,
     bytes: u64,
     since: Instant,
+    /// The least the receiver has held since, less what is reserved and what
+    /// waits. The least, as memory freed shows for a while.
+    beside: u64,
+    shown: metrics::Gauge,
 }
 
 impl Waiting {
     /// Whether the message has to be given up: it has waited [`PATIENCE`], and
-    /// the `asked` bytes it needs can't fit beside the messages that wait too,
-    /// whatever else ends. One given up is no longer counted, so no more go
-    /// than have to.
+    /// the `asked` bytes it needs wouldn't fit with every request ended, beside
+    /// what connections hold and the messages that wait too. One given up is no
+    /// longer counted, so no more go than have to.
     pub(crate) fn give_up(&mut self, asked: usize) -> bool {
-        if self.since.elapsed() < PATIENCE || self.limit == 0 {
-            return false;
-        }
         let mut ledger = self.ledger.lock();
-        let others = ledger.waiting - self.bytes;
-        let least = ledger.floor.saturating_add(others);
-        if others == 0 || least.saturating_add(asked as u64) <= self.limit {
+        let counted = self.guard.reserved_bytes().saturating_add(ledger.waiting);
+        let beside = self.guard.current_bytes().saturating_sub(counted);
+        self.beside = self.beside.min(beside.max(ledger.floor));
+        let least = self
+            .beside
+            .saturating_add(ledger.waiting)
+            .saturating_add(asked as u64);
+        if self.since.elapsed() < PATIENCE || least <= ledger.ceiling {
             return false;
         }
-        ledger.waiting = others;
-        self.bytes = 0;
+        ledger.waiting -= std::mem::take(&mut self.bytes);
         true
     }
 }
@@ -205,6 +210,7 @@ impl Waiting {
 impl Drop for Waiting {
     fn drop(&mut self) {
         self.ledger.lock().waiting -= self.bytes;
+        self.shown.decrement(1.0);
     }
 }
 
@@ -255,15 +261,19 @@ impl PipelineState {
         }
     }
 
-    /// Count a message of `bytes` that waits for room to be read.
-    pub(crate) fn waiting(&self, bytes: usize) -> Waiting {
+    /// Count a message of `bytes` on `transport` that waits for room to be read.
+    pub(crate) fn waiting(&self, bytes: usize, transport: &'static str) -> Waiting {
         let bytes = bytes as u64;
         self.ledger.lock().waiting += bytes;
+        let shown = metrics::gauge!("receiver_messages_waiting", "transport" => transport);
+        shown.increment(1.0);
         Waiting {
             ledger: Arc::clone(&self.ledger),
-            limit: self.memory_guard.limit_bytes(),
+            guard: Arc::clone(&self.memory_guard),
             bytes,
             since: Instant::now(),
+            beside: u64::MAX,
+            shown,
         }
     }
 
@@ -580,26 +590,51 @@ pub(crate) mod tests {
         drop(alone);
     }
 
-    /// Messages that wait for ones that wait too are given up after a while, no
-    /// more of them than leaves room for the rest. One waiting alone never is.
+    /// Messages of 100 bytes that wait are given up after a while where they
+    /// couldn't fit with every request ended, and no more of them than leaves
+    /// room for the rest. Each row: what the receiver holds as they start to
+    /// wait and later, how much of that is reserved, what each message asks
+    /// for, and which are given up.
     #[tokio::test(start_paused = true)]
-    async fn waiting_messages_that_block_each_other_are_given_up() {
-        let state = pipeline(1000, 0).await;
-        let mut waiting: Vec<_> = (0..5).map(|_| state.waiting(200)).collect();
-        let mut give_up = |asked: usize| {
-            let given_up: Vec<bool> = waiting.iter_mut().map(|one| one.give_up(asked)).collect();
-            waiting.retain(|one| one.bytes > 0);
-            given_up
-        };
-        assert_eq!(give_up(600), [false; 5], "given up at once");
-        tokio::time::advance(PATIENCE).await;
-        assert_eq!(give_up(200), [false; 5], "each has room beside the rest");
-        assert_eq!(give_up(600), [true, true, false, false, false]);
-        assert_eq!(state.ledger.lock().waiting, 600);
-        assert_eq!(give_up(700), [true, false, false]);
-        assert_eq!(give_up(900), [true, false], "the last waits alone");
-        drop(waiting);
-        assert_eq!(state.ledger.lock().waiting, 0);
+    async fn waiting_messages_that_cannot_fit_are_given_up() {
+        let rows: [(u64, u64, usize, usize, &[bool]); 7] = [
+            // Alone, beside what connections hold.
+            (800, 800, 0, 300, &[false]),
+            (800, 800, 0, 301, &[true]),
+            // Once the other request ends, or what was in use is freed.
+            (800, 800, 500, 800, &[false]),
+            (800, 400, 0, 700, &[false]),
+            // Beside others that wait.
+            (900, 900, 0, 200, &[false, false]),
+            (900, 900, 0, 300, &[true, false]),
+            (900, 900, 0, 301, &[true, true]),
+        ];
+        for (at_first, later, reserved, asked, want) in rows {
+            let row = format!("{asked} asked with {at_first} then {later}, {reserved} reserved");
+            let (usage, source) = Usage::of(at_first);
+            let state = pipeline_reading(source, 1000, 0).await;
+            {
+                let mut ledger = state.ledger.lock();
+                (ledger.floor, ledger.ceiling) = (90, 1100);
+            }
+            let mut other = state.reservation();
+            state.memory_guard().add_bytes(reserved as u64);
+            other.lease.bytes = reserved as u64;
+            usage.set(at_first);
+
+            let mut waiting: Vec<_> = want.iter().map(|_| state.waiting(100, "gelf")).collect();
+            let mut give_up =
+                || -> Vec<bool> { waiting.iter_mut().map(|one| one.give_up(asked)).collect() };
+            assert_eq!(give_up(), vec![false; want.len()], "{row}: at once");
+            usage.set(later);
+            give_up();
+            // Memory taken since may go again.
+            usage.set(1000);
+            tokio::time::advance(PATIENCE).await;
+            assert_eq!(give_up(), want, "{row}");
+            drop(waiting);
+            assert_eq!(state.ledger.lock().waiting, 0);
+        }
     }
 
     /// Bodies still arriving are in the kernel's figure with nothing reserved

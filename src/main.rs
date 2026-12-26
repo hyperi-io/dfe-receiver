@@ -430,6 +430,7 @@ mod tests {
                 &["transport"],
             ),
             ("receiver_active_connections", Gauge, &["transport"]),
+            ("receiver_messages_waiting", Gauge, &["transport"]),
             ("receiver_auth_failures_total", Counter, &["reason"]),
             ("receiver_validation_failures_total", Counter, &["reason"]),
             ("receiver_request_timeouts_total", Counter, &["transport"]),

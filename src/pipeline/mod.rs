@@ -135,6 +135,10 @@ impl BufferLease {
     /// growth would pass the limit.
     pub(crate) fn resize(&mut self, bytes: usize) -> bool {
         let bytes = bytes as u64;
+        // Most frames leave a lease as it was, and the guard is shared.
+        if bytes == self.bytes {
+            return true;
+        }
         if bytes > self.bytes {
             let Some(more) = MemoryLease::try_acquire(&self.guard, bytes - self.bytes) else {
                 return false;

@@ -231,7 +231,7 @@ impl ReserveLayer {
 
     /// Count a message of `bytes` that waits for room to be read.
     pub(crate) fn waiting(&self, bytes: usize) -> Waiting {
-        self.0.pipeline.waiting(bytes)
+        self.0.pipeline.waiting(bytes, self.0.transport)
     }
 }
 

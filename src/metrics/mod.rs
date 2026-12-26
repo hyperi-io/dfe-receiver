@@ -1117,6 +1117,12 @@ const RECEIVER_SERIES: &[SeriesSpec] = &[
         "Currently active inbound connections",
     ),
     (
+        "receiver_messages_waiting",
+        MetricType::Gauge,
+        &["transport"],
+        "GELF and Fluent Forward messages read whole that wait for memory",
+    ),
+    (
         "receiver_auth_failures_total",
         MetricType::Counter,
         &["reason"],

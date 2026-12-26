@@ -113,7 +113,8 @@ impl Room {
     /// for is tried again, and reserves nothing between tries, so two
     /// connections can't block each other. A message with a `chunk` gives up
     /// once the wait runs out, because its sender keeps the chunk. One without
-    /// gives up only where too many wait beside it. `None` at shutdown.
+    /// gives up only where it couldn't fit with every request ended. `None` at
+    /// shutdown.
     async fn read(
         &self,
         message: &[u8],
@@ -195,9 +196,10 @@ async fn read_more<S: AsyncRead + Unpin>(
 /// pipeline has settled every record in it, and, with `acks` holding, every
 /// destination confirmed them. One it could not take gets no ack and the
 /// connection closes, which the Forward protocol's senders read as "resend the
-/// chunk". So does one that finds no room to decode once [`Room`] gives up. A
-/// message without `chunk` has no ack to withhold, so it is held, and the socket
-/// not read, until there is room for it and the pipeline takes its records.
+/// chunk". So does one past a limit, or that finds no room to decode once
+/// [`Room`] gives up. A message without `chunk` has no ack to withhold, so it is
+/// held, and the socket not read, until there is room for it and the pipeline
+/// takes its records. One that can't be read is dropped, and the next one read.
 #[allow(clippy::too_many_arguments)]
 async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: Clocked<S>,
@@ -309,18 +311,24 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                 return;
                             }
                         }
-                        (Err(e @ Refused::NoRoom(_)), _) => {
-                            warn!(peer = %peer_addr, error = %e, "Fluent Forward message not taken, closing the connection without an ack");
+                        (Err(e @ (Refused::NoRoom(_) | Refused::TooBig(_))), _) => {
+                            // One not decoded has no chunk id read yet.
+                            let sent_again = Wire::of(message).names_chunk();
+                            warn!(peer = %peer_addr, error = %e, sent_again, "Fluent Forward message not taken");
                             metrics.inc_requests_error("fluent");
-                            metrics.record_backpressure();
-                            count_unread(&pending[done..], DropReason::Unavailable, &metrics);
-                            return;
-                        }
-                        (Err(Refused::TooBig(reason)), _) => {
-                            warn!(peer = %peer_addr, reason = %reason, "Fluent Forward message past a limit, closing the connection without an ack");
-                            metrics.inc_body_size_rejected("fluent");
-                            metrics.inc_requests_error("fluent");
-                            return;
+                            let reason = if matches!(e, Refused::TooBig(_)) {
+                                metrics.inc_body_size_rejected("fluent");
+                                DropReason::Rejected
+                            } else {
+                                metrics.record_backpressure();
+                                DropReason::Unavailable
+                            };
+                            // Closing with no ack tells the sender to send it again.
+                            if sent_again {
+                                count_unread(&pending[done..], reason, &metrics);
+                                return;
+                            }
+                            count_unread(message, reason, &metrics);
                         }
                         (Err(Refused::Malformed(e)), chunk) => {
                             debug!(peer = %peer_addr, error = %e, "Fluent Forward parse error");
@@ -662,6 +670,69 @@ mod tests {
         assert!(stopped.await.is_none(), "waited past the shutdown");
     }
 
+    /// A connection to `pipeline`, and the task that serves it.
+    fn connect(
+        pipeline: &Arc<PipelineState>,
+        metrics: &Arc<Metrics>,
+        shutdown: &CancellationToken,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let room = Room {
+            reserve: ReserveLayer::new(
+                Arc::clone(pipeline),
+                Arc::clone(metrics),
+                TRANSPORT,
+                1 << 20,
+            ),
+            patience: Duration::from_secs(30),
+        };
+        let (client, server) = tokio::io::duplex(1 << 20);
+        let stream = Clocked::new(
+            server,
+            Duration::from_secs(30),
+            Arc::clone(metrics),
+            TRANSPORT,
+        );
+        let connection = handle_tcp_connection(
+            stream,
+            room,
+            Arc::clone(pipeline),
+            Arc::clone(metrics),
+            Acks::at_enqueue(),
+            shutdown.clone(),
+            "127.0.0.1:24224".parse().unwrap(),
+            1 << 20,
+        );
+        (client, tokio::spawn(connection))
+    }
+
+    /// A message past the memory one may take is counted and dropped, and the
+    /// ones behind it are taken. One its sender keeps closes the connection to
+    /// say so, and what is lost behind it is counted.
+    #[tokio::test]
+    async fn a_message_past_the_cap_costs_no_other_uncounted() {
+        for (chunk, taken, dropped) in [(None, 1, 2_000), (Some("id"), 0, 3)] {
+            let pipeline = Arc::new(pipeline(4 << 20, 200_000).await);
+            let metrics = Arc::new(Metrics::default());
+            let shutdown = CancellationToken::new();
+            let (mut client, connection) = connect(&pipeline, &metrics, &shutdown);
+            let sent = [forward(2_000, chunk), forward(3, None)].concat();
+            client.write_all(&sent).await.unwrap();
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(5), connection)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (
+                    metrics.get_requests_success(),
+                    metrics.get_records_dropped()
+                ),
+                (taken, dropped),
+                "{chunk:?}"
+            );
+        }
+    }
+
     /// Records a connection has read and can't hand on at shutdown are counted
     /// as dropped, but for those their sender keeps.
     #[tokio::test]
@@ -669,33 +740,8 @@ mod tests {
         let pipeline = Arc::new(pipeline(4 << 20, 0).await);
         let _other = pipeline.reserve(3 << 20).unwrap();
         let metrics = Arc::new(Metrics::default());
-        let room = Room {
-            reserve: ReserveLayer::new(
-                Arc::clone(&pipeline),
-                Arc::clone(&metrics),
-                TRANSPORT,
-                1 << 20,
-            ),
-            patience: Duration::from_secs(30),
-        };
         let shutdown = CancellationToken::new();
-        let (mut client, server) = tokio::io::duplex(1 << 20);
-        let stream = Clocked::new(
-            server,
-            Duration::from_secs(30),
-            Arc::clone(&metrics),
-            TRANSPORT,
-        );
-        let connection = tokio::spawn(handle_tcp_connection(
-            stream,
-            room,
-            Arc::clone(&pipeline),
-            Arc::clone(&metrics),
-            Acks::at_enqueue(),
-            shutdown.clone(),
-            "127.0.0.1:24224".parse().unwrap(),
-            1 << 20,
-        ));
+        let (mut client, connection) = connect(&pipeline, &metrics, &shutdown);
         let first = forward(500, None);
         let (whole, cut) = first.split_at(first.len() - 1);
         client.write_all(whole).await.unwrap();
