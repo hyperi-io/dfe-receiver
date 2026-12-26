@@ -412,6 +412,44 @@ mod tests {
         assert!(matches!(result, Err(Error::Rejected(_))), "got {result:?}");
     }
 
+    /// A block goes in one call, unless it holds a record no call can carry.
+    /// The answers stop at the first failure, and one the destination does not
+    /// take is retryable.
+    #[tokio::test]
+    async fn a_block_is_answered_one_record_at_a_time() {
+        let limit = GrpcConfig::client("http://127.0.0.1:1").max_message_size;
+        let small = Bytes::from_static(br#"{"n":1}"#);
+        let oversized = Bytes::from(vec![b'x'; limit + 1]);
+        let whole = [small.clone(), small.clone(), small.clone()];
+        let split = [small.clone(), small.clone(), oversized, small];
+
+        let destination = test_destination::TestDestination::start();
+        let sink = GrpcSink::new(destination.endpoint(), None, None)
+            .await
+            .unwrap();
+        let answers = sink.send_each("t", &whole).await;
+        assert!(
+            matches!(answers[..], [Ok(()), Ok(()), Ok(())]),
+            "{answers:?}"
+        );
+        assert_eq!((destination.batches(), destination.records()), (1, 3));
+
+        let answers = sink.send_each("t", &split).await;
+        assert!(
+            matches!(answers[..], [Ok(()), Ok(()), Err(Error::Rejected(_))]),
+            "{answers:?}"
+        );
+        assert_eq!((destination.batches(), destination.records()), (1, 5));
+
+        destination.refuse_every_send();
+        let answers = sink.send_each("t", &whole).await;
+        assert!(
+            matches!(&answers[..], [Err(e)] if e.is_retryable()),
+            "{answers:?}"
+        );
+        assert_eq!((destination.batches(), destination.records()), (2, 5));
+    }
+
     /// The batch path screens with the same limit, framing included, so a
     /// record a batch would leave out is refused before it is sent.
     #[tokio::test]

@@ -752,7 +752,7 @@ async fn otlp_grpc_applies_the_configured_ip_filter() {
 /// once. The silent one is closed at the first byte timeout, or as soon as the
 /// listener stops, and its place under the cap is free again.
 async fn grpc_closes_a_silent_peer(port: GrpcPort) {
-    const FIRST_BYTE: Duration = Duration::from_secs(2);
+    const FIRST_BYTE: Duration = Duration::from_secs(5);
     let certs = tempfile::tempdir().unwrap();
     let (cert, key) = (certs.path().join("cert.pem"), certs.path().join("key.pem"));
     let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();

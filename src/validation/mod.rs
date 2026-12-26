@@ -171,602 +171,144 @@ impl Validator {
 }
 
 #[cfg(test)]
-#[allow(clippy::uninlined_format_args)]
-#[allow(clippy::format_push_string)]
-#[allow(clippy::single_char_add_str)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
-    fn default_config() -> ValidationConfig {
-        ValidationConfig {
-            required_fields: vec![],
-            dlq_on_invalid: true,
+    fn validator(required: &[&str], dlq_on_invalid: bool) -> Validator {
+        Validator::new(ValidationConfig {
+            required_fields: required.iter().map(ToString::to_string).collect(),
+            dlq_on_invalid,
+        })
+    }
+
+    #[test]
+    fn a_missing_required_field_goes_where_dlq_on_invalid_says() {
+        for (field, body, present) in [
+            ("org_id", r#"{"org_id": "test", "data": "value"}"#, true),
+            ("org_id", r#"{"data": "value"}"#, false),
+            ("tags.kind", r#"{"tags": {"kind": "auth"}}"#, true),
+            ("tags.kind", r#"{"tags": {"other": "value"}}"#, false),
+        ] {
+            let reason = format!("missing required field: {field}");
+            for (dlq_on_invalid, missing) in [
+                (true, ValidationResult::Dlq(reason.clone())),
+                (false, ValidationResult::Reject(reason)),
+            ] {
+                let expected = if present {
+                    ValidationResult::Valid
+                } else {
+                    missing
+                };
+                let result = validator(&[field], dlq_on_invalid).validate(&Bytes::from(body));
+                assert_eq!(result, expected, "{field} in {body}");
+            }
         }
-    }
-
-    #[test]
-    fn test_valid_json() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"key": "value"}"#);
-
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_invalid_json() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from("not json");
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_empty_payload() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::new();
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_required_field_present() {
-        let config = ValidationConfig {
-            required_fields: vec!["org_id".to_string()],
-            dlq_on_invalid: true,
-        };
-        let validator = Validator::new(config);
-        let payload = Bytes::from(r#"{"org_id": "test", "data": "value"}"#);
-
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_required_field_missing() {
-        let config = ValidationConfig {
-            required_fields: vec!["org_id".to_string()],
-            dlq_on_invalid: true,
-        };
-        let validator = Validator::new(config);
-        let payload = Bytes::from(r#"{"data": "value"}"#);
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::Dlq(_)
-        ));
-    }
-
-    #[test]
-    fn test_nested_required_field() {
-        let config = ValidationConfig {
-            required_fields: vec!["tags.event_category".to_string()],
-            dlq_on_invalid: true,
-        };
-        let validator = Validator::new(config);
-
-        let valid = Bytes::from(r#"{"tags": {"event_category": "auth"}}"#);
-        assert_eq!(validator.validate(&valid), ValidationResult::Valid);
-
-        let invalid = Bytes::from(r#"{"tags": {"other": "value"}}"#);
-        assert!(matches!(
-            validator.validate(&invalid),
-            ValidationResult::Dlq(_)
-        ));
-    }
-
-    #[test]
-    fn test_reject_mode() {
-        let config = ValidationConfig {
-            required_fields: vec!["org_id".to_string()],
-            dlq_on_invalid: false,
-        };
-        let validator = Validator::new(config);
-        let payload = Bytes::from(r#"{"data": "value"}"#);
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::Reject(_)
-        ));
     }
 
     #[test]
     fn a_body_that_is_not_json_is_refused_whatever_dlq_on_invalid_says() {
-        for dlq_on_invalid in [true, false] {
-            let validator = Validator::new(ValidationConfig {
-                dlq_on_invalid,
-                ..default_config()
-            });
-            assert!(matches!(
-                validator.validate(&Bytes::from("not json")),
-                ValidationResult::NotJson(_)
-            ));
-        }
-    }
-
-    // ===== Fuzzing-style tests for malformed/bad inbound data =====
-
-    #[test]
-    fn test_binary_garbage() {
-        let validator = Validator::new(default_config());
-        // Random binary data
-        let payload = Bytes::from_static(&[0x00, 0x01, 0x02, 0xFF, 0xFE, 0xFD, 0x80, 0x81]);
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_null_bytes() {
-        let validator = Validator::new(default_config());
-        // JSON with embedded null bytes
-        let payload = Bytes::from_static(b"{\"key\": \"val\x00ue\"}");
-
-        // sonic-rs may or may not accept this - just ensure no panic
-        let result = validator.validate(&payload);
-        assert!(matches!(
-            result,
-            ValidationResult::Valid | ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_truncated_json_object() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"key": "value"#);
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_truncated_json_array() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r"[1, 2, 3");
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_truncated_json_string() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"key": "unterminated"#);
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_unmatched_braces() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"key": "value"}}"#);
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_unmatched_brackets() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r"[1, 2, 3]]");
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_invalid_utf8() {
-        let validator = Validator::new(default_config());
-        let cases: [&[u8]; 4] = [
-            b"{\"k\":\xFF\xFE}",
-            b"{\"k\":\"\xFF\xFE\"}",
-            b"{\"a\xFF\xFF\":1}",
-            b"{\"a\xE2\x82\":1}",
+        let cases: &[(&str, &[u8])] = &[
+            ("empty", b""),
+            ("whitespace", b"   \n\t  "),
+            ("a bare word", b"not json"),
+            ("binary", b"\x00\x01\x02\xFF\xFE\xFD\x80\x81"),
+            ("an object cut in a string", br#"{"key": "value"#),
+            ("an object cut after a value", br#"{"key": 1"#),
+            ("an array cut short", b"[1, 2, 3"),
+            ("a brace too many", br#"{"key": "value"}}"#),
+            ("a bracket too many", b"[1, 2, 3]]"),
+            ("text after the object", br#"{"key": "value"}garbage"#),
+            ("two objects", br#"{"a": 1}{"b": 2}"#),
+            ("not UTF-8 outside a string", b"{\"k\":\xFF\xFE}"),
+            ("not UTF-8 in a value", b"{\"k\":\"\xFF\xFE\"}"),
+            ("not UTF-8 in a key", b"{\"a\xFF\xFF\":1}"),
+            ("a character cut in a key", b"{\"a\xE2\x82\":1}"),
+            ("a byte order mark", b"\xEF\xBB\xBF{\"key\": \"value\"}"),
+            ("XML", b"<root><key>value</key></root>"),
+            ("CSV", b"a,b,c\n1,2,3\n4,5,6"),
+            ("single quotes", b"{'key': 'value'}"),
+            ("a key with no quotes", br#"{key: "value"}"#),
+            ("a trailing comma in an object", br#"{"a": 1, "b": 2,}"#),
+            ("a trailing comma in an array", b"[1, 2, 3,]"),
+            ("a block comment", br#"{"key": "value" /* comment */}"#),
+            ("a line comment", br#"{"key": "value"} // comment"#),
+            ("Infinity", br#"{"value": Infinity}"#),
+            ("NaN", br#"{"value": NaN}"#),
+            ("undefined", br#"{"value": undefined}"#),
+            ("a hex number", br#"{"value": 0xFF}"#),
+            ("a leading zero", br#"{"value": 0777}"#),
+            ("a plus sign", br#"{"value": +42}"#),
+            ("a raw tab in a string", b"{\"key\": \"tab\there\"}"),
+            ("a raw null in a string", b"{\"key\": \"val\x00ue\"}"),
+            ("an unknown escape", br#"{"key": "hex\x00value"}"#),
+            ("a short unicode escape", br#"{"key": "\u00"}"#),
+            ("gzip", b"\x1F\x8B\x08\x00\x00\x00"),
+            ("protobuf", b"\x08\x96\x01\x12\x07test"),
+            ("MessagePack", b"\x82\xA3foo\x01"),
+            ("CBOR", b"\xBF\x63foo\x01\xFF"),
         ];
-        for payload in cases {
-            assert!(
-                matches!(
-                    validator.validate(&Bytes::from_static(payload)),
-                    ValidationResult::NotJson(_)
-                ),
-                "{payload:?} was accepted"
-            );
+        for dlq_on_invalid in [true, false] {
+            let validator = validator(&[], dlq_on_invalid);
+            for (name, body) in cases {
+                let result = validator.validate(&Bytes::from_static(body));
+                assert!(
+                    matches!(result, ValidationResult::NotJson(_)),
+                    "{name}: {result:?}"
+                );
+            }
         }
     }
 
     #[test]
-    fn test_bom_prefix() {
-        let validator = Validator::new(default_config());
-        // UTF-8 BOM followed by JSON
-        let mut payload = vec![0xEF, 0xBB, 0xBF];
-        payload.extend_from_slice(b"{\"key\": \"value\"}");
-        let payload = Bytes::from(payload);
-
-        // BOM is not valid JSON - should be rejected
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
+    fn any_json_object_is_valid() {
+        let fields: Vec<String> = (0..1000).map(|i| format!(r#""key{i}": {i}"#)).collect();
+        for (name, body) in [
+            ("one key", r#"{"key": "value"}"#.to_string()),
+            ("empty", "{}".into()),
+            ("space around it", " \n\t{\"key\": \"value\"} \n\t".into()),
+            (
+                "a 1 MiB value",
+                format!(r#"{{"key": "{}"}}"#, "x".repeat(1 << 20)),
+            ),
+            (
+                "a 64 KiB key",
+                format!(r#"{{"{}": "value"}}"#, "k".repeat(1 << 16)),
+            ),
+            ("1,000 keys", format!("{{{}}}", fields.join(", "))),
+            ("one key twice", r#"{"key": "a", "key": "b"}"#.into()),
+            ("escapes", r#"{"key": "tab\there\nnewline"}"#.into()),
+            (
+                "numbers",
+                r#"{"a": 1.23e10, "b": 1.23e-10, "c": 1.23E10, "d": -42, "e": 0, "f": -0}"#.into(),
+            ),
+        ] {
+            let result = validator(&[], true).validate(&Bytes::from(body));
+            assert_eq!(result, ValidationResult::Valid, "{name}");
+        }
     }
 
     #[test]
-    fn test_leading_whitespace() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from("   \n\t{\"key\": \"value\"}");
-
-        // Leading whitespace should be acceptable JSON
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_trailing_whitespace() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from("{\"key\": \"value\"}   \n\t");
-
-        // Trailing whitespace should be acceptable JSON
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_trailing_garbage() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"key": "value"}garbage"#);
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_multiple_json_objects() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"a": 1}{"b": 2}"#);
-
-        // Multiple objects is invalid JSON
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_xml_instead_of_json() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from("<root><key>value</key></root>");
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_html_instead_of_json() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from("<!DOCTYPE html><html><body>test</body></html>");
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_csv_instead_of_json() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from("a,b,c\n1,2,3\n4,5,6");
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_single_quotes_instead_of_double() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from("{'key': 'value'}");
-
-        // Single quotes are not valid JSON
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_unquoted_keys() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from("{key: \"value\"}");
-
-        // Unquoted keys are not valid JSON
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_trailing_comma_in_object() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"a": 1, "b": 2,}"#);
-
-        // Trailing commas are not valid JSON
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_trailing_comma_in_array() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from("[1, 2, 3,]");
-
-        // Trailing commas are not valid JSON
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_comments_in_json() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"key": "value" /* comment */}"#);
-
-        // Comments are not valid JSON
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_line_comments_in_json() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from("{\"key\": \"value\"} // comment");
-
-        // Comments are not valid JSON
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_infinity_value() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"value": Infinity}"#);
-
-        // Infinity is not valid JSON
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_nan_value() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"value": NaN}"#);
-
-        // NaN is not valid JSON
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_undefined_value() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"value": undefined}"#);
-
-        // undefined is not valid JSON
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_hex_numbers() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"value": 0xFF}"#);
-
-        // Hex numbers are not valid JSON
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_octal_numbers() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"value": 0777}"#);
-
-        // Octal numbers are not valid JSON (leading zero)
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_plus_sign_number() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"value": +42}"#);
-
-        // Plus sign prefix is not valid JSON
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_deeply_nested() {
+    fn a_nested_object_is_valid() {
         // sonic-rs recurses once per nesting level, at about 56 KiB of stack a
         // level in a debug build, so this runs on 8 MiB; the pipeline refuses
         // anything deeper than depth::MAX_PARSE_DEPTH before the validator sees it.
-        let handle = std::thread::Builder::new()
+        std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(|| {
-                let validator = Validator::new(default_config());
-                let mut json = String::new();
-                for _ in 0..30 {
-                    json.push_str("{\"a\":");
-                }
-                json.push_str("1");
-                for _ in 0..30 {
-                    json.push('}');
-                }
-                let payload = Bytes::from(json);
-
-                // Should handle nesting without panic
-                let result = validator.validate(&payload);
+                let body = format!("{}1{}", "{\"a\":".repeat(30), "}".repeat(30));
+                let result = validator(&[], true).validate(&Bytes::from(body));
                 assert_eq!(result, ValidationResult::Valid);
             })
-            .expect("spawn validation thread");
-        handle.join().expect("validation thread panicked");
-    }
-
-    #[test]
-    fn test_very_long_string() {
-        let validator = Validator::new(default_config());
-        // 1MB string value
-        let long_value: String = "x".repeat(1024 * 1024);
-        let json = format!(r#"{{"key": "{}"}}"#, long_value);
-        let payload = Bytes::from(json);
-
-        // Should handle large strings without panic
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_very_long_key() {
-        let validator = Validator::new(default_config());
-        // Very long key name (64KB)
-        let long_key: String = "k".repeat(64 * 1024);
-        let json = format!(r#"{{"{}": "value"}}"#, long_key);
-        let payload = Bytes::from(json);
-
-        // Should handle large keys without panic
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_many_keys() {
-        let validator = Validator::new(default_config());
-        // Object with many keys
-        let mut json = String::from("{");
-        for i in 0..1000 {
-            if i > 0 {
-                json.push_str(", ");
-            }
-            json.push_str(&format!(r#""key{}": {}"#, i, i));
-        }
-        json.push('}');
-        let payload = Bytes::from(json);
-
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_duplicate_keys() {
-        let validator = Validator::new(default_config());
-        // Duplicate keys - technically valid JSON but unusual
-        let payload = Bytes::from(r#"{"key": "first", "key": "second"}"#);
-
-        // sonic-rs should accept this (JSON spec doesn't forbid duplicates)
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_control_characters_in_string() {
-        let validator = Validator::new(default_config());
-        // Control characters must be escaped in JSON strings
-        let payload = Bytes::from_static(b"{\"key\": \"tab\there\"}");
-
-        // Unescaped tab is invalid JSON
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_escaped_control_characters() {
-        let validator = Validator::new(default_config());
-        // Properly escaped control characters
-        let payload = Bytes::from(r#"{"key": "tab\there\nnewline"}"#);
-
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_invalid_escape_sequence() {
-        let validator = Validator::new(default_config());
-        // Invalid escape sequence \x is not valid JSON
-        let payload = Bytes::from(r#"{"key": "hex\x00value"}"#);
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_invalid_unicode_escape() {
-        let validator = Validator::new(default_config());
-        // Incomplete unicode escape
-        let payload = Bytes::from(r#"{"key": "\u00"}"#);
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_just_whitespace() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from("   \n\t  ");
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
     fn json_that_is_not_an_object_is_refused_whatever_dlq_on_invalid_says() {
         for dlq_on_invalid in [true, false] {
-            let validator = Validator::new(ValidationConfig {
-                required_fields: vec!["org_id".to_string()],
-                dlq_on_invalid,
-            });
+            let validator = validator(&["org_id"], dlq_on_invalid);
             for payload in [
                 "null",
                 "true",
@@ -794,109 +336,5 @@ mod tests {
         assert!(!is_json_object(b"[1,2]"));
         assert!(!is_json_object(b"\"text\""));
         assert!(!is_json_object(b""));
-    }
-
-    #[test]
-    fn test_empty_object() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from("{}");
-
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_scientific_notation() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"value": 1.23e10}"#);
-
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_negative_exponent() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"value": 1.23e-10}"#);
-
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_uppercase_exponent() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"value": 1.23E10}"#);
-
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_negative_number() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"value": -42}"#);
-
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_zero() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"value": 0}"#);
-
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_negative_zero() {
-        let validator = Validator::new(default_config());
-        let payload = Bytes::from(r#"{"value": -0}"#);
-
-        assert_eq!(validator.validate(&payload), ValidationResult::Valid);
-    }
-
-    #[test]
-    fn test_gzip_compressed() {
-        let validator = Validator::new(default_config());
-        // Gzip magic bytes
-        let payload = Bytes::from_static(&[0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00]);
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_protobuf_like() {
-        let validator = Validator::new(default_config());
-        // Bytes that might look like protobuf
-        let payload = Bytes::from_static(&[0x08, 0x96, 0x01, 0x12, 0x07, 0x74, 0x65, 0x73, 0x74]);
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_msgpack_is_not_json() {
-        let validator = Validator::new(default_config());
-        // MessagePack is refused like any other body that is not JSON.
-        let payload = Bytes::from_static(&[0x82, 0xA3, 0x66, 0x6F, 0x6F, 0x01]);
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
-    }
-
-    #[test]
-    fn test_cbor_like() {
-        let validator = Validator::new(default_config());
-        // CBOR map header
-        let payload = Bytes::from_static(&[0xBF, 0x63, 0x66, 0x6F, 0x6F, 0x01, 0xFF]);
-
-        assert!(matches!(
-            validator.validate(&payload),
-            ValidationResult::NotJson(_)
-        ));
     }
 }

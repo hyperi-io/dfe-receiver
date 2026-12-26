@@ -1343,7 +1343,7 @@ async fn readiness_handler(State(state): State<HttpState>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AcceptedHeader, AuthConfig, BearerConfig, Config};
+    use crate::config::{AcceptedHeader, AuthConfig, BearerConfig, Config, TlsConfig};
     use scalo::transport::AcknowledgementsConfig;
 
     /// POST one record to `/ingest` on a receiver whose only destination is a
@@ -1413,65 +1413,55 @@ mod tests {
     /// with Retry-After at shutdown, not cut off with its connection.
     #[tokio::test]
     async fn a_request_held_at_shutdown_is_answered_503() {
-        let mut config = Config::default();
-        config.kafka.brokers = vec!["192.0.2.1:9092".to_string()];
-        let shutdown = CancellationToken::new();
-        let pipeline = Arc::new(
-            PipelineState::new(SharedConfig::new(config.clone()), shutdown.clone())
+        for scheme in ["http", "https"] {
+            let shutdown = CancellationToken::new();
+            let acknowledgements = AcknowledgementsConfig::default();
+            let serving = ingest_server(&shutdown, acknowledgements, scheme == "https").await;
+            let client = reqwest::Client::builder()
+                .tls_danger_accept_invalid_certs(true)
+                .build()
+                .unwrap();
+            let url = format!("{scheme}://{}/ingest", serving.addr);
+            let request = tokio::spawn(client.post(url).body(r#"{"a":1}"#).send());
+            let taken = async {
+                while serving.accept.metrics.get_requests_total() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), taken)
                 .await
-                .unwrap(),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/ingest", listener.local_addr().unwrap());
-        let metrics = Arc::new(Metrics::default());
-        let accept = Accept {
-            ip_filter: IpFilter::from_config(&config.server.ip_filter),
-            metrics: Arc::clone(&metrics),
-            transport: TRANSPORT,
-            limits: ConnectionLimits::new(&config.server.connections),
-        };
-        let state = HttpState {
-            acks: pipeline.acks("http", AcknowledgementsConfig::default(), None),
-            pipeline: Arc::clone(&pipeline),
-            metrics,
-            auth: AuthState::new(config.server.auth.clone()),
-            ip_filter: IpFilter::from_config(&config.server.ip_filter),
-            max_body_size: config.server.max_body_size,
-            xml: Arc::new(xml::reader(&config.server.xml, config.server.max_body_size)),
-            autoparse: None,
-        };
-        let app = Router::new()
-            .route("/ingest", post(ingest_handler))
-            .with_state(state);
-        let server = tokio::spawn(run_plain_server(listener, app, accept, shutdown.clone()));
+                .expect("the handler has the request");
+            assert!(!request.is_finished(), "{scheme}: answered before shutdown");
+            shutdown.cancel();
 
-        let request = tokio::spawn(reqwest::Client::new().post(url).body(r#"{"a":1}"#).send());
-        // Long enough for the request to reach its hold.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(!request.is_finished(), "answered before shutdown");
-        shutdown.cancel();
-
-        let response = request
-            .await
-            .unwrap()
-            .expect("an answer, not a dropped connection");
-        assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-        assert!(response.headers().contains_key("retry-after"));
-        server.await.unwrap().unwrap();
+            let response = request
+                .await
+                .unwrap()
+                .expect("an answer, not a dropped connection");
+            assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+            assert!(response.headers().contains_key("retry-after"));
+            serving.task.await.unwrap().unwrap();
+        }
     }
 
-    /// A plain HTTP server for `ingest_handler` answering at enqueue, its
-    /// count of open connections, and its address.
+    /// A server for `ingest_handler`, and what a test watches on it.
+    struct Serving {
+        task: tokio::task::JoinHandle<Result<()>>,
+        accept: Accept,
+        addr: std::net::SocketAddr,
+        /// Told of each request once its headers are read.
+        begun: Arc<tokio::sync::Notify>,
+        _certs: tempfile::TempDir,
+    }
+
     async fn ingest_server(
         shutdown: &CancellationToken,
-    ) -> (
-        tokio::task::JoinHandle<Result<()>>,
-        Accept,
-        std::net::SocketAddr,
-    ) {
+        acknowledgements: AcknowledgementsConfig,
+        secure: bool,
+    ) -> Serving {
         let mut config = Config::default();
         config.kafka.brokers = vec!["192.0.2.1:9092".to_string()];
-        config.server.acknowledgements = AcknowledgementsConfig::new(false);
+        config.server.acknowledgements = acknowledgements;
         let pipeline = Arc::new(
             PipelineState::new(SharedConfig::new(config.clone()), shutdown.clone())
                 .await
@@ -1496,16 +1486,50 @@ mod tests {
             xml: Arc::new(xml::reader(&config.server.xml, config.server.max_body_size)),
             autoparse: None,
         };
+        let begun = Arc::new(tokio::sync::Notify::new());
+        let tell = Arc::clone(&begun);
         let app = Router::new()
             .route("/ingest", post(ingest_handler))
-            .with_state(state);
-        let server = tokio::spawn(run_plain_server(
-            listener,
-            app,
-            accept.clone(),
-            shutdown.clone(),
-        ));
-        (server, accept, addr)
+            .with_state(state)
+            .layer(middleware::from_fn(
+                move |request: axum::extract::Request, next: middleware::Next| {
+                    tell.notify_one();
+                    next.run(request)
+                },
+            ));
+        let certs = tempfile::tempdir().unwrap();
+        let (accepting, stop) = (accept.clone(), shutdown.clone());
+        let task = if secure {
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+            let names = vec!["localhost".to_string()];
+            let cert = rcgen::CertificateParams::new(names).unwrap();
+            let cert = cert.self_signed(&key).unwrap();
+            let (cert_file, key_file) =
+                (certs.path().join("tls.crt"), certs.path().join("tls.key"));
+            std::fs::write(&cert_file, cert.pem()).unwrap();
+            std::fs::write(&key_file, key.serialize_pem()).unwrap();
+            let tls = TlsConfig {
+                enabled: true,
+                cert_file: Some(cert_file.to_string_lossy().into_owned()),
+                key_file: Some(key_file.to_string_lossy().into_owned()),
+                ..TlsConfig::default()
+            };
+            let connections = &config.server.connections;
+            let tls = load_server_tls(&tls, connections, ServerTlsOptions::default())
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::spawn(run_tls_server(listener, app, tls, accepting, stop))
+        } else {
+            tokio::spawn(run_plain_server(listener, app, accepting, stop))
+        };
+        Serving {
+            task,
+            accept,
+            addr,
+            begun,
+            _certs: certs,
+        }
     }
 
     /// A request still sending its body when the drain ends is cut off with
@@ -1515,18 +1539,19 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let shutdown = CancellationToken::new();
-        let (server, accept, addr) = ingest_server(&shutdown).await;
-        let mut client = TcpStream::connect(addr).await.unwrap();
+        let serving = ingest_server(&shutdown, AcknowledgementsConfig::new(false), false).await;
+        let mut client = TcpStream::connect(serving.addr).await.unwrap();
         client
             .write_all(b"POST /ingest HTTP/1.1\r\nhost: x\r\ncontent-length: 7\r\n\r\n{\"a\"")
             .await
             .unwrap();
-        // Long enough for the server to be reading the body.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::timeout(Duration::from_secs(30), serving.begun.notified())
+            .await
+            .expect("the server is reading the body");
         shutdown.cancel();
-        server.await.unwrap().unwrap();
+        serving.task.await.unwrap().unwrap();
         assert_eq!(
-            accept.limits.open.load(Ordering::Acquire),
+            serving.accept.limits.open.load(Ordering::Acquire),
             0,
             "a task is left"
         );
@@ -1543,14 +1568,14 @@ mod tests {
     #[tokio::test]
     async fn a_silent_connection_does_not_delay_the_stop() {
         let shutdown = CancellationToken::new();
-        let (server, accept, addr) = ingest_server(&shutdown).await;
-        let _silent = TcpStream::connect(addr).await.unwrap();
-        while accept.limits.open.load(Ordering::Acquire) == 0 {
+        let serving = ingest_server(&shutdown, AcknowledgementsConfig::new(false), false).await;
+        let _silent = TcpStream::connect(serving.addr).await.unwrap();
+        while serving.accept.limits.open.load(Ordering::Acquire) == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         shutdown.cancel();
 
-        tokio::time::timeout(crate::pipeline::acks::SHUTDOWN_HOLD, server)
+        tokio::time::timeout(crate::pipeline::acks::SHUTDOWN_HOLD, serving.task)
             .await
             .expect("stopped before the drain ran out")
             .unwrap()

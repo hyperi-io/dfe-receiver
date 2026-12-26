@@ -28,21 +28,28 @@ struct Counts {
     refusing: AtomicBool,
 }
 
+impl Counts {
+    fn refusal(&self) -> Result<(), Status> {
+        if self.refusing.load(Ordering::Relaxed) {
+            return Err(Status::internal("refused"));
+        }
+        Ok(())
+    }
+}
+
 struct Service(Arc<Counts>);
 
 #[tonic::async_trait]
 impl Transport for Service {
     async fn push(&self, _: Request<PushRequest>) -> Result<Response<PushResponse>, Status> {
-        Err(Status::unimplemented(
-            "this destination takes RouteBatch only",
-        ))
+        self.0.refusal()?;
+        self.0.records.fetch_add(1, Ordering::Relaxed);
+        Ok(Response::new(PushResponse { accepted: 1 }))
     }
 
     async fn route_batch(&self, request: Request<Batch>) -> Result<Response<BatchAck>, Status> {
         self.0.batches.fetch_add(1, Ordering::Relaxed);
-        if self.0.refusing.load(Ordering::Relaxed) {
-            return Err(Status::internal("refused"));
-        }
+        self.0.refusal()?;
         let records = request.into_inner().records.len();
         self.0.records.fetch_add(records, Ordering::Relaxed);
         Ok(Response::new(BatchAck {
@@ -104,7 +111,7 @@ impl TestDestination {
         self.counts.batches.load(Ordering::Relaxed)
     }
 
-    /// Records taken across every batch not refused.
+    /// Records taken, in a batch or pushed alone.
     pub(crate) fn records(&self) -> usize {
         self.counts.records.load(Ordering::Relaxed)
     }

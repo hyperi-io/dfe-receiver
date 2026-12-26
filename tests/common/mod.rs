@@ -721,7 +721,8 @@ pub async fn shared_clickhouse() -> (SharedContainer, String) {
         ..ServiceSpec::new(
             "clickhouse",
             CLICKHOUSE_IMAGE,
-            std::time::Duration::from_secs(120),
+            // Includes the image pull.
+            std::time::Duration::from_secs(300),
         )
     };
     let container = tokio::task::spawn_blocking(move || {

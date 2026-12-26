@@ -977,6 +977,8 @@ async fn an_exports_reservation_ends_with_the_request() {
     let mut config = test_config();
     config.loader.transport = "grpc".to_string();
     config.loader.grpc_endpoint = Some(format!("http://{}", silent.local_addr().unwrap()));
+    // Past the waits below, so only the disconnect can end the hold.
+    config.otlp.http_max_hold_ms = 30_000;
     let accepting = tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((stream, _)) = silent.accept().await {

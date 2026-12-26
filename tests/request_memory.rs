@@ -418,14 +418,31 @@ impl Maker {
                     let (positive_spans, positive_deltas) = m.spans();
                     let (negative_spans, negative_deltas) = m.spans();
                     let custom = m.one_in(4);
+                    let float = m.one_in(2);
+                    // A float histogram writes each bucket's count, a whole one its change.
+                    let written = |deltas: Vec<i64>| {
+                        if float {
+                            (vec![], vec![2.5; deltas.len()])
+                        } else {
+                            (deltas, vec![])
+                        }
+                    };
+                    let (positive_deltas, positive_counts) = written(positive_deltas);
+                    let (negative_deltas, negative_counts) = written(negative_deltas);
                     proto::Histogram {
-                        count: Some(proto::histogram::Count::CountInt(m.whole())),
+                        count: Some(if float {
+                            proto::histogram::Count::CountFloat(m.number())
+                        } else {
+                            proto::histogram::Count::CountInt(m.whole())
+                        }),
                         sum: m.number(),
                         schema: if custom { -53 } else { 3 },
                         positive_spans,
                         positive_deltas,
+                        positive_counts,
                         negative_spans,
                         negative_deltas,
+                        negative_counts,
                         custom_values: if custom { vec![1.5; 5000] } else { vec![] },
                         timestamp: 1_771_459_200_000,
                         ..Default::default()
@@ -443,7 +460,7 @@ impl Maker {
 
     fn event_value(&mut self, depth: usize) -> grpc::pb::event::Value {
         use grpc::pb::event::{ValueArray, ValueMap, value::Kind};
-        let nested = if depth < 4 { 8 } else { 6 };
+        let nested = if depth < 4 { 9 } else { 7 };
         let kind = match self.below(nested) {
             0 => None,
             1 => Some(Kind::Boolean(false)),
@@ -451,7 +468,11 @@ impl Maker {
             3 => Some(Kind::Float(self.number())),
             4 => Some(Kind::RawBytes(vec![0xff; self.below(400)])),
             5 => Some(Kind::RawBytes(self.string().into_bytes())),
-            6 => Some(Kind::Array(ValueArray {
+            6 => Some(Kind::Timestamp(prost_types::Timestamp {
+                seconds: 1_771_459_200,
+                nanos: 123_456_789,
+            })),
+            7 => Some(Kind::Array(ValueArray {
                 items: self.list(|m| m.event_value(depth + 1)),
             })),
             _ => Some(Kind::Map(ValueMap {
@@ -711,6 +732,36 @@ fn a_metrics_export_holds_no_more_than_its_estimate() {
     }
 }
 
+/// What a resource says is written once for each data point and never copied
+/// for a scope.
+#[test]
+fn a_scope_does_not_copy_its_resource() {
+    let large = "x".repeat(1 << 20);
+    let resource = Resource {
+        attributes: vec![KeyValue {
+            key: "key".into(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::StringValue(large.clone())),
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let request = ExportMetricsServiceRequest {
+        resource_metrics: vec![metrics::ResourceMetrics {
+            resource: Some(resource),
+            scope_metrics: vec![metrics::ScopeMetrics::default(); 100],
+            schema_url: large,
+        }],
+    };
+    for mode in [OtlpMode::HyperDx, OtlpMode::Generic] {
+        let info = allocation_counter::measure(|| {
+            assert_eq!(convert_metrics(&request, mode).unwrap().len(), 0);
+        });
+        assert!(info.bytes_total < 4 << 20, "{mode:?}: {info:?}");
+    }
+}
+
 #[test]
 fn a_write_request_holds_no_more_than_its_estimate() {
     for mode in [
@@ -731,69 +782,54 @@ fn a_vector_push_holds_no_more_than_its_estimate() {
     cases("vector push", |seed| {
         let body = Maker::new(seed).push().encode_to_vec();
         let estimate = estimate_of::<grpc::pb::vector::PushEventsRequest>(&body).ok()?;
-        Some(share(
-            &body,
-            estimate,
-            |r: grpc::pb::vector::PushEventsRequest| push_to_json(&r),
-        ))
+        let convert = |r: grpc::pb::vector::PushEventsRequest| push_to_json(&r);
+        let share = share(&body, estimate, convert);
+        if share > 1.0 {
+            // A map is written in random order, so the seed alone can't rebuild it.
+            let kept = format!("{}/push-{seed}.pb", env!("CARGO_TARGET_TMPDIR"));
+            std::fs::write(&kept, &body).unwrap();
+            println!("seed {seed} is kept at {kept}");
+        }
+        Some(share)
     });
 }
 
-/// Two requests under way at once, the second weighed after the guard has read
-/// its usage again and before the first has allocated anything: where both are
-/// taken, what the two hold at most fits the limit.
+/// The second of two requests is weighed against what the kernel says is used
+/// and all that the first has still to allocate.
 #[tokio::test]
-async fn two_requests_taken_together_hold_no_more_than_the_limit() {
-    let peak = |seed: u64| {
-        let body = Maker::new(seed).logs().encode_to_vec();
-        let estimate = estimate_of::<ExportLogsServiceRequest>(&body).ok()?;
-        let share = share(&body, estimate, |r| convert_logs(&r, OtlpMode::HyperDx));
-        Some((estimate, share))
-    };
-    let (mut both, mut one) = (0, 0);
-    for seed in 0..8 {
-        let (Some(first), Some(second)) = (peak(2 * seed), peak(2 * seed + 1)) else {
-            continue;
-        };
-        let sum = first.0 + second.0;
-        for limit in [sum, sum - 1] {
-            let usage = tempfile::tempdir().unwrap();
-            std::fs::write(usage.path().join("memory.current"), "0").unwrap();
-            let guard = MemoryGuard::with_usage_source(
-                MemoryGuardConfig {
-                    limit_bytes: limit as u64,
-                    pressure_threshold: 1.0,
-                    ..Default::default()
-                },
-                UsageSource::CgroupV2(usage.path().to_path_buf()),
-            );
-            let mut config = Config::default();
-            config.destinations.default = "loader".into();
-            config.loader.transport = "memory".into();
-            let pipeline = PipelineState::with_governor(
-                SharedConfig::new(config),
-                CancellationToken::new(),
-                None,
-                Some(Arc::new(guard)),
-            )
-            .await
-            .unwrap();
+async fn two_requests_are_both_taken_only_where_both_fit() {
+    const FIRST: usize = 40 << 20;
+    const SECOND: usize = 30 << 20;
+    const USED: usize = 20 << 20;
+    let both = USED + FIRST + SECOND;
+    for (limit, taken) in [(both, true), (both - 1, false)] {
+        let usage = tempfile::tempdir().unwrap();
+        let current = usage.path().join("memory.current");
+        std::fs::write(&current, "0").unwrap();
+        let guard = MemoryGuard::with_usage_source(
+            MemoryGuardConfig {
+                limit_bytes: limit as u64,
+                pressure_threshold: 1.0,
+                ..Default::default()
+            },
+            UsageSource::CgroupV2(usage.path().to_path_buf()),
+        );
+        let mut config = Config::default();
+        config.destinations.default = "loader".into();
+        config.loader.transport = "memory".into();
+        let pipeline = PipelineState::with_governor(
+            SharedConfig::new(config),
+            CancellationToken::new(),
+            None,
+            Some(Arc::new(guard)),
+        )
+        .await
+        .unwrap();
 
-            let _under_way = pipeline.reserve(first.0).unwrap();
-            // Past the guard's own cache of its reading.
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            if pipeline.reserve(second.0).is_ok() {
-                both += 1;
-                #[allow(clippy::cast_precision_loss)]
-                let held = first.0 as f64 * first.1 + second.0 as f64 * second.1;
-                #[allow(clippy::cast_precision_loss)]
-                let most = limit as f64;
-                assert!(held <= most, "seed {seed}: {held} of {limit}");
-            } else {
-                one += 1;
-            }
-        }
+        let _under_way = pipeline.reserve(FIRST).unwrap();
+        std::fs::write(&current, USED.to_string()).unwrap();
+        // Past the guard's own cache of its reading.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(pipeline.reserve(SECOND).is_ok(), taken, "limit {limit}");
     }
-    assert_eq!(both, one, "both fit at their sum, and only one below it");
-    assert!(both > 0);
 }

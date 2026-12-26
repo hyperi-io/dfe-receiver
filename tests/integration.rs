@@ -15,6 +15,9 @@
 #[allow(dead_code)]
 mod common;
 
+#[cfg(all(target_os = "linux", feature = "jemalloc"))]
+#[path = "integration/allocator.rs"]
+mod allocator;
 #[path = "integration/auth_reload.rs"]
 mod auth_reload;
 #[path = "integration/config_dotenv.rs"]
