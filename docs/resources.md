@@ -26,13 +26,13 @@ Two bounds decide it, and both follow the memory limit:
 
 So memory follows the rows a batch becomes, and an OTLP row has its resource's attributes in it. The figures below are OTLP exports in HyperDX mode, with a resource of 30 Kubernetes attributes and a long command line. Each row is about 5 KB. The container had the default memory limit and 4 CPUs, and each sender sent six batches and waited as `Retry-After` asked.
 
-| Batch | Senders at once | Highest charged | Highest resident | Times told to wait, a run |
-|---|---|---|---|---|
-| 1,000 records | 16 | 355 MiB | 379 MiB | 1 to 12 |
-| 8,192 records | 4 | 394 MiB | 424 MiB | 8 to 14 |
-| 8,192 records | 16 | 405 MiB | 435 MiB | 143 to 240 |
+| Batch | Senders at once | Highest charged | Highest resident | Waits a run |
+|---|---:|---:|---:|---:|
+| 1,000 records | 16 | 336 MiB | 359 MiB | 30 to 72 |
+| 8,192 records | 4 | 386 MiB | 409 MiB | 9 to 28 |
+| 8,192 records | 16 | 387 MiB | 410 MiB | 138 to 171 |
 
-The first two rows are 15 runs of logs, traces and metrics, the last is 5 runs of logs. Every record arrived once in every run.
+The first two rows are 12 and 6 runs of logs, traces and metrics, the last is 4 runs of logs. A wait is a 503, or a connection closed before the whole body was sent. Every record arrived once in every run.
 
 The kernel kills a pod on the charged figure ([memory.max](https://docs.kernel.org/admin-guide/cgroup-v2.html)). The pass mark is 480 MiB charged and under 512 MiB resident. Resident also has the mapped binary, about 35 MiB. The kernel charges the pod for the part of it the pod read first, 16 to 29 MiB in three runs, and can drop those pages before it kills.
 
