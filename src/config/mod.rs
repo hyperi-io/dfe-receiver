@@ -99,7 +99,6 @@ pub struct Config {
     /// default names the buffers' circuit breaker, so a pod stays in its
     /// Service while its buffer or spool still takes records. `report_only: []`
     /// turns that off.
-    #[serde(default = "default_health")]
     pub health: scalo::health::HealthConfig,
 
     /// Common raw-payload capture default, inherited by every transport that

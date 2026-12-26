@@ -416,6 +416,18 @@ impl<S: Sink + Send + Sync + 'static> Sink for InMemoryBuffer<S> {
                 self.circuit.record_success().await;
                 Ok(())
             }
+            // The destination is up and refuses some of them, so each gets its
+            // own answer and the rest still go.
+            Err(Error::Rejected(_)) => {
+                for payload in payloads {
+                    match self.offer(topic, payload.clone()).await {
+                        // `Rejects` has settled and counted it.
+                        Ok(_) | Err(Error::Rejected(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            }
             Err(e) => {
                 self.circuit.record_failure().await;
                 debug!(error = %e, records = payloads.len(), "Primary batch send failed, queuing");
@@ -821,6 +833,24 @@ mod tests {
             },
         );
         assert!(full.send_batch("t", &batch).await.is_err());
+    }
+
+    /// A batch refused for good costs the refused records alone, however often
+    /// it comes: the destination is up, so the breaker stays shut.
+    #[tokio::test]
+    async fn a_refused_batch_is_settled_a_record_at_a_time() {
+        let sink = RefusingSink::down();
+        sink.up.store(true, Ordering::Relaxed);
+        let buffer = InMemoryBuffer::new(Arc::new(sink), &test_config());
+        let batch = [Bytes::from_static(b"bad"), Bytes::from_static(b"good")];
+
+        for _ in 0..10 {
+            buffer.send_batch("t", &batch).await.unwrap();
+        }
+
+        let stats = buffer.stats().await;
+        assert_eq!((stats.queued_total, stats.circuit_open()), (0, false));
+        assert_eq!(*buffer.primary.taken.lock(), vec![batch[1].clone(); 10]);
     }
 
     /// Sink that is down until `up` is set, then refuses a `bad` payload for

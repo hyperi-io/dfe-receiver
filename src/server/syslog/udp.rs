@@ -19,16 +19,18 @@
 
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use quinn_udp::{RecvMeta, UdpSocketState};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, warn};
 
 use super::convert::Converter;
@@ -36,6 +38,7 @@ use super::{TRANSPORT, decode_lossy, listener_ingest};
 use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::PipelineState;
+use crate::server::drain::CONNECTION_DRAIN;
 use crate::server::ip_filter::IpFilter;
 use crate::server::kernel_drops::poll_kernel_drops;
 use crate::server::traits::BoundAddr;
@@ -46,9 +49,6 @@ static SYSLOG_UDP_WARN: AtomicU64 = AtomicU64::new(0);
 /// One read buffer: a whole datagram, or the kernel's 64 KiB cap on a run of
 /// datagrams coalesced by receive offload.
 const BUFFER_SIZE: usize = 64 * 1024;
-
-/// One datagram off the socket and its sender.
-type Datagram = (Bytes, SocketAddr);
 
 /// One UDP listener's settings.
 pub(super) struct UdpListener {
@@ -102,16 +102,17 @@ impl UdpListener {
         let drops = shutdown.child_token();
         let drop_metrics = Arc::clone(&self.metrics);
         let ports = local.map(|a| vec![a.port()]).unwrap_or_default();
-        let poller = tokio::spawn(poll_kernel_drops(
+        // Both tasks end with this one, so an aborted listener frees its port.
+        let poller = AbortOnDropHandle::new(tokio::spawn(poll_kernel_drops(
             ports,
             move |n| drop_metrics.add_records_dropped(TRANSPORT, DropReason::Kernel, n),
             drops.clone(),
-        ));
+        )));
 
         let this = Arc::new(self);
         let (handover, queued) = handover(this.queue_size);
         let reader = Arc::clone(&this).read(socket, batch, handover, shutdown.clone());
-        let reader = tokio::spawn(reader);
+        let reader = AbortOnDropHandle::new(tokio::spawn(reader));
         this.send(queued, &shutdown).await;
         if let Err(e) = reader.await {
             return Err(Error::Server(format!("syslog UDP reader: {e}")));
@@ -130,13 +131,15 @@ impl UdpListener {
         self: Arc<Self>,
         socket: UdpSocket,
         mut batch: Batch,
-        handover: Handover,
+        mut handover: Handover,
         shutdown: CancellationToken,
     ) {
+        let mut read = Read::default();
+        let mut stopping = pin!(shutdown.cancelled());
         loop {
             tokio::select! {
                 biased;
-                () = shutdown.cancelled() => return,
+                () = &mut stopping => return,
                 ready = socket.readable() => {
                     if let Err(e) = ready {
                         self.warn_recv(&e);
@@ -147,21 +150,16 @@ impl UdpListener {
             if let Err(e) = batch.receive(&socket) {
                 self.warn_recv(&e);
             }
-            let admitted = self.admit(&batch);
-            if admitted.is_empty() {
-                continue;
-            }
-            if let Err(lost) = handover.give(admitted) {
+            self.admit(&batch, &mut read);
+            if let Err(lost) = handover.give(&mut read) {
                 self.lose(DropReason::QueueFull, lost);
             }
         }
     }
 
-    /// The last read's datagrams the IP filter admits, copied out of the read
-    /// buffers.
-    fn admit(&self, batch: &Batch) -> Vec<Datagram> {
-        let mut bytes = BytesMut::with_capacity(batch.datagrams().map(|(d, _)| d.len()).sum());
-        let mut admitted = Vec::with_capacity(batch.datagrams().count());
+    /// Copy the last read's datagrams the IP filter admits into `read`.
+    fn admit(&self, batch: &Batch, read: &mut Read) {
+        read.clear();
         for (data, peer) in batch.datagrams() {
             // UDP has no connection to reject, so the filter runs per
             // datagram, before the payload is read.
@@ -171,59 +169,73 @@ impl UdpListener {
             self.metrics.inc_requests_total(TRANSPORT);
             self.metrics
                 .add_bytes_received(TRANSPORT, data.len() as u64);
-            bytes.extend_from_slice(data);
-            admitted.push((bytes.split().freeze(), peer));
+            read.push(data, peer);
         }
-        admitted
     }
 
     /// Count `lost` datagrams that were read and will not be sent.
     fn lose(&self, reason: DropReason, lost: usize) {
-        for _ in 0..lost {
-            self.metrics.inc_requests_error(TRANSPORT);
-        }
+        self.metrics.add_requests_error(TRANSPORT, lost as u64);
         self.metrics
             .add_records_dropped(TRANSPORT, reason, lost as u64);
     }
 
     /// Convert what the reader queued and hand it to the pipeline, in batches
-    /// of up to `batch_size`, until the reader stops and the queue is empty.
-    async fn send(&self, mut queued: mpsc::UnboundedReceiver<Chunk>, shutdown: &CancellationToken) {
+    /// of up to `batch_size`, until the reader stops and the queue is empty. The
+    /// queue gets as long after `shutdown` as a connection does, and what is
+    /// left in it is counted as dropped.
+    async fn send(&self, mut queued: Queued, shutdown: &CancellationToken) {
         let mut payloads: Vec<Bytes> = Vec::with_capacity(self.batch_size);
+        let mut held: Vec<Chunk> = Vec::new();
         let mut next: Option<Chunk> = None;
+        let mut overdue = pin!(async {
+            shutdown.cancelled().await;
+            tokio::time::sleep(CONNECTION_DRAIN).await;
+        });
+        let mut left = 0;
         loop {
             let first = match next.take() {
                 Some(chunk) => Some(chunk),
-                None => queued.recv().await,
+                None => queued.chunks.recv().await,
             };
             let Some(first) = first else {
-                return;
+                break;
             };
-            let mut count = first.datagrams.len();
-            let mut held = vec![first];
-            while let Ok(chunk) = queued.try_recv() {
-                if count + chunk.datagrams.len() > self.batch_size {
+            let mut count = first.read.len();
+            held.push(first);
+            while let Ok(chunk) = queued.chunks.try_recv() {
+                if count + chunk.read.len() > self.batch_size {
                     next = Some(chunk);
                     break;
                 }
-                count += chunk.datagrams.len();
+                count += chunk.read.len();
                 held.push(chunk);
             }
-            for (data, peer) in held.iter().flat_map(|chunk| &chunk.datagrams) {
-                if let Some(payload) = self.convert(data, *peer) {
+            for (data, peer) in held.iter().flat_map(|chunk| chunk.read.iter()) {
+                if let Some(payload) = self.convert(data, peer) {
                     payloads.push(payload);
                 }
             }
-            let lost = self.offer(&payloads).await;
+            let sent = tokio::select! {
+                biased;
+                sent = self.offer(&payloads) => sent,
+                () = &mut overdue => {
+                    left += payloads.len();
+                    Sent::Untaken
+                }
+            };
             payloads.clear();
+            for chunk in held.drain(..) {
+                queued.give_back(chunk);
+            }
             // A sink that stopped taking records must not hold up the exit.
-            if lost > 0 && shutdown.is_cancelled() {
+            if sent == Sent::Untaken && shutdown.is_cancelled() {
                 break;
             }
         }
-        let mut left = next.map_or(0, |chunk| chunk.datagrams.len());
-        while let Some(chunk) = queued.recv().await {
-            left += chunk.datagrams.len();
+        left += next.map_or(0, |chunk| chunk.read.len());
+        while let Some(chunk) = queued.chunks.recv().await {
+            left += chunk.read.len();
         }
         self.lose(DropReason::Shutdown, left);
     }
@@ -249,22 +261,23 @@ impl UdpListener {
     }
 
     /// Hand one batch to the pipeline. A datagram has no answer to carry a
-    /// retry, so every record not taken is gone, counted, and returned.
-    async fn offer(&self, payloads: &[Bytes]) -> usize {
+    /// retry, so every record not taken is gone, and counted.
+    async fn offer(&self, payloads: &[Bytes]) -> Sent {
         if payloads.is_empty() {
-            return 0;
+            return Sent::Settled;
         }
         let outcome = self
             .pipeline
             .process_batch(payloads, &listener_ingest())
             .await;
         let lost = payloads.len() - outcome.accepted;
-        for _ in 0..outcome.accepted {
-            self.metrics.inc_requests_success(TRANSPORT);
-        }
-        for _ in 0..lost {
-            self.metrics.inc_requests_error(TRANSPORT);
-        }
+        self.metrics
+            .add_requests_success(TRANSPORT, outcome.accepted as u64);
+        self.metrics.add_requests_error(TRANSPORT, lost as u64);
+        let sent = match outcome.unavailable {
+            Some(_) => Sent::Untaken,
+            None => Sent::Settled,
+        };
         let rejected = outcome.rejected as u64;
         self.metrics
             .add_records_dropped(TRANSPORT, DropReason::Rejected, rejected);
@@ -276,50 +289,146 @@ impl UdpListener {
         if let Some(e) = outcome.into_error() {
             debug!(error = %e, lost, "Syslog UDP batch not wholly taken");
         }
-        lost
+        sent
     }
 }
 
-/// One read's datagrams, holding their share of the queue until dropped.
-struct Chunk {
-    datagrams: Vec<Datagram>,
-    _share: OwnedSemaphorePermit,
+/// What the pipeline made of one batch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// Every record was taken, or refused for good.
+    Settled,
+    /// The pipeline stopped part way, or did not answer in time.
+    Untaken,
 }
 
-/// The reader's end of the queue to the pipeline.
+/// One read's datagrams, end to end in one buffer.
+#[derive(Default)]
+struct Read {
+    bytes: Vec<u8>,
+    /// Where each datagram ends in `bytes`, and its sender.
+    ends: Vec<(usize, SocketAddr)>,
+}
+
+impl Read {
+    fn push(&mut self, data: &[u8], peer: SocketAddr) {
+        self.bytes.extend_from_slice(data);
+        self.ends.push((self.bytes.len(), peer));
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+    }
+
+    /// The datagrams held.
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&[u8], SocketAddr)> {
+        let mut start = 0;
+        self.ends.iter().map(move |&(end, peer)| {
+            let data = &self.bytes[start..end];
+            start = end;
+            (data, peer)
+        })
+    }
+
+    /// The memory this takes.
+    fn size(&self) -> usize {
+        size_of::<Chunk>()
+            + self.bytes.capacity()
+            + self.ends.capacity() * size_of::<(usize, SocketAddr)>()
+    }
+}
+
+/// One read on its way to the pipeline, with its share of the queue until dropped.
+struct Chunk {
+    read: Read,
+    share: usize,
+    held: Arc<AtomicUsize>,
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        self.held.fetch_sub(self.share, Ordering::Relaxed);
+    }
+}
+
+/// Emptied reads kept for the reader to fill again.
+const SPARE_READS: usize = 4;
+
+/// The largest read kept to fill again.
+const SPARE_SIZE: usize = 64 * 1024;
+
+/// The reader's end of the queue to the pipeline. The queue is bounded by the
+/// memory in it, not by its length.
 struct Handover {
-    queue: mpsc::UnboundedSender<Chunk>,
-    free: Arc<Semaphore>,
+    chunks: mpsc::UnboundedSender<Chunk>,
+    spare: mpsc::Receiver<Read>,
+    held: Arc<AtomicUsize>,
     limit: usize,
 }
 
-/// A queue holding up to `limit` bytes of datagrams.
-fn handover(limit: usize) -> (Handover, mpsc::UnboundedReceiver<Chunk>) {
-    let (queue, queued) = mpsc::unbounded_channel();
-    let limit = limit.min(Semaphore::MAX_PERMITS);
-    let free = Arc::new(Semaphore::new(limit));
-    (Handover { queue, free, limit }, queued)
+/// The pipeline's end of the queue.
+struct Queued {
+    chunks: mpsc::UnboundedReceiver<Chunk>,
+    spare: mpsc::Sender<Read>,
+}
+
+/// A queue holding up to `limit` bytes of reads.
+fn handover(limit: usize) -> (Handover, Queued) {
+    let (queue, chunks) = mpsc::unbounded_channel();
+    let (give, spare) = mpsc::channel(SPARE_READS);
+    let handover = Handover {
+        chunks: queue,
+        spare,
+        held: Arc::default(),
+        limit,
+    };
+    let queued = Queued {
+        chunks,
+        spare: give,
+    };
+    (handover, queued)
 }
 
 impl Handover {
-    /// Queue one read without waiting, or `Err` with the datagrams lost when
-    /// there is no room for them.
-    fn give(&self, datagrams: Vec<Datagram>) -> std::result::Result<(), usize> {
-        let count = datagrams.len();
-        let size: usize = datagrams
-            .iter()
-            .map(|(data, _)| data.len() + size_of::<Datagram>())
-            .sum();
-        // A read larger than the whole queue goes in when the queue is empty.
-        let share = u32::try_from(size.min(self.limit)).unwrap_or(u32::MAX);
-        let Ok(share) = Arc::clone(&self.free).try_acquire_many_owned(share) else {
+    /// Queue `read` without waiting, leaving an empty one in its place, or
+    /// `Err` with the datagrams lost when there is no room for them.
+    fn give(&mut self, read: &mut Read) -> std::result::Result<(), usize> {
+        let count = read.len();
+        if count == 0 {
+            return Ok(());
+        }
+        let share = read.size();
+        // Only the reader adds, so the room seen here cannot shrink before the
+        // add. A read larger than the whole queue goes in when it is empty.
+        let held = self.held.load(Ordering::Relaxed);
+        if held > 0 && held + share > self.limit {
             return Err(count);
-        };
+        }
+        self.held.fetch_add(share, Ordering::Relaxed);
+        let empty = self.spare.try_recv().unwrap_or_default();
         let chunk = Chunk {
-            datagrams,
-            _share: share,
+            read: std::mem::replace(read, empty),
+            share,
+            held: Arc::clone(&self.held),
         };
-        self.queue.send(chunk).map_err(|_| count)
+        self.chunks.send(chunk).map_err(|_| count)
+    }
+}
+
+impl Queued {
+    /// Release a sent chunk's share, and its buffers to the reader.
+    fn give_back(&self, mut chunk: Chunk) {
+        if chunk.share <= SPARE_SIZE {
+            let mut read = std::mem::take(&mut chunk.read);
+            read.clear();
+            // Enough are waiting already.
+            let _ = self.spare.try_send(read);
+        }
     }
 }
 
@@ -403,23 +512,81 @@ impl Batch {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::config::{Config, RawCapture, SharedConfig};
 
     /// A full queue turns a read away with its datagram count, and takes one
     /// once the queue has room.
     #[test]
     fn a_full_handover_turns_a_read_away_until_there_is_room() {
         let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
-        let read = |n| vec![(Bytes::from(vec![0_u8; 100]), peer); n];
-        let (handover, mut queued) = handover(4 * (100 + size_of::<Datagram>()));
+        let read = |n: u8| {
+            let mut read = Read::default();
+            for i in 0..n {
+                read.push(&[i; 100], peer);
+            }
+            read
+        };
+        let limit = read(3).size() + read(1).size();
+        let (mut handover, mut queued) = handover(limit);
 
-        assert_eq!(handover.give(read(3)), Ok(()));
-        assert_eq!(handover.give(read(2)), Err(2));
-        assert_eq!(handover.give(read(1)), Ok(()));
-        assert_eq!(handover.give(read(1)), Err(1));
-        drop(queued.try_recv().unwrap());
-        drop(queued.try_recv().unwrap());
-        assert_eq!(handover.give(read(9)), Ok(()), "larger than the queue");
-        assert_eq!(handover.give(read(1)), Err(1));
+        assert_eq!(handover.give(&mut Read::default()), Ok(()), "nothing read");
+        assert_eq!(handover.give(&mut read(3)), Ok(()));
+        assert_eq!(handover.give(&mut read(2)), Err(2));
+        assert_eq!(handover.give(&mut read(1)), Ok(()));
+        assert_eq!(handover.give(&mut read(1)), Err(1));
+
+        let first = queued.chunks.try_recv().unwrap();
+        let sent: Vec<_> = first
+            .read
+            .iter()
+            .map(|(data, peer)| (data.to_vec(), peer))
+            .collect();
+        assert_eq!(sent, [0, 1, 2].map(|i| (vec![i; 100], peer)));
+        queued.give_back(first);
+        drop(queued.chunks.try_recv().unwrap());
+        let mut large = read(9);
+        assert_eq!(handover.give(&mut large), Ok(()), "larger than the queue");
+        assert!(large.len() == 0 && large.bytes.capacity() > 0, "no spare");
+        assert_eq!(handover.give(&mut read(1)), Err(1));
+    }
+
+    /// A record refused for good while the queue drains at shutdown costs
+    /// itself and none behind it.
+    #[tokio::test]
+    async fn a_refusal_at_shutdown_leaves_the_queue_draining() {
+        let mut config = Config::default();
+        config.destinations.default = "loader".into();
+        config.loader.transport = "memory".to_string();
+        config.validation.dlq_on_invalid = false;
+        config.validation.required_fields = vec!["hostname".to_string()];
+        let pipeline = PipelineState::new(SharedConfig::new(config), CancellationToken::new())
+            .await
+            .unwrap();
+        let udp = UdpListener {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ip_filter: IpFilter::from_config(&pipeline.config().server.ip_filter),
+            pipeline: Arc::new(pipeline),
+            metrics: Arc::default(),
+            converter: Converter::new(jiff::tz::Offset::UTC, RawCapture::OFF),
+            bound: BoundAddr::default(),
+            recv_buffer_size: 0,
+            batch_size: 1,
+            queue_size: 4096,
+        };
+        let (mut handover, queued) = handover(udp.queue_size);
+        for line in ["<14>no host", "<14>Oct 11 22:14:15 web01 app: a"] {
+            let mut read = Read::default();
+            read.push(line.as_bytes(), udp.bind_addr);
+            handover.give(&mut read).unwrap();
+        }
+        drop(handover);
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+
+        udp.send(queued, &shutdown).await;
+
+        assert_eq!(udp.metrics.get_requests_success(), 1);
+        assert_eq!(udp.metrics.get_records_dropped(), 1);
     }
 
     /// The receive buffer is asked for, and every datagram sent in a burst

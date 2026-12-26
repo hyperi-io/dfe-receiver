@@ -269,11 +269,56 @@ mod tests {
         }
     }
 
-    /// Datagrams are read while the pipeline waits on a destination that
-    /// accepts the connection and never answers.
+    /// A UDP listener on `pipeline` with a queue of `queue_size` bytes, and a
+    /// socket that sends to it.
+    async fn udp_listener(
+        pipeline: PipelineState,
+        queue_size: usize,
+    ) -> (
+        std::net::UdpSocket,
+        Arc<Metrics>,
+        CancellationToken,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let metrics = Arc::new(Metrics::default());
+        let bound = BoundAddr::default();
+        let shutdown = CancellationToken::new();
+        let udp = UdpListener {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ip_filter: IpFilter::from_config(&pipeline.config().server.ip_filter),
+            pipeline: Arc::new(pipeline),
+            metrics: Arc::clone(&metrics),
+            converter: Converter::new(jiff::tz::Offset::UTC, RawCapture::OFF),
+            bound: bound.clone(),
+            recv_buffer_size: 256 * 1024,
+            batch_size: 64,
+            queue_size,
+        };
+        let listener = tokio::spawn(udp.run(shutdown.clone()));
+        let addr = tokio::time::timeout(Duration::from_secs(5), bound.wait())
+            .await
+            .unwrap();
+        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sender.connect(addr).unwrap();
+        (sender, metrics, shutdown, listener)
+    }
+
+    /// Wait until `done` holds, or fail the test naming `what`.
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// While the pipeline waits on a destination that accepts the connection
+    /// and never answers, datagrams are read and queued up to the limit. A
+    /// shutdown then ends the listener in time, with every one counted.
     #[tokio::test]
-    async fn datagrams_are_read_while_the_pipeline_is_stalled() {
+    async fn a_stalled_pipeline_stops_neither_the_reads_nor_the_exit() {
         use crate::config::{Config, DestinationSpec, GrpcDestination, SharedConfig};
+        use crate::server::drain::CONNECTION_DRAIN;
 
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut config = Config::default();
@@ -289,51 +334,36 @@ mod tests {
                 kafka: None,
             },
         );
-        let pipeline = Arc::new(
-            PipelineState::new(SharedConfig::new(config.clone()), CancellationToken::new())
-                .await
-                .unwrap(),
-        );
-        let metrics = Arc::new(Metrics::default());
-        let bound = BoundAddr::default();
-        let shutdown = CancellationToken::new();
-        let udp = UdpListener {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            pipeline,
-            metrics: Arc::clone(&metrics),
-            converter: Converter::new(jiff::tz::Offset::UTC, RawCapture::OFF),
-            ip_filter: IpFilter::from_config(&config.server.ip_filter),
-            bound: bound.clone(),
-            recv_buffer_size: 256 * 1024,
-            batch_size: 64,
-            queue_size: 16 * 1024 * 1024,
-        };
-        let listener = tokio::spawn(udp.run(shutdown.clone()));
-        let addr = tokio::time::timeout(Duration::from_secs(5), bound.wait())
+        let pipeline = PipelineState::new(SharedConfig::new(config), CancellationToken::new())
             .await
             .unwrap();
+        let (sender, metrics, shutdown, listener) = udp_listener(pipeline, 64 * 1024).await;
 
-        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let read = async |count: u64| {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while metrics.get_requests_total() < count && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            metrics.get_requests_total()
-        };
-        sender.send_to(b"<14>host app: first", addr).unwrap();
-        assert_eq!(read(1).await, 1);
+        sender.send(b"<14>host app: first").unwrap();
+        wait_until("the first read", || metrics.get_requests_total() == 1).await;
         for _ in 0..50 {
-            sender.send_to(b"<14>host app: behind it", addr).unwrap();
+            sender.send(b"<14>host app: behind it").unwrap();
         }
-        assert_eq!(read(51).await, 51, "the reads stopped with the pipeline");
-        assert_eq!(
-            metrics.get_requests_success(),
-            0,
-            "the pipeline never stalled"
-        );
+        wait_until("reads behind it", || metrics.get_requests_total() == 51).await;
+        let settled = metrics.get_requests_success() + metrics.get_requests_error();
+        assert_eq!(settled, 0, "the pipeline never stalled");
 
-        listener.abort();
+        for _ in 0..20 {
+            sender.send(&[b'a'; 8 * 1024]).unwrap();
+        }
+        wait_until("every read", || metrics.get_requests_total() == 71).await;
+        assert!(metrics.get_records_dropped() > 0, "the queue has no bound");
+
+        shutdown.cancel();
+        let within = CONNECTION_DRAIN + Duration::from_secs(2);
+        tokio::time::timeout(within, listener)
+            .await
+            .expect("the drain has no end")
+            .unwrap()
+            .unwrap();
+        assert_eq!(metrics.get_requests_success(), 0);
+        assert_eq!(metrics.get_requests_error(), 71);
+        assert_eq!(metrics.get_records_dropped(), 71);
     }
 
     /// A datagram the pipeline cannot take is counted as dropped: UDP has no
@@ -356,44 +386,20 @@ mod tests {
             UsageSource::Reservations,
         );
         guard.add_bytes(1_000_000);
-        let pipeline = Arc::new(
-            PipelineState::with_governor(
-                SharedConfig::new(config.clone()),
-                CancellationToken::new(),
-                None,
-                Some(Arc::new(guard)),
-            )
-            .await
-            .unwrap(),
-        );
-        let metrics = Arc::new(Metrics::default());
-        let bound = BoundAddr::default();
-        let shutdown = CancellationToken::new();
-        let udp = UdpListener {
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            pipeline,
-            metrics: Arc::clone(&metrics),
-            converter: Converter::new(jiff::tz::Offset::UTC, RawCapture::OFF),
-            ip_filter: IpFilter::from_config(&config.server.ip_filter),
-            bound: bound.clone(),
-            recv_buffer_size: 256 * 1024,
-            batch_size: 64,
-            queue_size: 16 * 1024 * 1024,
-        };
-        let listener = tokio::spawn(udp.run(shutdown.clone()));
-        let addr = tokio::time::timeout(Duration::from_secs(5), bound.wait())
-            .await
-            .unwrap();
+        let pipeline = PipelineState::with_governor(
+            SharedConfig::new(config),
+            CancellationToken::new(),
+            None,
+            Some(Arc::new(guard)),
+        )
+        .await
+        .unwrap();
+        let (sender, metrics, shutdown, listener) = udp_listener(pipeline, 16 * 1024 * 1024).await;
 
-        let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         sender
-            .send_to(b"<14>Sep 25 10:00:00 host app: not taken", addr)
+            .send(b"<14>Sep 25 10:00:00 host app: not taken")
             .unwrap();
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while metrics.get_records_dropped() == 0 && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        wait_until("a drop", || metrics.get_records_dropped() > 0).await;
         shutdown.cancel();
         listener.await.unwrap().unwrap();
 

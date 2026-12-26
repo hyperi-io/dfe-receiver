@@ -179,6 +179,7 @@ impl Reader {
             if !crate::server::hold::until_ready(&self.pipeline, &self.metrics, &self.shutdown)
                 .await
             {
+                self.count_cut(&mut framed);
                 return;
             }
             let first = tokio::select! {
@@ -232,15 +233,12 @@ impl Reader {
                     Held::Settled { rejected } => (payloads.len() - rejected, rejected),
                     Held::Shutdown => (0, payloads.len()),
                 };
-                for _ in 0..taken {
-                    self.metrics.inc_requests_success(TRANSPORT);
-                }
-                for _ in 0..refused {
-                    self.metrics.inc_requests_error(TRANSPORT);
-                }
+                self.metrics.add_requests_success(TRANSPORT, taken as u64);
+                self.metrics.add_requests_error(TRANSPORT, refused as u64);
                 payloads.clear();
                 if held == Held::Shutdown {
                     debug!(peer = %self.peer_addr, "Syslog TCP connection closing (shutdown during a hold)");
+                    self.count_cut(&mut framed);
                     return;
                 }
             }

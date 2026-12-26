@@ -146,12 +146,17 @@ impl<S: ReceiverSink + 'static> SinkBackend<S> {
         }
     }
 
-    /// Whether the buffer or spool can take no more records.
+    /// Whether the buffer or spool can take no more records. A disk past its
+    /// usage limit counts only while the spool is in use, because a record the
+    /// destination takes never touches the disk.
     #[must_use]
     pub fn is_full(&self) -> bool {
         match self {
             SinkBackend::InMemory(buf) => buf.is_full(),
-            SinkBackend::Tiered(tiered) => !tiered.is_disk_available() || tiered.inner().is_full(),
+            SinkBackend::Tiered(tiered) => {
+                let spooling = tiered.spool_state().entries > 0;
+                (spooling && !tiered.is_disk_available()) || tiered.inner().is_full()
+            }
         }
     }
 
@@ -199,7 +204,8 @@ pub use scalo::memory::{MemoryGuard, MemoryGuardConfig, MemoryPressure};
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use super::*;
 
@@ -278,6 +284,130 @@ mod tests {
                 (*tiered).shutdown().await;
             }
         }
+    }
+
+    /// Refuses every record for a retry until it is up.
+    #[derive(Default)]
+    struct Outage {
+        up: AtomicBool,
+    }
+
+    #[async_trait]
+    impl ReceiverSink for Outage {
+        async fn send(&self, _topic: &str, _payload: Bytes) -> crate::error::Result<()> {
+            if self.up.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(Error::Transport("down".into()))
+            }
+        }
+
+        async fn flush(&self) -> crate::error::Result<()> {
+            Ok(())
+        }
+
+        fn is_healthy(&self) -> bool {
+            self.up.load(Ordering::SeqCst)
+        }
+    }
+
+    async fn spooling(
+        primary: Arc<Outage>,
+        config: scalo::tiered_sink::TieredSinkConfig,
+    ) -> SinkBackend<Outage> {
+        let adapter = adapter::ScaloSinkAdapter::new(primary, Rejects::default());
+        let tiered = scalo::tiered_sink::TieredSink::new(adapter, config)
+            .await
+            .expect("tiered sink");
+        SinkBackend::Tiered(Box::new(tiered))
+    }
+
+    /// Wait until `done` holds, or fail the test naming `what`.
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A buffer or spool filled in an outage reads full until the destination
+    /// is back and it drains. One record too large for it, turned away while
+    /// it is empty, never does.
+    #[tokio::test]
+    async fn a_backend_reads_full_until_it_drains() {
+        let dir = tempfile::tempdir().expect("spool dir");
+        for spool in [false, true] {
+            let primary = Arc::new(Outage::default());
+            let backend = if spool {
+                let mut config =
+                    scalo::tiered_sink::TieredSinkConfig::new(dir.path().join("spool"))
+                        .max_spool_bytes(4096);
+                config.compression = scalo::compression::Compression::NONE;
+                config.circuit_reset_timeout_ms = 200;
+                spooling(Arc::clone(&primary), config).await
+            } else {
+                let config = crate::config::BufferConfig {
+                    memory_limit: 4096,
+                    pressure_threshold: 1.0,
+                    ..Default::default()
+                };
+                SinkBackend::InMemory(InMemoryBuffer::new(Arc::clone(&primary), &config))
+            };
+            let backend = Arc::new(backend);
+            let _drain = Arc::clone(&backend).start_drain_task(CancellationToken::new());
+
+            let oversize = backend.send("t", Bytes::from(vec![b'x'; 8192])).await;
+            assert!(oversize.is_err() && !backend.is_full(), "spool {spool}");
+            let mut sent = 0;
+            // Few enough failures to leave the in-memory buffer's breaker shut.
+            while backend
+                .send("t", Bytes::from(vec![b'x'; 1500]))
+                .await
+                .is_ok()
+            {
+                sent += 1;
+                assert!(sent < 100, "spool {spool}: never filled");
+            }
+            assert!(backend.is_full(), "spool {spool}: filled and not full");
+
+            primary.up.store(true, Ordering::SeqCst);
+            wait_until("the drain", || !backend.is_full()).await;
+        }
+    }
+
+    /// A disk past its usage limit is no reason to turn records away while the
+    /// destination takes them, and is one once some are waiting on it.
+    #[tokio::test]
+    async fn a_full_disk_counts_only_while_the_spool_is_in_use() {
+        let dir = tempfile::tempdir().expect("spool dir");
+        let config = || scalo::tiered_sink::TieredSinkConfig::new(dir.path().join("spool"));
+        let primary = Arc::new(Outage::default());
+        let backend = spooling(Arc::clone(&primary), config()).await;
+        backend
+            .send("t", Bytes::from_static(b"{}"))
+            .await
+            .expect("spooled");
+        if let SinkBackend::Tiered(tiered) = backend {
+            (*tiered).shutdown().await;
+        }
+
+        let full_disk = scalo::tiered_sink::DiskAwareConfig {
+            max_usage_percent: f64::EPSILON,
+            poll_interval_secs: 1,
+        };
+        let backend = spooling(Arc::clone(&primary), config().disk_aware(full_disk)).await;
+        let SinkBackend::Tiered(tiered) = &backend else {
+            unreachable!("built as a spool");
+        };
+        wait_until("the disk check", || !tiered.is_disk_available()).await;
+        assert!(backend.is_full(), "a record waits and no more fit");
+
+        primary.up.store(true, Ordering::SeqCst);
+        wait_until("the drain", || !backend.is_full()).await;
+        assert!(!tiered.is_disk_available());
+        let sent = backend.send("t", Bytes::from_static(b"{}")).await;
+        sent.expect("the destination takes it");
     }
 
     /// The spool keeps its records across a restart; the producer's queue

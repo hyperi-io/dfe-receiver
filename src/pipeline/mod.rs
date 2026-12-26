@@ -2845,8 +2845,6 @@ mod tests {
         };
     }
 
-    /// The spillover thresholds an operator sets reach scalo's TieredSink,
-    /// under the bus's own directory.
     #[test]
     fn a_buffer_lease_follows_its_size_and_releases_on_drop() {
         let guard = Arc::new(MemoryGuard::with_usage_source(
@@ -2874,6 +2872,8 @@ mod tests {
         assert_eq!(guard.reserved_bytes(), 0);
     }
 
+    /// The spillover thresholds an operator sets reach scalo's TieredSink,
+    /// under the bus's own directory.
     #[test]
     fn spillover_settings_reach_the_tiered_sink() {
         let spillover = crate::config::SpilloverConfig {

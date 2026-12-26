@@ -16,6 +16,7 @@
 //! the buffer it ships in.
 
 use std::fmt;
+use std::net::Ipv6Addr;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -530,8 +531,8 @@ fn number(b: &[u8], at: usize, max: usize) -> Option<(u32, usize)> {
 
 /// The zone name and body after a Cisco stamp: ` EST: body`.
 ///
-/// With no fraction a token closing in a colon is as likely a host, so it is a
-/// zone only when spelt like one and followed by a `%` mnemonic.
+/// A token closing in a colon is as likely a host, so it is a zone only on two
+/// of three signs: a fraction before it, a zone's spelling, a `%` mnemonic after.
 fn zone_colon(after: &str, fractional: bool) -> Option<(&str, &str)> {
     let rest = after.strip_prefix(' ')?;
     let len = rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
@@ -541,7 +542,8 @@ fn zone_colon(after: &str, fractional: bool) -> Option<(&str, &str)> {
         return None;
     }
     let body = body.trim_start();
-    (fractional || (spelt_as_a_zone(name) && body.starts_with('%'))).then_some((name, body))
+    let signs = [fractional, spelt_as_a_zone(name), body.starts_with('%')];
+    (signs.into_iter().filter(|sign| *sign).count() >= 2).then_some((name, body))
 }
 
 /// Three to five capitals ending in `T`, as most zone names do, or `UTC` or `MSK`.
@@ -568,8 +570,9 @@ fn header_fields(fields: &str) -> (Option<&str>, Option<Tag<'_>>, &str) {
     if first.is_empty() {
         return (None, None, "");
     }
-    // No host name opens a JSON value, so the line has none and its body is whole.
-    if first.starts_with(['{', '[']) {
+    // No host but a bracketed IPv6 address opens like a JSON value, so the line
+    // has none and its body is whole.
+    if first.starts_with(['{', '[']) && !is_bracketed_ipv6(first) {
         return (None, None, fields);
     }
     if let Some(host) = first.strip_suffix(':') {
@@ -588,6 +591,14 @@ fn header_fields(fields: &str) -> (Option<&str>, Option<Tag<'_>>, &str) {
         Some(tag) => (hostname, Some(tag), after.trim_start()),
         None => (hostname, None, rest),
     }
+}
+
+/// `[2001:db8::1]`.
+fn is_bracketed_ipv6(token: &str) -> bool {
+    token
+        .strip_prefix('[')
+        .and_then(|t| t.strip_suffix(']'))
+        .is_some_and(|address| address.parse::<Ipv6Addr>().is_ok())
 }
 
 /// The token up to the first whitespace, and the text after it.
@@ -1282,6 +1293,39 @@ mod tests {
             "[1, 2]",
         ),
         case(
+            "bracketed_ipv6_host",
+            "<14>Oct 11 22:14:15 [2001:db8::1] app: hello",
+            Some("[2001:db8::1]"),
+            Some("app"),
+            None,
+            "hello",
+        ),
+        // A name before a colon is a zone only on two of three signs.
+        case(
+            "host_colon_after_a_fraction",
+            "<14>Oct 11 22:14:15.123 web01: hello",
+            Some("web01"),
+            None,
+            None,
+            "hello",
+        ),
+        case(
+            "zone_spelling_too_short",
+            "<14>Oct 11 22:14:15 AT: %X-4-Y: hello",
+            Some("AT"),
+            None,
+            None,
+            "%X-4-Y: hello",
+        ),
+        case(
+            "zone_spelling_too_long",
+            "<14>Oct 11 22:14:15 ABCDET: %X-4-Y: hello",
+            Some("ABCDET"),
+            None,
+            None,
+            "%X-4-Y: hello",
+        ),
+        case(
             "json_no_space_after_colon",
             "<14>Oct 11 22:14:15 {\"a\": 1}",
             None,
@@ -1334,6 +1378,12 @@ mod tests {
                 Some("45"), Some("AEDT"), "2026-03-01T18:46:11.407+10:00"),
             ("<189>*Mar  1 18:46:11 EST: %X-4-Y: text",
                 None, Some("EST"), "2026-03-01T18:46:11+10:00"),
+            ("<189>2026-03-01T18:46:11.407+02:00 UTC: %X-4-Y: text",
+                None, Some("UTC"), "2026-03-01T18:46:11.407+02:00"),
+            ("<189>*Mar  1 18:46:11 MSK: %X-4-Y: text",
+                None, Some("MSK"), "2026-03-01T18:46:11+10:00"),
+            ("<189>*Mar  1 18:46:11.407 Site9: %X-4-Y: text",
+                None, Some("Site9"), "2026-03-01T18:46:11.407+10:00"),
             ("<189>7: Mar  1 18:46:11.407: %X-4-Y: text",
                 Some("7"), None, "2026-03-01T18:46:11.407+10:00"),
             ("<189>Mar  1 18:46:11: %X-4-Y: text",

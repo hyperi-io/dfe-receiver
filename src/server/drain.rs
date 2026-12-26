@@ -28,7 +28,8 @@ use crate::pipeline::acks;
 
 /// How long the connections still open at shutdown get to finish: past the
 /// hold a held answer keeps, with time to write it.
-const CONNECTION_DRAIN: Duration = acks::SHUTDOWN_HOLD.saturating_add(Duration::from_secs(1));
+pub(crate) const CONNECTION_DRAIN: Duration =
+    acks::SHUTDOWN_HOLD.saturating_add(Duration::from_secs(1));
 
 /// The connection tasks of one listener.
 #[derive(Default)]
@@ -433,25 +434,51 @@ mod tests {
         Some(answer)
     }
 
-    /// A frame its connection ends part way through is counted as dropped.
+    /// A frame its connection ends part way through is counted as dropped,
+    /// whether the client or a shutdown ends it.
     #[tokio::test]
     async fn a_cut_frame_is_counted_as_dropped() {
-        let cases: [(&str, &[u8]); 4] = [
-            ("syslog", b"40 <14>cut short"),
-            ("syslog", b"<14>no newline yet"),
-            ("gelf", br#"{"short_message":"no delimiter"}"#),
-            ("fluent", b"\x93\xa3tag"),
+        let fluent_cut = [fluent_chunk(), b"\x93\xa3tag".to_vec()].concat();
+        let cases: [(&str, bool, &[u8], u64); 7] = [
+            ("syslog", false, b"40 <14>cut short", 1),
+            // A line with no newline is still a record.
+            ("syslog", false, b"<14>no newline yet", 0),
+            ("gelf", false, br#"{"short_message":"no delimiter"}"#, 1),
+            ("fluent", false, b"\x93\xa3tag", 1),
+            ("syslog", true, b"<14>whole\n40 <14>cut short", 1),
+            (
+                "gelf",
+                true,
+                b"{\"version\":\"1.1\",\"host\":\"h\",\"short_message\":\"a\"}\0{\"cut",
+                1,
+            ),
+            ("fluent", true, &fluent_cut, 1),
         ];
-        let mut got = Vec::new();
-        for (name, sent) in cases {
-            let (mut client, metrics, _shutdown) = serving(name, 1_000_000).await;
+        let mut wrong = Vec::new();
+        for (name, by_shutdown, sent, dropped) in cases {
+            let (mut client, metrics, shutdown) = serving(name, 1_000_000).await;
             client.write_all(sent).await.unwrap();
-            client.shutdown().await.unwrap();
+            if by_shutdown {
+                // The whole frame ahead of the cut one shows both were read.
+                let read = async {
+                    while metrics.get_requests_success() == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), read)
+                    .await
+                    .unwrap();
+                shutdown.cancel();
+            } else {
+                client.shutdown().await.unwrap();
+            }
             closed(&mut client).await;
-            got.push(metrics.get_records_dropped());
+            let got = metrics.get_records_dropped();
+            if got != dropped {
+                wrong.push((name, by_shutdown, got, dropped));
+            }
         }
-        // The line with no newline is still a record.
-        assert_eq!(got, [1, 0, 1, 1]);
+        assert_eq!(wrong, [], "listener, ended by shutdown, got, want");
     }
 
     /// Whole messages read along with another are not held against the limit.

@@ -392,23 +392,39 @@ impl Metrics {
     /// Increment successful requests counter.
     #[inline]
     pub fn inc_requests_success(&self, transport: &str) {
-        self.requests_success.fetch_add(1, Ordering::Relaxed);
+        self.add_requests_success(transport, 1);
+    }
+
+    /// Count `count` successful requests.
+    pub fn add_requests_success(&self, transport: &str, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.requests_success.fetch_add(count, Ordering::Relaxed);
         metrics::counter!(
             "receiver_requests_success_total",
             "transport" => transport.to_string()
         )
-        .increment(1);
+        .increment(count);
     }
 
     /// Increment error requests counter.
     #[inline]
     pub fn inc_requests_error(&self, transport: &str) {
-        self.requests_error.fetch_add(1, Ordering::Relaxed);
+        self.add_requests_error(transport, 1);
+    }
+
+    /// Count `count` failed requests.
+    pub fn add_requests_error(&self, transport: &str, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.requests_error.fetch_add(count, Ordering::Relaxed);
         metrics::counter!(
             "receiver_requests_error_total",
             "transport" => transport.to_string()
         )
-        .increment(1);
+        .increment(count);
     }
 
     // ======================================================================
@@ -1752,7 +1768,9 @@ mod tests {
             (Closed, false),
         ] {
             metrics.set_circuit_state(state, 0);
+            metrics.update_scaling();
             assert_eq!(metrics.is_circuit_open(), down, "{state:?}");
+            assert_eq!(metrics.scaling.snapshot().circuit_open, down, "{state:?}");
         }
     }
 
@@ -1952,8 +1970,12 @@ mod tests {
         metrics.add_records_dropped("syslog", DropReason::Unavailable, 2);
         metrics.add_records_dropped("fluent", DropReason::Rejected, 1);
         metrics.add_records_dropped("gelf", DropReason::Shutdown, 0);
+        metrics.add_records_dropped("syslog", DropReason::QueueFull, 4);
+        metrics.add_records_dropped("lumberjack", DropReason::Incomplete, 1);
 
-        assert_eq!(metrics.get_records_dropped(), 3);
+        assert_eq!(metrics.get_records_dropped(), 8);
+        assert_eq!(DropReason::QueueFull.label(), "queue_full");
+        assert_eq!(DropReason::Incomplete.label(), "incomplete");
     }
 
     #[test]

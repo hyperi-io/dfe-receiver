@@ -315,7 +315,6 @@ mod tests {
         assert_eq!(metrics.get_requests_success(), 0);
     }
 
-    /// A record refused for good is not retried: it is counted as dropped.
     /// A stream reads on at once with no pressure, waits while there is some,
     /// and stops reading at shutdown.
     #[tokio::test]
@@ -342,6 +341,7 @@ mod tests {
         assert!(!until_ready(&pipeline, &metrics, &shutdown).await);
     }
 
+    /// A record refused for good is not retried: it is counted as dropped.
     #[tokio::test]
     async fn a_rejected_record_is_not_held() {
         let pipeline = pipeline().await;

@@ -112,7 +112,9 @@ impl<S: ReceiverSink + 'static> ScaloSinkAdapter<S> {
         } else {
             self.confirm(records).await
         };
-        if matches!(sent, SendResult::Ok) {
+        // Every delivery comes here, and a store takes the cache line from the
+        // other cores even when nothing changes.
+        if matches!(sent, SendResult::Ok) && self.is_full() {
             self.full.store(false, Ordering::Relaxed);
         }
         sent
