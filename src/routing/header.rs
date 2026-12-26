@@ -170,7 +170,7 @@ pub(super) fn value_span(raw: &[u8], field: &str) -> Option<(usize, usize)> {
 
 /// Swap the value at `at` for `ms` in the record's bytes, keep the value it
 /// held as `_timestamp_received_original`, and append the rest. Falls back to
-/// the parse when `at` is not a value inside the record's braces.
+/// [`rewrite`] when `at` is not a value inside the record's braces.
 fn swap(raw: &Bytes, header: &Header<'_>, ms: u128, (start, end): (usize, usize)) -> Result<Bytes> {
     let close = raw.iter().rposition(|&b| b == b'}');
     let (Some(close), Some(held)) = (close, raw.get(start..end)) else {
@@ -468,7 +468,7 @@ mod tests {
         );
     }
 
-    /// A span that is not a value inside the braces falls back to the parse.
+    /// A span that is not a value inside the braces falls back to the splice.
     #[test]
     fn a_swap_at_no_value_falls_back_to_the_parse() {
         let record = r#"{"_timestamp_received":5}"#;

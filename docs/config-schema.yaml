@@ -576,10 +576,11 @@ $defs:
         default: 10485760
       max_request_memory:
         description: |-
-          Most memory in bytes one request, or one Fluent Forward message, may take
-          while it is decoded, converted and sent, estimated from its wire form
-          before it is decoded. One past it is refused for good: a 400,
-          `INVALID_ARGUMENT`, or a closed Fluent connection. Zero, the default, is
+          Most memory in bytes one request, or one Fluent Forward or GELF message,
+          may take while it is decoded, converted and sent, estimated from its wire
+          form before it is decoded. A request past it gets a 400 or
+          `INVALID_ARGUMENT`. A Fluent Forward message with a `chunk` closes its
+          connection, and any other message is dropped alone. Zero, the default, is
           three quarters of the memory guard's limit, which is also the most it can
           be.
         type: integer
@@ -2285,9 +2286,9 @@ $defs:
     description: |-
       How an event is emitted: one per packet, or one per flow record.
 
-      Raw record retention is no longer a mode. It is
-      `flow.raw_capture.enabled`, which composes with either mode and writes
-      the common-header `_raw` field like every other transport.
+      Raw record retention is `flow.raw_capture.enabled`, which composes with
+      either mode and writes the common-header `_raw` field like every other
+      transport.
     type: string
     enum:
     - canonical
@@ -2724,18 +2725,19 @@ $defs:
       file_max_bytes:
         description: |-
           Rotate the DLQ file before a write that would take it past this many
-          bytes. It rotates each day as well, and keeps no more of one record
-          than three quarters of this. 0 = by day alone, each record whole.
+          bytes. It rotates each day as well, and keeps a little under three
+          quarters of this of one record, and 1 KiB at least. 0 = by day alone,
+          each record whole.
         type: integer
         format: uint64
         minimum: 0
         default: 33554432
       file_max_files:
         description: |-
-          Rotated DLQ files kept, the oldest deleted first. With
-          `file_max_bytes` this bounds the disk the file DLQ keeps: 960 MiB by
-          default, inside the 1 GiB volume the chart mounts. 0 = no limit but
-          the 30 days every rotated file has.
+          Rotated DLQ files kept, the oldest deleted first. These and the one
+          being written, each up to `file_max_bytes`, are the disk the file DLQ
+          takes, so keep the total under the volume's limit. 0 = no limit but the
+          30 days every rotated file has.
         type: integer
         format: uint32
         minimum: 0

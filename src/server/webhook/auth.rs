@@ -163,10 +163,51 @@ impl CallerAuth {
         body: &[u8],
         now: SystemTime,
     ) -> std::result::Result<(), AuthFailure> {
-        match self {
-            Self::Hmac(verifier) => verifier.verify(headers, body, now),
-            Self::Header(verifier) => verifier.verify(headers),
+        match self.verify_headers(headers, now)? {
+            Some(signed) => signed.verify(body),
+            None => Ok(()),
         }
+    }
+
+    /// Check what the headers of one request prove, before its body is read.
+    /// Returns the signature its body has still to match, `None` for a caller
+    /// that signs nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the check that failed.
+    pub fn verify_headers<'a>(
+        &'a self,
+        headers: &'a HeaderMap,
+        now: SystemTime,
+    ) -> std::result::Result<Option<Signed<'a>>, AuthFailure> {
+        match self {
+            Self::Hmac(verifier) => verifier.verify_headers(headers, now).map(Some),
+            Self::Header(verifier) => verifier.verify(headers).map(|()| None),
+        }
+    }
+}
+
+/// A signature inside its replay window, not yet checked against a body.
+pub struct Signed<'a> {
+    verifier: &'a HmacVerifier,
+    timestamp: &'a str,
+    tag: Vec<u8>,
+}
+
+impl Signed<'_> {
+    /// Check the signature against the `body` it came with.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthFailure::InvalidSignature`] where it doesn't match.
+    pub fn verify(&self, body: &[u8]) -> std::result::Result<(), AuthFailure> {
+        let mut message = Vec::with_capacity(self.timestamp.len() + 1 + body.len());
+        message.extend_from_slice(self.timestamp.as_bytes());
+        message.push(b'.');
+        message.extend_from_slice(body);
+        hmac::verify(&self.verifier.key.read(), &message, &self.tag)
+            .map_err(|_| AuthFailure::InvalidSignature)
     }
 }
 
@@ -254,10 +295,6 @@ impl HmacVerifier {
 
     /// Verify the signature and the replay window for one request.
     ///
-    /// The window is checked first: a stale timestamp fails without an HMAC
-    /// computation, and a replayed request reports as stale rather than
-    /// invalid.
-    ///
     /// # Errors
     ///
     /// Returns the check that failed.
@@ -267,6 +304,19 @@ impl HmacVerifier {
         body: &[u8],
         now: SystemTime,
     ) -> std::result::Result<(), AuthFailure> {
+        self.verify_headers(headers, now)?.verify(body)
+    }
+
+    /// Verify the replay window and read the signature of one request.
+    ///
+    /// The window is checked first: a stale timestamp fails without an HMAC
+    /// computation, and a replayed request reports as stale rather than
+    /// invalid.
+    fn verify_headers<'a>(
+        &'a self,
+        headers: &'a HeaderMap,
+        now: SystemTime,
+    ) -> std::result::Result<Signed<'a>, AuthFailure> {
         let timestamp = headers
             .get(&self.timestamp_header)
             .ok_or(AuthFailure::MissingTimestamp)?
@@ -294,19 +344,17 @@ impl HmacVerifier {
             .strip_prefix("sha256=")
             .or_else(|| signature.strip_prefix("SHA256="))
             .unwrap_or(signature);
-        let expected = HEXLOWER_PERMISSIVE
+        let tag = HEXLOWER_PERMISSIVE
             .decode(hex.as_bytes())
             .map_err(|_| AuthFailure::InvalidSignature)?;
-        if expected.len() != hmac::HMAC_SHA256.digest_algorithm().output_len() {
+        if tag.len() != hmac::HMAC_SHA256.digest_algorithm().output_len() {
             return Err(AuthFailure::InvalidSignature);
         }
-
-        let mut message = Vec::with_capacity(timestamp.len() + 1 + body.len());
-        message.extend_from_slice(timestamp.as_bytes());
-        message.push(b'.');
-        message.extend_from_slice(body);
-        hmac::verify(&self.key.read(), &message, &expected)
-            .map_err(|_| AuthFailure::InvalidSignature)
+        Ok(Signed {
+            verifier: self,
+            timestamp,
+            tag,
+        })
     }
 }
 

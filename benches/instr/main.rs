@@ -81,6 +81,7 @@ mod linux {
     #[library_benchmark(setup = setup_w1, teardown = teardown)]
     #[bench::control_copy_batch_b100("control_copy_batch_b100")]
     #[bench::split_batch_b100("split_batch_b100")]
+    #[bench::split_events_batch_b100("split_events_batch_b100")]
     #[bench::depth_batch_b100("depth_batch_b100")]
     #[bench::validate_batch_b100("validate_batch_b100")]
     #[bench::route_batch_b100("route_batch_b100")]

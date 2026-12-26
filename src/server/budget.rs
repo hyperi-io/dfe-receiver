@@ -349,7 +349,6 @@ impl Field {
         }
     }
 
-    /// One message.
     pub const fn one(tag: u32, shape: &'static Shape) -> Self {
         Self::new(tag, 0, Holds::Message(shape))
     }
@@ -368,7 +367,6 @@ impl Field {
         field
     }
 
-    /// A list of strings.
     pub const fn strings(tag: u32) -> Self {
         Self::new(tag, size_of::<String>(), Holds::Text)
     }

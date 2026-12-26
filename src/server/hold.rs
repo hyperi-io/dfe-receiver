@@ -31,8 +31,9 @@ use crate::tenancy::Ingest;
 pub(crate) enum Held {
     /// Every record was settled, and this many were refused for good.
     Settled { rejected: usize },
-    /// Shutdown came first, and the records not yet taken were dropped.
-    Shutdown,
+    /// Shutdown came first, with this many refused or not yet taken, all of
+    /// them dropped.
+    Shutdown { dropped: usize },
 }
 
 /// Offer `payloads` from `ingest` to the pipeline until every one is settled
@@ -83,7 +84,7 @@ pub(crate) async fn hold(
             () = shutdown.cancelled() => {
                 metrics.add_records_dropped(transport, DropReason::Rejected, rejected as u64);
                 metrics.add_records_dropped(transport, DropReason::Shutdown, pending.len() as u64);
-                return Held::Shutdown;
+                return Held::Shutdown { dropped: rejected + pending.len() };
             }
             () = tokio::time::sleep(Backoff::TRANSIENT.delay(failures)) => {}
         }
@@ -120,7 +121,7 @@ pub(crate) async fn hold_until_settled(
             metrics.inc_requests_error(transport);
             true
         }
-        Held::Shutdown => {
+        Held::Shutdown { .. } => {
             metrics.inc_requests_error(transport);
             false
         }

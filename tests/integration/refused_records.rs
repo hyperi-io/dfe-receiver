@@ -401,8 +401,8 @@ async fn remote_write_answers_503_when_part_of_a_write_is_not_taken() {
     assert_eq!(metrics.get_requests_success(), 0);
 }
 
-/// The webhook answers 503 when part of an array body was not taken. It used
-/// to answer 202 once any record landed.
+/// The webhook answers 503 when part of an array body was not taken, though
+/// other records of it landed.
 #[tokio::test]
 async fn webhook_answers_503_when_part_of_a_body_is_not_taken() {
     const SECRET: &str = "a-static-shared-secret";

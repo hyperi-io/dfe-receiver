@@ -31,7 +31,7 @@
 //! - `receiver_rate_limited_total` - Requests the per-IP rate limit refused with 429, by transport
 //! - `receiver_connections_closed_total` - Connections closed for a connection limit, by transport and reason
 //! - `receiver_tls_handshake_failures_total` - TLS failures
-//! - `receiver_header_replaced_total` - Records whose `_timestamp_received`, `_source` or `_org_id` a sender wrote and the receiver replaced, by `path` (`swap` for the byte swap, `parse` for the parse fallback)
+//! - `receiver_header_replaced_total` - Records whose `_timestamp_received`, `_source` or `_org_id` a sender wrote and the receiver replaced, by `path` (`swap` for its time alone, `parse` for a splice that finds every key)
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -63,19 +63,6 @@ pub fn count_lossy_decode(transport: &'static str) {
         "transport" => transport
     )
     .increment(1);
-}
-
-/// Count `count` entries on `transport` skipped as malformed while the rest of
-/// their message is kept, for a converter that holds no [`Metrics`].
-pub fn count_parse_failures(transport: &'static str, count: u64) {
-    if count == 0 {
-        return;
-    }
-    metrics::counter!(
-        "receiver_parse_failures_total",
-        "transport" => transport
-    )
-    .increment(count);
 }
 
 /// Reason for authentication failure (for metrics labels).
@@ -188,14 +175,15 @@ pub enum DropReason {
     Oversize,
     /// Lost by the kernel before the listener read it: a full UDP receive buffer.
     Kernel,
-    /// Read off a UDP socket with the queue to the pipeline full.
+    /// Read off a UDP socket, and more than the queue to the pipeline had room
+    /// for.
     QueueFull,
     /// Part of a frame in hand when its connection ended.
     Incomplete,
 }
 
 impl DropReason {
-    fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Unavailable => "unavailable",
             Self::Rejected => "rejected",
@@ -381,7 +369,6 @@ impl Metrics {
         self.add_requests_success(transport, 1);
     }
 
-    /// Count `count` successful requests.
     pub fn add_requests_success(&self, transport: &'static str, count: u64) {
         if count == 0 {
             return;
@@ -400,7 +387,6 @@ impl Metrics {
         self.add_requests_error(transport, 1);
     }
 
-    /// Count `count` failed requests.
     pub fn add_requests_error(&self, transport: &'static str, count: u64) {
         if count == 0 {
             return;
@@ -480,13 +466,21 @@ impl Metrics {
     /// validation-failure counter (encoding category).
     #[inline]
     pub fn inc_parse_failure(&self, transport: &'static str) {
+        self.add_parse_failures(transport, 1);
+    }
+
+    /// [`inc_parse_failure`](Self::inc_parse_failure) for `count` records of one
+    /// message.
+    pub fn add_parse_failures(&self, transport: &'static str, count: u64) {
         metrics::counter!(
             "receiver_parse_failures_total",
             "transport" => transport
         )
-        .increment(1);
+        .increment(count);
         if let Some(ref dfe) = self.dfe {
-            dfe.validation_failure(RlValidationReason::EncodingError);
+            for _ in 0..count {
+                dfe.validation_failure(RlValidationReason::EncodingError);
+            }
         }
     }
 
@@ -1157,7 +1151,7 @@ const RECEIVER_SERIES: &[SeriesSpec] = &[
         "receiver_header_replaced_total",
         MetricType::Counter,
         &["path"],
-        "Records whose _timestamp_received, _source or _org_id a sender wrote and the receiver replaced, by path: swap for the byte swap, parse for the parse fallback",
+        "Records whose _timestamp_received, _source or _org_id a sender wrote and the receiver replaced, by path: swap for its time alone, parse for a splice that finds every key",
     ),
     (
         "receiver_lossy_decodes_total",

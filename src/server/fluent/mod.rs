@@ -17,7 +17,6 @@
 pub mod convert;
 pub mod scan;
 
-use std::fmt;
 use std::future::poll_fn;
 use std::io;
 use std::mem::MaybeUninit;
@@ -28,7 +27,6 @@ use std::sync::atomic::AtomicU64;
 use std::task::{Poll, ready};
 use std::time::Duration;
 
-use bytes::Bytes;
 use scalo::backoff::Backoff;
 use scalo::logger::log_debounced;
 use scalo::tls::ServerTlsOptions;
@@ -37,6 +35,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::buffer::Disposal;
 use crate::config::FluentConfig;
 use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
@@ -51,7 +50,7 @@ use crate::server::listen::{Sampled, listen};
 use crate::server::raw_tcp::{RawTcp, Serve};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
-use convert::{Refused, Wire, extract_chunk_id, unsupported_compression};
+use convert::{Converted, Refused, Wire, extract_chunk_id, unsupported_compression};
 use scan::{Scan, Scanner};
 
 /// The transport label the Fluent Forward listener counts under.
@@ -77,8 +76,15 @@ async fn send_ack<S: AsyncWrite + Unpin>(stream: &mut S, chunk: &str, peer_addr:
         rmpv::Value::String(chunk.into()),
     )]);
     let mut ack_buf = Vec::new();
-    if rmpv::encode::write_value(&mut ack_buf, &ack).is_ok()
-        && let Err(e) = stream.write_all(&ack_buf).await
+    if rmpv::encode::write_value(&mut ack_buf, &ack).is_err() {
+        return;
+    }
+    let sent = async {
+        stream.write_all(&ack_buf).await?;
+        // TLS holds a write back until it is flushed.
+        stream.flush().await
+    };
+    if let Err(e) = sent.await
         && let Some(total) = ACK_FAILED.due()
     {
         warn!(peer = %peer_addr, error = %e, total, "Failed to send Fluent ACK (1 in 100)");
@@ -93,21 +99,107 @@ fn refuse_oversize(bytes: usize, limit: usize, peer_addr: SocketAddr, metrics: &
     }
 }
 
-/// Count and log a message that can't be read, for `why`.
-fn refuse_unreadable(why: impl fmt::Display, peer_addr: SocketAddr, metrics: &Metrics) {
-    if let Some(total) = UNREADABLE.due() {
-        warn!(peer = %peer_addr, error = %why, total, "Fluent Forward message can't be read, closing the connection (1 in 100)");
-    }
-    metrics.inc_parse_failure(TRANSPORT);
+/// Count a message refused for `reason` before the end of it was found.
+fn refuse_unfinished(reason: DropReason, metrics: &Metrics) {
+    metrics.inc_requests_total(TRANSPORT);
     metrics.inc_requests_error(TRANSPORT);
+    metrics.add_records_dropped(TRANSPORT, reason, 1);
+}
+
+/// Count and log a whole message not taken for `e`, and return the reason its
+/// records are dropped for.
+fn refuse_whole(
+    e: &Refused,
+    sent_again: bool,
+    peer_addr: SocketAddr,
+    metrics: &Metrics,
+) -> DropReason {
+    if log_debounced(&NOT_TAKEN_LOGGED, REFUSAL_LOG_INTERVAL_MS) {
+        warn!(peer = %peer_addr, error = %e, sent_again, "Fluent Forward message not taken");
+    }
+    metrics.inc_requests_error(TRANSPORT);
+    if matches!(e, Refused::TooBig(_)) {
+        metrics.inc_body_size_rejected(TRANSPORT);
+        DropReason::Rejected
+    } else {
+        metrics.record_backpressure();
+        DropReason::Unavailable
+    }
+}
+
+/// Bytes off the wire that no record could be made of.
+struct Unread<'a> {
+    bytes: &'a [u8],
+    why: String,
+    records: u64,
+    /// Its sender keeps the message until it is acknowledged.
+    sent_again: bool,
+}
+
+impl<'a> Unread<'a> {
+    /// All of `message` where it isn't Forward, or the entries of it that
+    /// aren't records.
+    fn in_message(
+        message: &'a [u8],
+        records: &'a std::result::Result<Converted, Refused>,
+        sent_again: bool,
+    ) -> Option<Self> {
+        let (bytes, why, records) = match records {
+            Ok(converted) if converted.skips > 0 => {
+                let why = "an entry is not a time and a map".to_owned();
+                (&converted.skipped[..], why, converted.skips)
+            }
+            Err(Refused::Malformed(e)) => {
+                let records = Wire::of(message).records() as u64;
+                (message, e.public_message(), records)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            bytes,
+            why,
+            records,
+            sent_again,
+        })
+    }
+
+    /// Dead-letter them, which comes before their message is acknowledged.
+    /// While the DLQ can't take them the connection is held, unless the sender
+    /// keeps the message. An error is why the connection has to close, with
+    /// nothing counted as dropped yet.
+    async fn set_aside(
+        &self,
+        pipeline: &PipelineState,
+        metrics: &Metrics,
+        shutdown: &CancellationToken,
+    ) -> std::result::Result<(), DropReason> {
+        metrics.add_parse_failures(TRANSPORT, self.records);
+        let mut failures = 0_u32;
+        loop {
+            match pipeline.set_aside(self.bytes.to_vec(), &self.why).await {
+                Disposal::DeadLettered => return Ok(()),
+                Disposal::Dropped => {
+                    metrics.add_records_dropped(TRANSPORT, DropReason::Rejected, self.records);
+                    return Ok(());
+                }
+                Disposal::Refused => metrics.record_backpressure(),
+            }
+            if self.sent_again {
+                return Err(DropReason::Unavailable);
+            }
+            failures = failures.saturating_add(1);
+            let wait = tokio::time::sleep(Backoff::TRANSIENT.delay(failures));
+            if shutdown.run_until_cancelled(wait).await.is_none() {
+                return Err(DropReason::Shutdown);
+            }
+        }
+    }
 }
 
 /// What one message off the wire came to.
 enum Read {
     /// Its chunk id, and its records or why there are none.
-    Message(Option<String>, std::result::Result<Vec<Bytes>, Refused>),
-    /// Not MessagePack.
-    Undecodable(rmpv::decode::Error),
+    Message(Option<String>, std::result::Result<Converted, Refused>),
     /// Compressed with a codec the receiver can't read.
     Unsupported(String),
 }
@@ -119,14 +211,25 @@ fn read_message(message: &[u8], tally: Option<&Tally>, room: usize, limit: usize
     if let Err(refused) = convert::hold(decoded.max(room)) {
         return Read::Message(None, Err(refused));
     }
-    let msg = match rmpv::decode::read_value(&mut &message[..]) {
-        Ok(msg) => msg,
-        Err(e) => return Read::Undecodable(e),
+    let (chunk, records) = match rmpv::decode::read_value(&mut &message[..]) {
+        Ok(msg) => {
+            if let Some(codec) = unsupported_compression(&msg) {
+                return Read::Unsupported(codec);
+            }
+            (extract_chunk_id(&msg), convert::records(&msg, tally, limit))
+        }
+        Err(e) => {
+            let e = Error::Validation(format!("Fluent Forward message does not decode: {e}"));
+            let chunk = Wire::of(message).chunk().map(str::to_owned);
+            (chunk, Err(e.into()))
+        }
     };
-    if let Some(codec) = unsupported_compression(&msg) {
-        return Read::Unsupported(codec);
+    if matches!(records, Err(Refused::Malformed(_)))
+        && let Err(refused) = convert::hold_aside(0, message)
+    {
+        return Read::Message(chunk, Err(refused));
     }
-    Read::Message(extract_chunk_id(&msg), convert::records(&msg, tally, limit))
+    Read::Message(chunk, records)
 }
 
 /// How a connection's messages find room in memory.
@@ -166,7 +269,7 @@ impl Room {
             room = room.max(*bytes);
             // What it got so far isn't another request's.
             reserved.keep(0);
-            let sent_again = *sent_again.get_or_insert_with(|| Wire::of(message).names_chunk());
+            let sent_again = *sent_again.get_or_insert_with(|| Wire::of(message).chunk().is_some());
             let waiting = waiting.get_or_insert_with(|| self.reserve.waiting(message.len()));
             let gives_up = if sent_again {
                 started.elapsed() >= self.patience
@@ -192,7 +295,7 @@ fn count_unread(buffered: &[u8], reason: DropReason, metrics: &Metrics) {
     for message in convert::values(buffered) {
         read += message.len();
         let message = Wire::of(message);
-        if !message.names_chunk() {
+        if message.chunk().is_none() {
             records += message.records() as u64;
         }
     }
@@ -234,7 +337,9 @@ async fn read_more<S: AsyncRead + Unpin>(
 /// chunk". So does one past a limit, or that finds no room to decode once
 /// [`Room`] gives up. A message without `chunk` has no ack to withhold, so it is
 /// held, and the socket not read, until there is room for it and the pipeline
-/// takes its records. One that isn't Forward is dropped, and the next one read.
+/// takes its records. One past a limit, or that [`Room`] gives up on, is dropped
+/// and the next one read. A message that isn't Forward, and an entry that isn't
+/// a record, is dead-lettered before the ack.
 #[allow(clippy::too_many_arguments)]
 async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: Clocked<S>,
@@ -247,7 +352,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     max_buffer_size: usize,
 ) {
     // A Forward frame carries no credential, and the converter writes `_source`.
-    let ingest = Ingest::built(Principal::Listener(TRANSPORT), convert::SOURCE);
+    let ingest = Ingest::built(Principal::Listener(TRANSPORT), convert::SOURCE).without_refusals();
     let clock = stream.clock();
     let mut pending = Vec::new();
     let mut scanner = Scanner::default();
@@ -267,6 +372,11 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         break;
                     }
                     Ok(n) => n,
+                    // A TLS client that left without a `close_notify`.
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && pending.is_empty() => {
+                        debug!(peer = %peer_addr, "Fluent Forward client disconnected");
+                        break;
+                    }
                     Err(e) => {
                         if let Some(total) = READ_FAILED.due() {
                             warn!(peer = %peer_addr, error = %e, total, "Fluent Forward read error (1 in 100)");
@@ -286,8 +396,12 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         Scan::Complete(len) => len,
                         Scan::Incomplete => break,
                         refused @ (Scan::OverBudget | Scan::Malformed) => {
-                            metrics.inc_requests_total("fluent");
-                            refuse_unreadable(format_args!("{refused:?}"), peer_addr, &metrics);
+                            if let Some(total) = UNREADABLE.due() {
+                                warn!(peer = %peer_addr, error = ?refused, total, "Fluent Forward message can't be read, closing the connection (1 in 100)");
+                            }
+                            // Where the next message starts isn't known either.
+                            metrics.inc_parse_failure("fluent");
+                            refuse_unfinished(DropReason::Rejected, &metrics);
                             return;
                         }
                     };
@@ -307,10 +421,6 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     };
                     let (chunk_id, records) = match read {
                         Read::Message(chunk_id, records) => (chunk_id, records),
-                        Read::Undecodable(e) => {
-                            refuse_unreadable(e, peer_addr, &metrics);
-                            return;
-                        }
                         // Not acknowledged, so the sender keeps the chunk and resends.
                         Read::Unsupported(codec) => {
                             if let Some(total) = UNSUPPORTED.due() {
@@ -318,11 +428,21 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                             metrics.inc_parse_failure("fluent");
                             metrics.inc_requests_error("fluent");
+                            count_unread(&pending[done..], DropReason::Rejected, &metrics);
                             return;
                         }
                     };
+                    if let Some(unread) = Unread::in_message(message, &records, chunk_id.is_some()) {
+                        debug!(peer = %peer_addr, error = %unread.why, "Fluent Forward parse error");
+                        if let Err(reason) = unread.set_aside(&pipeline, &metrics, &shutdown).await {
+                            debug!(peer = %peer_addr, reason = reason.label(), "Fluent Forward connection closing (the dead-letter queue didn't take a message)");
+                            metrics.inc_requests_error("fluent");
+                            count_unread(&pending[done..], reason, &metrics);
+                            return;
+                        }
+                    }
 
-                    match (records, chunk_id.as_deref()) {
+                    match (records.map(|converted| converted.payloads), chunk_id.as_deref()) {
                         (Ok(payloads), Some(chunk)) => {
                             let outcome = pipeline.process_reserved(reserved, payloads, &acks, None, &ingest).await.resend_unread();
                             if let Some(e) = outcome.unavailable {
@@ -331,6 +451,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                                 debug!(peer = %peer_addr, error = %e, accepted = outcome.accepted, "Fluent Forward chunk not taken; withholding the ack");
                                 metrics.inc_requests_error("fluent");
                                 metrics.record_backpressure();
+                                count_unread(&pending[done + consumed..], DropReason::Unavailable, &metrics);
                                 return;
                             }
                             // The ack covers a record refused for good too: Forward has no refusal,
@@ -352,18 +473,8 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                         (Err(e @ (Refused::NoRoom(_) | Refused::TooBig(_))), _) => {
                             // One not decoded has no chunk id read yet.
-                            let sent_again = Wire::of(message).names_chunk();
-                            if log_debounced(&NOT_TAKEN_LOGGED, REFUSAL_LOG_INTERVAL_MS) {
-                                warn!(peer = %peer_addr, error = %e, sent_again, "Fluent Forward message not taken");
-                            }
-                            metrics.inc_requests_error("fluent");
-                            let reason = if matches!(e, Refused::TooBig(_)) {
-                                metrics.inc_body_size_rejected("fluent");
-                                DropReason::Rejected
-                            } else {
-                                metrics.record_backpressure();
-                                DropReason::Unavailable
-                            };
+                            let sent_again = Wire::of(message).chunk().is_some();
+                            let reason = refuse_whole(&e, sent_again, peer_addr, &metrics);
                             // Closing with no ack tells the sender to send it again.
                             if sent_again {
                                 count_unread(&pending[done..], reason, &metrics);
@@ -371,11 +482,9 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                             count_unread(message, reason, &metrics);
                         }
-                        (Err(Refused::Malformed(e)), chunk) => {
-                            debug!(peer = %peer_addr, error = %e, "Fluent Forward parse error");
-                            metrics.inc_parse_failure("fluent");
+                        // A malformed message fails the same way every time it is sent.
+                        (Err(Refused::Malformed(_)), chunk) => {
                             metrics.inc_requests_error("fluent");
-                            // A malformed message fails the same way every time it is sent.
                             if let Some(chunk) = chunk {
                                 send_ack(&mut stream, chunk, peer_addr).await;
                             }
@@ -390,14 +499,16 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 // The limit is on what is left: whole messages read with it are gone.
                 if pending.len() > max_buffer_size {
                     refuse_oversize(pending.len(), max_buffer_size, peer_addr, &metrics);
-                    break;
+                    refuse_unfinished(DropReason::Oversize, &metrics);
+                    return;
                 }
                 if !buffered.resize(growing(pending.len())) {
                     if let Some(total) = NO_ROOM.due() {
                         warn!(peer = %peer_addr, bytes = pending.len(), total, "Fluent Forward message does not fit the memory limit, closing connection (1 in 100)");
                     }
                     metrics.record_backpressure();
-                    break;
+                    refuse_unfinished(DropReason::Unavailable, &metrics);
+                    return;
                 }
                 clock.holding(!pending.is_empty());
             }
@@ -543,6 +654,8 @@ impl ProtocolHandler for FluentHandler {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use tokio::io::AsyncReadExt;
+
     use super::*;
     use crate::pipeline::reserve::tests::pipeline;
 
@@ -605,7 +718,9 @@ mod tests {
         let (message, sent_again) = (forward(500, None), forward(500, Some("id")));
         let read = |message| room.read(message, 1 << 20, &metrics, &shutdown);
         let records = |read: Option<(Read, Reservation)>| match read {
-            Some((Read::Message(None, Ok(records)), held)) => (records.len(), !held.is_empty()),
+            Some((Read::Message(None, Ok(records)), held)) => {
+                (records.payloads.len(), !held.is_empty())
+            }
             _ => (0, false),
         };
 
@@ -699,21 +814,132 @@ mod tests {
         }
     }
 
-    /// A message past the size limit counts as oversize before it is whole.
+    /// A message refused before it is whole counts as a failed request, and as
+    /// one record dropped for the reason it was refused.
     #[tokio::test]
-    async fn an_unfinished_message_past_the_size_limit_counts_as_oversize() {
-        let pipeline = Arc::new(pipeline(64 << 20, 0).await);
-        let metrics = Arc::new(Metrics::default());
-        let shutdown = CancellationToken::new();
-        let (mut client, connection) = connect(&pipeline, &metrics, &shutdown);
-        let message = forward(12_000, None);
-        assert!(message.len() > 1 << 20);
-        // The connection may close before it has read all of this.
-        let _ = client.write_all(&message[..message.len() - 1]).await;
-        drop(client);
-        connection.await.unwrap();
-        assert_eq!(metrics.get_body_size_rejected_total(), 1);
-        assert_eq!(metrics.get_records_dropped(), 1);
+    async fn an_unfinished_message_counts_for_the_reason_it_is_refused() {
+        for (limit, other, oversize, reason) in [
+            (64 << 20, 0, 1, "oversize"),
+            (4 << 20, 4 << 20, 0, "unavailable"),
+        ] {
+            let keys = crate::buffer::rejects::CountedKeys::default();
+            let _recorder = metrics::set_default_local_recorder(&keys);
+            let pipeline = Arc::new(pipeline(limit, 0).await);
+            let _other = pipeline.reserve(other).unwrap();
+            let metrics = Arc::new(Metrics::default());
+            let shutdown = CancellationToken::new();
+            let (mut client, connection) = connect(&pipeline, &metrics, &shutdown);
+            let message = forward(12_000, None);
+            assert!(message.len() > 1 << 20);
+            // The connection may close before it has read all of this.
+            let _ = client.write_all(&message[..message.len() - 1]).await;
+            drop(client);
+            connection.await.unwrap();
+            let counted = (
+                metrics.get_body_size_rejected_total(),
+                metrics.get_requests_total(),
+                metrics.get_requests_error(),
+                metrics.get_records_dropped(),
+            );
+            assert_eq!(counted, (oversize, 1, 1, 1), "{reason}");
+            let key = format!("receiver_records_dropped_total{{transport=fluent,reason={reason}}}");
+            assert_eq!(keys.get(&key), 1, "{reason}");
+        }
+    }
+
+    /// A pipeline that dead-letters to files under `dir`.
+    async fn dead_lettering(dir: &std::path::Path) -> Arc<PipelineState> {
+        let mut config = crate::config::Config::default();
+        config.destinations.default = "loader".into();
+        config.loader.transport = "memory".into();
+        config.routing.dlq.mode = "file_only".into();
+        config.routing.dlq.kafka_enabled = false;
+        config.routing.dlq.file_path = dir.display().to_string();
+        let shared = crate::config::SharedConfig::new(config);
+        let state = PipelineState::with_governor(shared, CancellationToken::new(), None, None);
+        Arc::new(state.await.unwrap())
+    }
+
+    /// What can't be read as a record is dead-lettered before its message is
+    /// acknowledged, and costs no other record. While the queue takes nothing,
+    /// a message its sender keeps gets no ack, and another one is held.
+    #[tokio::test]
+    async fn what_is_no_record_is_dead_lettered_before_the_ack() {
+        use rmpv::Value;
+        let wire = |message: Vec<Value>| {
+            let mut wire = Vec::new();
+            rmpv::encode::write_value(&mut wire, &Value::Array(message)).unwrap();
+            wire
+        };
+        let options = |chunk: Option<&str>| {
+            chunk.map(|chunk| Value::Map(vec![("chunk".into(), chunk.into())]))
+        };
+        let part = |chunk| {
+            let record = Value::Map(vec![("m".into(), "x".into())]);
+            let good = Value::Array(vec![1.into(), record]);
+            let mut message = vec!["tag".into(), Value::Array(vec![good, "bad entry".into()])];
+            message.extend(options(chunk));
+            wire(message)
+        };
+        let whole = |chunk| {
+            let mut message = vec!["tag".into(), 1.into(), "bad record".into()];
+            message.extend(options(chunk));
+            wire(message)
+        };
+        let cases = [
+            ("an entry", part(Some("id")), part(None), 2),
+            ("a message", whole(Some("id")), whole(None), 1),
+        ];
+        for (case, kept, unkept, taken) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let pipeline = dead_lettering(dir.path()).await;
+            let metrics = Arc::new(Metrics::default());
+            let shutdown = CancellationToken::new();
+            let (mut client, connection) = connect(&pipeline, &metrics, &shutdown);
+            let sent = [&kept[..], &forward(1, None)].concat();
+            client.write_all(&sent).await.unwrap();
+            let ack = rmpv::decode::read_value(&mut &read_ack(&mut client).await[..]).unwrap();
+            assert_eq!(ack["ack"].as_str(), Some("id"), "{case}");
+            let file = dir.path().join("receiver/dlq.ndjson");
+            let written = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(written.lines().count(), 1, "{case}: {written}");
+            drop(client);
+            connection.await.unwrap();
+            assert_eq!(metrics.get_requests_success(), taken, "{case}");
+
+            let dir = tempfile::tempdir().unwrap();
+            let pipeline = dead_lettering(dir.path()).await;
+            let metrics = Arc::new(Metrics::default());
+            let blocked = dir.path().join("receiver");
+            let _ = std::fs::remove_dir_all(&blocked);
+            std::fs::write(&blocked, b"not a directory").unwrap();
+            let (mut client, connection) = connect(&pipeline, &metrics, &shutdown);
+            client.write_all(&kept).await.unwrap();
+            connection.await.unwrap();
+            assert_eq!(client.read(&mut [0; 64]).await.unwrap(), 0, "{case}: acked");
+            assert_eq!(metrics.get_records_dropped(), 0, "{case}");
+
+            let (mut client, connection) = connect(&pipeline, &metrics, &shutdown);
+            client.write_all(&unkept).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!connection.is_finished(), "{case}: not held");
+            std::fs::remove_file(&blocked).unwrap();
+            std::fs::create_dir(&blocked).unwrap();
+            drop(client);
+            connection.await.unwrap();
+            assert_eq!(metrics.get_records_dropped(), 0, "{case}");
+            let written = std::fs::read_to_string(blocked.join("dlq.ndjson")).unwrap();
+            assert_eq!(written.lines().count(), 1, "{case}: {written}");
+        }
+    }
+
+    /// The bytes of the next ack.
+    async fn read_ack(client: &mut tokio::io::DuplexStream) -> Vec<u8> {
+        let mut ack = vec![0; 64];
+        let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut ack));
+        let n = read.await.unwrap().unwrap();
+        ack.truncate(n);
+        ack
     }
 
     /// A connection that fails is logged for an operator, sampled.

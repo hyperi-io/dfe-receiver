@@ -27,7 +27,7 @@ pub const SOURCE: &str = "gelf";
 /// copied to `message` for consistency with other handlers.
 pub fn gelf_to_json(raw: &[u8]) -> Result<Bytes> {
     // Looked at here, so that the error names no part of it.
-    if raw.trim_ascii_start().first() == Some(&b'"') {
+    if raw.trim_ascii_start().first() != Some(&b'{') {
         return Err(Error::Validation("GELF message is not an object".into()));
     }
     let mut obj: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(raw)

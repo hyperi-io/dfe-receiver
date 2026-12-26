@@ -32,8 +32,8 @@ use crate::config::{DEFAULT_DLQ_FILE_PATH, DEFAULT_SPILLOVER_PATH};
 pub fn contract() -> DeploymentContract {
     // Resolve the base image via the scalo cascade helper so the org-wide
     // `deployment.base_image` override (config or env) wins before falling
-    // back to scalo's DEFAULT_BASE_IMAGE (debian:trixie-slim). NEVER hardcode
-    // a distro -- the old "ubuntu:24.04" pin predated the trixie cutover.
+    // back to scalo's DEFAULT_BASE_IMAGE. NEVER hardcode a distro here, which
+    // would miss both.
     let base_image = base_image_from_cascade();
     DeploymentContract {
         app_name: "dfe-receiver".into(),
@@ -629,8 +629,8 @@ mod tests {
             // Kubernetes evicts a pod that writes past its volume's limit.
             assert_eq!(mounted[0].size_limit, "1Gi");
             let write = dlq.file.write;
-            // The open file, and the copy of a rotated one while it is compressed.
-            let files = u64::from(write.max_files.expect("a file count limit")) + 2;
+            // The open file is empty while a rotated one is copied to compress it.
+            let files = u64::from(write.max_files.expect("a file count limit")) + 1;
             let most = files * write.max_bytes.expect("a file size limit");
             assert!(most < 1 << 30, "{most} bytes of dead letters");
         }

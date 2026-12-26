@@ -259,7 +259,7 @@ impl UdpFlowListener {
         }
 
         // Gate 4: memory pressure (state-transition log).
-        let under_pressure = self.pipeline.memory_guard().under_pressure();
+        let under_pressure = self.pipeline.should_apply_backpressure();
         if scalo::logger::log_state_change(&self.pressure_state, under_pressure) {
             if under_pressure {
                 tracing::warn!(addr = %self.bind_addr, "flow listener under memory pressure");
@@ -377,7 +377,8 @@ impl UdpFlowListener {
 
         let mode_label = cfg.output.mode.label();
         // A flow packet carries no credential, and the envelope writes `_source`.
-        let ingest = Ingest::built(Principal::Listener(D::PROTOCOL), D::PROTOCOL);
+        let ingest =
+            Ingest::built(Principal::Listener(D::PROTOCOL), D::PROTOCOL).without_refusals();
 
         // Each envelope gets its own `Bytes`: `json_buf` is reused by the next packet.
         let events: Vec<Bytes> = ranges

@@ -632,7 +632,7 @@ async fn a_held_record_refused_at_delivery_is_answered_as_one_refused_at_enqueue
 
     for (case, with_dlq, want) in [
         ("no DLQ", false, reqwest::StatusCode::BAD_REQUEST),
-        ("file DLQ", true, reqwest::StatusCode::ACCEPTED),
+        ("file DLQ", true, reqwest::StatusCode::OK),
     ] {
         let dir = tempfile::tempdir().expect("DLQ dir");
         let enqueue_dlq = dir.path().join("enqueue");

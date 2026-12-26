@@ -95,25 +95,35 @@ pub(crate) enum DeadLetter {
 
 /// How much of a dead letter has to be written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Keep {
-    /// All of it, because its sender is told it was taken.
+pub enum Keep {
+    /// All of it, because its sender can still be told it was refused.
     Whole,
     /// Its start where no backend holds all of it, because its sender was
-    /// answered and nobody else has the record.
+    /// answered, or its protocol has no refusal, and nobody else has the record.
     Start,
 }
 
-/// `entry` as the DLQ writes it, and why that is not all of it.
-pub(crate) fn as_written(dlq: &Dlq, entry: DlqEntry) -> (DlqEntry, Option<DeadLetterReason>) {
+/// `entry` as the DLQ writes it, and why it can't be written, or not as much of
+/// it as `keep` asks for.
+pub(crate) fn as_written(
+    dlq: &Dlq,
+    entry: DlqEntry,
+    keep: Keep,
+) -> (DlqEntry, Option<DeadLetterReason>) {
     let bytes = entry.payload.len();
     let entry = dlq.cap(entry);
     let limit = entry.payload.len();
-    let reason = if limit < bytes {
-        Some(DeadLetterReason::TooLarge { bytes, limit })
-    } else {
-        dlq.refusal(&entry)
-    };
-    (entry, reason)
+    match (dlq.refusal(&entry), keep) {
+        (None, Keep::Whole) if limit < bytes => {
+            (entry, Some(DeadLetterReason::TooLarge { bytes, limit }))
+        }
+        (Some(_), Keep::Start) => {
+            let entry = entry.truncate_to(DEFAULT_MAX_PAYLOAD_BYTES);
+            let refusal = dlq.refusal(&entry);
+            (entry, refusal)
+        }
+        (refusal, _) => (entry, refusal),
+    }
 }
 
 /// Write `entry` and wait until the DLQ reports whether it holds it.
@@ -130,11 +140,7 @@ pub(crate) async fn dead_letter_confirmed(
     entry: DlqEntry,
     keep: Keep,
 ) -> std::result::Result<DeadLetter, DlqError> {
-    let (mut entry, mut unwritable) = as_written(dlq, entry);
-    if unwritable.is_some() && keep == Keep::Start {
-        entry = entry.truncate_to(DEFAULT_MAX_PAYLOAD_BYTES);
-        unwritable = dlq.refusal(&entry);
-    }
+    let (entry, unwritable) = as_written(dlq, entry, keep);
     let destination = entry.destination.clone();
     let error = match unwritable {
         Some(reason) => reason.to_string(),
@@ -216,14 +222,38 @@ impl Rejects {
         disposal
     }
 
+    /// Dead-letter `payload`, which its listener could make no record of and has
+    /// no way to refuse.
+    ///
+    /// [`Disposal::Refused`] leaves it with the caller, to keep and offer again.
+    pub(crate) async fn set_aside(&self, payload: Vec<u8>, reason: &str) -> Disposal {
+        let Some(dlq) = &self.dlq else {
+            return Disposal::Dropped;
+        };
+        let entry = DlqEntry::new("receiver", reason, payload);
+        match dead_letter_confirmed(dlq, entry, Keep::Start).await {
+            Ok(DeadLetter::Written) => {
+                if let Some(metrics) = &self.metrics {
+                    metrics.inc_messages_dlq();
+                }
+                Disposal::DeadLettered
+            }
+            Ok(DeadLetter::Unwritable) => Disposal::Dropped,
+            Err(e) => {
+                log_dlq_refusal(&e, "");
+                Disposal::Refused
+            }
+        }
+    }
+
     /// Settle a refused record of a held request.
     ///
-    /// With a DLQ the piece reports `Rejected` once the DLQ confirmed the
-    /// whole record written. A write it refused leaves the piece unreported,
-    /// which counts as `Errored`, so the sender resends. With no DLQ, or one none of whose
-    /// backends can hold the entry, the refusal is the sender's to hear: the
-    /// piece reports `Dropped` and the error names the record as refused for
-    /// good.
+    /// With a DLQ the piece reports `Rejected` once the DLQ confirmed as much
+    /// of the record written as `keep` asks for. A write it refused leaves the
+    /// piece unreported, which counts as `Errored`, so the sender resends. With
+    /// no DLQ, or one none of whose backends can hold the entry, the refusal is
+    /// the sender's to hear: the piece reports `Dropped` and the error names the
+    /// record as refused for good.
     ///
     /// # Errors
     ///
@@ -235,13 +265,14 @@ impl Rejects {
         payload: &Bytes,
         reason: &str,
         piece: PieceFinalizer,
+        keep: Keep,
     ) -> Result<()> {
         let Some(dlq) = &self.dlq else {
             piece.report(DeliveryStatus::Dropped);
             self.count(Disposal::Dropped, topic, payload, reason);
             return Err(Error::Rejected(reason.to_string()));
         };
-        match dead_letter_confirmed(dlq, entry(topic, payload, reason), Keep::Whole).await {
+        match dead_letter_confirmed(dlq, entry(topic, payload, reason), keep).await {
             Ok(DeadLetter::Written) => {
                 piece.report(DeliveryStatus::Rejected);
                 self.count(Disposal::DeadLettered, topic, payload, reason);
@@ -536,6 +567,7 @@ mod tests {
                     &test_dlq::oversize_record(),
                     "too large",
                     ticket.piece(),
+                    Keep::Whole,
                 ),
             )
             .await
@@ -618,10 +650,40 @@ mod tests {
             .unwrap()
             .map(|file| file.unwrap().metadata().unwrap().len())
             .collect();
-        // A record as big as a file has its entry's own fields beside it.
-        let most = FILE as u64 + 1024;
-        assert!(files.iter().all(|&bytes| bytes <= most), "{files:?}");
+        let within = files.iter().all(|&bytes| bytes <= FILE as u64);
+        assert!(within, "{files:?}");
         assert!(files.len() <= FILES as usize + 1, "{files:?}");
+    }
+
+    /// A record past what a file holds is kept up to that where nobody else has
+    /// it, and refused where its sender still does.
+    #[tokio::test]
+    async fn a_record_past_the_file_limit_keeps_all_the_file_can_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::DlqConfig {
+            mode: "file_only".to_string(),
+            file_path: dir.path().display().to_string(),
+            file_max_bytes: 4 << 20,
+            kafka_enabled: false,
+            ..crate::config::DlqConfig::default()
+        }
+        .to_scalo_config();
+        let cap = config.max_payload_bytes.unwrap();
+        assert!(cap > DEFAULT_MAX_PAYLOAD_BYTES);
+        let dlq = Dlq::spawn(&config, "receiver", None, CancellationToken::new()).unwrap();
+        let rejects = Rejects::new(Some(Arc::new(dlq)), None);
+        let payload = Bytes::from(vec![b'x'; cap + 1]);
+        let tickets = Tickets::new("test", 1 << 20);
+        for (keep, taken) in [(Keep::Whole, false), (Keep::Start, true)] {
+            let piece = held_ticket(&tickets).piece();
+            let disposed = rejects
+                .dispose_held("events", &payload, "too large", piece, keep)
+                .await;
+            assert_eq!(disposed.is_ok(), taken, "{keep:?}: {disposed:?}");
+        }
+        let written = std::fs::read_to_string(dir.path().join("receiver/dlq.ndjson")).unwrap();
+        let entry: DlqEntry = serde_json::from_str(written.trim_end()).unwrap();
+        assert_eq!(entry.payload.len(), cap);
     }
 
     /// The file backend holds a record Kafka's cap would cut whole.
@@ -634,7 +696,7 @@ mod tests {
         let tickets = Tickets::new("test", 1 << 20);
         let ticket = held_ticket(&tickets);
         rejects
-            .dispose_held("events", &payload, "too large", ticket.piece())
+            .dispose_held("events", &payload, "too large", ticket.piece(), Keep::Whole)
             .await
             .unwrap();
         let written = std::fs::read_to_string(dir.path().join("receiver/dlq.ndjson")).unwrap();
@@ -683,6 +745,7 @@ mod tests {
                 &Bytes::from_static(b"{}"),
                 "too large",
                 ticket.piece(),
+                Keep::Whole,
             )
             .await
             .unwrap();
@@ -705,6 +768,7 @@ mod tests {
                 &Bytes::from_static(b"{}"),
                 "too large",
                 ticket.piece(),
+                Keep::Whole,
             )
             .await;
 
@@ -729,6 +793,7 @@ mod tests {
                 &Bytes::from_static(b"{}"),
                 "too large",
                 ticket.piece(),
+                Keep::Whole,
             )
             .await;
 

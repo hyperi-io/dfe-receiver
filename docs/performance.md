@@ -65,8 +65,6 @@ W1 is one HTTP POST body of B = 100 NDJSON records, cycled from 4 Elastic Agent 
 | `route_batch_b100` | The `_org_id` and original-event strips, the rules, the org clamp and the header fields | ndjson, sent | 20,000 | 100 | batch | 4,196,386 | - | 71787d5 | 11377643564894113087 | provisional (#1613) | no | none |
 | `pipeline_batch_b100` | The pipeline's own batch handling and dispatch to the discard destination | ndjson, sent, discard | 20,000 | 100 | batch | 4,303,882 | - | 71787d5 | 11377643564894113087 | provisional (#1613, #1751) | no | none |
 
-The `split_events_batch_b100` row has no counts yet, as no quiet-host `table` run has read it.
-
 The pipeline arm runs the pipeline on a current-thread Tokio runtime, one `block_on` a batch, with `loader.transport: memory`. The receiver maps that to an in-process sink that drops each routed record at dispatch, with no buffer and no scalo transport behind it. That sink has no tap and the pipeline stamps each record with the clock, so the pipeline arms check their count with no digest. The HTTP listener holds its answer, so each batch runs under a timeout on the runtime's timer: the arm is interference-sensitive and every verdict on it stays provisional. Outside every arm: the socket, the HTTP handler's admission check, its request metrics, the gzip decode and the gRPC or Kafka wire framing.
 
 W1 path files: `src/server/http/mod.rs` (the body split), `src/validation/`, `src/routing/`, `src/tenancy.rs`, `src/pipeline/` and `src/metrics/mod.rs`.
@@ -86,7 +84,7 @@ The pipeline arm runs as W1's does and checks its count alone, but syslog answer
 
 W2 path files: `src/server/syslog/framing.rs`, `src/server/frame_scan.rs`, `src/server/syslog/mod.rs` (the text decode), `src/server/syslog/convert.rs`, `src/server/time_text.rs`, `src/server/raw_capture.rs`, and W1's `src/validation/`, `src/routing/`, `src/tenancy.rs`, `src/pipeline/` and `src/metrics/mod.rs`.
 
-W3 is one HTTP POST body of B = 100 records dfe-fetcher relayed, cycled from 4 (`benches/instr/fixtures/w3/events.ndjson`). Each holds a `_timestamp_received`, a `_source` or an `_org_id` of its own, so the header write replaces it and parks the sender's value. One takes the byte swap and three the parse fallback, which `receiver_header_replaced_total{path}` counts.
+W3 is one HTTP POST body of B = 100 records dfe-fetcher relayed, cycled from 4 (`benches/instr/fixtures/w3/events.ndjson`). Each holds a `_timestamp_received`, a `_source` or an `_org_id` of its own, so the header write replaces it and parks the sender's value. One takes the byte swap and three the splice, which `receiver_header_replaced_total{path}` counts.
 
 | Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint | Standing | Cold | Runs |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -94,7 +92,7 @@ W3 is one HTTP POST body of B = 100 records dfe-fetcher relayed, cycled from 4 (
 | `split_batch_b100` | The NDJSON split, one payload a record | ndjson | 20,000 | 100 | batch | - | - | - | - | none | no | none |
 | `route_batch_b100` | The strips, the rules, the org clamp and the header fields, the sender's values replaced | ndjson, relayed, replaced | 20,000 | 100 | batch | - | - | - | - | none | no | none |
 
-W3 runs W1's stages on other records, so its path files are W1's, and `src/routing/header.rs` (`Header::write`, `swap` and `rewrite`) is the code it exists for. The rows have no counts yet, as no quiet-host `table` run has read them.
+W3 runs W1's stages on other records, so its path files are W1's, and `src/routing/header.rs` (`Header::write`, `swap` and `rewrite`) is the code it exists for.
 
 ## The build
 

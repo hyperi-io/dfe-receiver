@@ -32,8 +32,8 @@ use std::sync::atomic::AtomicU64;
 use std::time::{Duration, SystemTime};
 
 use axum::body::Bytes;
-use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{FromRequest, Path, Request, State};
+use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -46,7 +46,7 @@ use tracing::{debug, info, warn};
 use crate::config::{Config, WebhookBody, WebhookCallerConfig, WebhookConfig};
 use crate::error::{Error, Result, brief, unavailable_response};
 use crate::metrics::Metrics;
-use crate::pipeline::{Acks, PipelineState};
+use crate::pipeline::{Acks, BatchOutcome, PipelineState};
 use crate::server::auth::record_auth_failure;
 use crate::server::charged::{count_refusal, hold_parsed, take_here};
 use crate::server::estimate;
@@ -58,7 +58,7 @@ use crate::tenancy::{Ingest, Principal};
 use crate::validation::depth::{self, MAX_BATCH_DEPTH, MAX_PARSE_DEPTH};
 use crate::validation::{NOT_AN_OBJECT, is_json_object};
 
-use self::auth::CallerAuth;
+use self::auth::{AuthFailure, CallerAuth};
 
 /// The transport label every webhook metric carries.
 const TRANSPORT: &str = "webhook";
@@ -377,25 +377,54 @@ impl IntoResponse for Refused {
     }
 }
 
+/// The answer to a request that failed the `caller`'s authentication, counted.
+/// The security event is written once an interval for each reason, so a
+/// credential spray can't drive the log.
+fn unauthenticated(metrics: &Metrics, caller: &Caller, failure: AuthFailure) -> Response {
+    debug!(
+        transport = TRANSPORT,
+        caller = %caller.name,
+        reason = failure.label(),
+        "webhook request refused"
+    );
+    metrics.inc_requests_error(TRANSPORT);
+    record_auth_failure(
+        metrics,
+        TRANSPORT,
+        failure.metric_reason(),
+        None,
+        Some(&caller.name),
+    );
+    Error::Auth(failure.label().to_string()).into_response()
+}
+
+/// The answer to an authenticated request under memory pressure, counted.
+fn overloaded(metrics: &Metrics, caller: &Caller) -> Response {
+    debug!(transport = TRANSPORT, caller = %caller.name, "webhook request rejected -- pipeline not ready");
+    metrics.inc_requests_error(TRANSPORT);
+    metrics.record_backpressure();
+    unavailable_response("server is overloaded")
+}
+
 /// `POST /webhook/{caller}`.
 ///
 /// Order: caller lookup, authentication, readiness, nesting depth, body split,
 /// then every record is checked, filtered and stamped before any is delivered.
 /// Authentication runs before the readiness check so an unauthenticated
-/// client learns nothing about the pipeline's state.
+/// client learns nothing about the pipeline's state. All of it but a signature
+/// runs before the body is read.
 async fn webhook_handler(
     State(state): State<WebhookState>,
     Path(caller_name): Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
-    state.metrics.inc_requests_total(TRANSPORT);
-    state
-        .metrics
-        .add_bytes_received(TRANSPORT, body.len() as u64);
-
+    let (mut parts, body) = request.into_parts();
+    // The listener's body limit is one of its extensions.
+    let mut unread = Request::new(body);
+    std::mem::swap(unread.extensions_mut(), &mut parts.extensions);
     let Some(caller) = state.callers.get(&caller_name) else {
         debug!(transport = TRANSPORT, caller = %brief(&caller_name), "webhook request for an unknown caller");
+        state.metrics.inc_requests_total(TRANSPORT);
         state.metrics.inc_requests_error(TRANSPORT);
         return Refused {
             status: StatusCode::NOT_FOUND,
@@ -404,32 +433,39 @@ async fn webhook_handler(
         .into_response();
     };
 
-    if let Err(failure) = caller.auth.verify(&headers, &body, SystemTime::now()) {
-        // Per-request detail stays at debug: the counter carries every
-        // refusal and the security event is written once per interval per
-        // reason, so a credential spray cannot drive the log.
-        debug!(
-            transport = TRANSPORT,
-            caller = %caller.name,
-            reason = failure.label(),
-            "webhook request refused"
-        );
-        state.metrics.inc_requests_error(TRANSPORT);
-        record_auth_failure(
-            &state.metrics,
-            TRANSPORT,
-            failure.metric_reason(),
-            None,
-            Some(&caller.name),
-        );
-        return Error::Auth(failure.label().to_string()).into_response();
+    let signed = match caller
+        .auth
+        .verify_headers(&parts.headers, SystemTime::now())
+    {
+        Ok(signed) => signed,
+        Err(failure) => {
+            state.metrics.inc_requests_total(TRANSPORT);
+            return unauthenticated(&state.metrics, caller, failure);
+        }
+    };
+    // Read before the body adds to the pressure it's asked about.
+    let ready = state.pipeline.is_ready();
+    if signed.is_none() && !ready {
+        state.metrics.inc_requests_total(TRANSPORT);
+        return overloaded(&state.metrics, caller);
     }
 
-    if !state.pipeline.is_ready() {
-        debug!(transport = TRANSPORT, caller = %caller.name, "webhook request rejected -- pipeline not ready");
-        state.metrics.inc_requests_error(TRANSPORT);
-        state.metrics.record_backpressure();
-        return unavailable_response("server is overloaded");
+    // Layers count a request whose body is refused or never finishes.
+    let body = match Bytes::from_request(unread, &()).await {
+        Ok(body) => body,
+        Err(refused) => return refused.into_response(),
+    };
+    state.metrics.inc_requests_total(TRANSPORT);
+    state
+        .metrics
+        .add_bytes_received(TRANSPORT, body.len() as u64);
+    if let Some(signed) = signed {
+        if let Err(failure) = signed.verify(&body) {
+            return unauthenticated(&state.metrics, caller, failure);
+        }
+        if !ready {
+            return overloaded(&state.metrics, caller);
+        }
     }
 
     // The split and the stamp both parse lazily, so depth is settled before either.
@@ -516,42 +552,45 @@ async fn webhook_handler(
     state
         .metrics
         .record_request_duration(TRANSPORT, elapsed.as_secs_f64());
+    debug!(
+        transport = TRANSPORT,
+        caller = %caller.name,
+        accepted = outcome.accepted,
+        rejected = outcome.rejected,
+        dropped,
+        duration_us = elapsed.as_micros(),
+        "webhook request sent on"
+    );
+    answer(&state.metrics, caller, outcome)
+}
 
+/// The answer to a request by what became of its records, counted.
+fn answer(metrics: &Metrics, caller: &Caller, outcome: BatchOutcome) -> Response {
     // A record not taken answers 503 even when others landed: the retry
-    // duplicates those, where a 202 would lose the rest.
+    // duplicates those, where a 200 would lose the rest.
     if let Some(e) = outcome.unavailable {
         debug!(
             transport = TRANSPORT,
             caller = %caller.name,
-            accepted = outcome.accepted,
             error = %e,
             "webhook request not fully taken"
         );
-        state.metrics.inc_requests_error(TRANSPORT);
-        state.metrics.record_backpressure();
+        metrics.inc_requests_error(TRANSPORT);
+        metrics.record_backpressure();
         return unavailable_response("server is overloaded");
     }
     if let Some(e) = outcome.first_rejection {
         debug!(
             transport = TRANSPORT,
             caller = %caller.name,
-            rejected = outcome.rejected,
             error = %e,
             "webhook request carried records refused for good"
         );
-        state.metrics.inc_requests_error(TRANSPORT);
+        metrics.inc_requests_error(TRANSPORT);
         return e.into_response();
     }
-    debug!(
-        transport = TRANSPORT,
-        caller = %caller.name,
-        accepted = outcome.accepted,
-        dropped,
-        duration_us = elapsed.as_micros(),
-        "webhook request accepted"
-    );
-    state.metrics.inc_requests_success(TRANSPORT);
-    StatusCode::ACCEPTED.into_response()
+    metrics.inc_requests_success(TRANSPORT);
+    StatusCode::OK.into_response()
 }
 
 #[cfg(test)]

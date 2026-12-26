@@ -314,7 +314,7 @@ func forward(data []byte) error {
         return err
     }
     defer resp.Body.Close()
-    if resp.StatusCode != http.StatusAccepted {
+    if resp.StatusCode != http.StatusOK {
         return fmt.Errorf("receiver returned %d", resp.StatusCode)
     }
     return nil

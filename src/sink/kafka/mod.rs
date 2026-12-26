@@ -64,9 +64,9 @@ enum Settling {
 /// The opaque as librdkafka carries it.
 type Settlement = Box<Settling>;
 
-/// How long the shutdown flush gives librdkafka to drain. The process exits
-/// 35 s after its signal. The pre-stop delay (5 s on Kubernetes) and the
-/// listeners' drain (3 s) come first, and closing the DLQ (5 s) after.
+/// How long the shutdown flush gives librdkafka to drain. With the pre-stop
+/// delay and the listeners' drain before it, and closing the DLQ after, it has
+/// to fit in the pod's termination grace.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Sampled counter for failures to build the one-record producer.

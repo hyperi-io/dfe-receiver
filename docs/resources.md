@@ -26,7 +26,7 @@ Four bounds decide how much a pod takes, and each follows the memory limit:
 - One request takes at most `server.max_request_memory`, three quarters of the guard's figure by default.
 - A listener holds a quarter of the guard's figure in unanswered rows, 108 MiB at the default.
 
-So memory follows the rows a batch becomes, and an OTLP row has its resource's attributes in it. The figures below are the highest over several runs of OTLP exports in HyperDX mode, with a resource of 30 Kubernetes attributes and a long command line. Each row is about 5 KB. The container had the default memory limit and 4 CPUs, where the default pod gets 1. Each sender sent six batches and waited as `Retry-After` asked.
+So memory follows the rows a batch becomes, and an OTLP row has its resource's attributes in it. These are the peaks at the default memory limit with 4 CPUs, for OTLP rows of about 5 KB in HyperDX mode:
 
 | Load at once | Charged (MiB) | Resident (MiB) | Waits a run |
 |---|---:|---:|---|
@@ -40,13 +40,24 @@ Charged is what the kernel counts against the pod's limit ([memory.max](https://
 
 ## What a connection takes
 
-The kernel charges the pod for bytes a connection has received and the receiver hasn't read. The memory guard can't reject those. So every TCP listener fixes each connection's receive buffer at 128 KiB, which the kernel counts as up to 256 KiB. The default limit leaves 77 MiB above the guard, enough for about 300 connections with full buffers.
+The kernel charges the pod for bytes a connection has received and the receiver hasn't read. The memory guard can't reject those. So every TCP listener fixes each connection's receive buffer at 128 KiB, which the kernel counts as up to 256 KiB.
+
+**The default connection cap can kill a small pod.** `server.connections.max_per_listener` is 10,000 whatever the memory limit, and the default pod has room above the guard for about 300 full buffers. More than that at once and the kernel kills it. Set the cap to fit the pod:
+
+| Pod limit | Spare (MiB) | Connections |
+|---|---:|---:|
+| `512Mi` | 77 | 300 |
+| `1Gi` | 154 | 600 |
+| `2Gi` | 307 | 1,200 |
+| `4Gi` | 614 | 2,400 |
+
+Spare is the room above the guard, and the last column is how many full buffers fit in it. The cap is for each listener, so divide that by the TCP listeners enabled. A pod that needs more senders needs a higher memory limit, or a load balancer in front that holds the connections.
 
 An open HTTP connection takes about 18 KiB more, so 5,000 of them take 90 MiB. The guard sees that memory but can't reject it. A request waiting for its body takes about 8 KiB and reserves 16 KiB.
 
-`server.connections.max_per_listener` is 10,000 by default and doesn't follow the memory limit. A buffer stays close to empty while the receiver keeps up, so most pods never meet the difference. A pod with thousands of senders, or with hundreds that can all be slow at once, needs a higher memory limit or a lower cap.
+## How fast one connection goes
 
-The buffer also bounds how fast one connection goes over a long link. These are 10 MB bodies to `/ingest` on one connection, the median of 3 runs:
+The buffer bounds one connection's speed over a long link. For 10 MB bodies to `/ingest`:
 
 | Round trip | 128 KiB buffer | Kernel's own sizing |
 |---|---|---|
@@ -59,8 +70,8 @@ A sender a long way off needs several connections.
 
 - No room yet: 503 with `Retry-After`, or `UNAVAILABLE` on gRPC. The sender keeps the batch and sends it again.
 - A batch past `server.max_request_memory`, or one an idle receiver couldn't hold: 400, or `INVALID_ARGUMENT`. Send smaller batches or raise the pod's memory limit. Under traffic the second can get a 503 first.
-- A batch that doesn't fit with nothing else under way: 503 for the 2 seconds freed memory may take to go back. The receiver then takes the batch if that keeps the pod 32 MiB under its limit, which is room for the binary's own pages. Past that the answer is still 503.
-- Raw TCP has no such answer, so its messages wait or their connection closes ([hardening.md](hardening.md#request-memory)).
+- A batch that doesn't fit with nothing else under way: 503 for the 2 seconds freed memory may take to go back. The receiver then takes the batch if that keeps the pod 32 MiB under its limit, which is room for the binary's own pages. Past that the answer is a 503 where an idle receiver could take it, and a 400 or `INVALID_ARGUMENT` where it couldn't.
+- Raw TCP has no such answer, so its messages wait, their connection closes, or they are dropped and counted on `receiver_records_dropped_total` ([hardening.md](hardening.md#request-memory)).
 
 Smaller batches from more senders wait less than a few large ones. A batch of more than 16 MiB of rows goes to the loader in several calls, and a call the loader doesn't take makes the sender send the whole batch again ([delivery.md](delivery.md)).
 

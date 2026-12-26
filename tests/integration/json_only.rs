@@ -50,7 +50,7 @@ async fn a_body_that_is_not_json_is_refused_and_counted() {
     assert_eq!(started.metrics.get_validation_failures_total(), 2);
 
     let (status, text) = post(&started.url, "application/json", br#"{"ok":true}"#.to_vec()).await;
-    assert_eq!(status, 202, "{text}");
+    assert_eq!(status, 200, "{text}");
 
     started.shutdown.cancel();
 }

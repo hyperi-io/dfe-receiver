@@ -18,9 +18,9 @@ use crate::config::IpFilterConfig;
 
 /// How an event is emitted: one per packet, or one per flow record.
 ///
-/// Raw record retention is no longer a mode. It is
-/// `flow.raw_capture.enabled`, which composes with either mode and writes
-/// the common-header `_raw` field like every other transport.
+/// Raw record retention is `flow.raw_capture.enabled`, which composes with
+/// either mode and writes the common-header `_raw` field like every other
+/// transport.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema,
 )]

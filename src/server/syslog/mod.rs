@@ -47,7 +47,7 @@ const TRANSPORT: &str = "syslog";
 
 /// A syslog line carries no credential, and the listener writes its `_source`.
 fn listener_ingest() -> Ingest {
-    Ingest::built(Principal::Listener(TRANSPORT), convert::SOURCE)
+    Ingest::built(Principal::Listener(TRANSPORT), convert::SOURCE).without_refusals()
 }
 
 /// Decode a message as text. RFC 3164 bodies are arbitrary bytes and RFC 5424

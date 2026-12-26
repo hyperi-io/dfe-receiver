@@ -45,7 +45,7 @@ pub use acks::Acks;
 pub use reserve::Reservation;
 use reserve::{Growth, SMALL};
 
-use crate::buffer::rejects::{self, DeadLetter, Keep};
+use crate::buffer::rejects::{self, DeadLetter, Disposal, Keep};
 use crate::buffer::{
     InMemoryBuffer, InMemoryBufferStats, MemoryGuard, MemoryGuardConfig, MemoryPressure, Rejects,
     SinkBackend,
@@ -554,6 +554,8 @@ struct Dispatch<'a> {
     /// Fixed for the request, so a reload cannot take a destination from under
     /// a record already routed to it.
     routes: &'a Routes,
+    /// How much of a refused record the DLQ has to hold for it to be taken.
+    keep: Keep,
     /// Counts the rows that fire, added to the rule counters once per request.
     tally: scalo::rules::Batch<'a>,
     grpc: Vec<(Arc<str>, Vec<Bytes>)>,
@@ -591,10 +593,15 @@ struct HeldOnBus {
 }
 
 impl<'a> Dispatch<'a> {
-    fn new(ticket: Option<&'a Ticket>, routes: &'a Routes) -> Self {
+    fn new(ticket: Option<&'a Ticket>, routes: &'a Routes, ingest: &Ingest) -> Self {
         Self {
             ticket,
             routes,
+            keep: if ingest.hears_refusals() {
+                Keep::Whole
+            } else {
+                Keep::Start
+            },
             tally: routes.router.tally(),
             grpc: Vec::new(),
             bus: Vec::new(),
@@ -896,6 +903,7 @@ impl PipelineState {
             file_sink,
             ledger: Arc::new(Mutex::new(reserve::Ledger::new(
                 memory_guard.current_bytes(),
+                reserve::ceiling(),
             ))),
             memory_guard,
             max_request_memory: config.server.max_request_memory,
@@ -1059,7 +1067,7 @@ impl PipelineState {
 
     /// The inbound brake: refuse a request while the pipeline is under
     /// pressure, logging the edge in each direction once.
-    fn brake(&self) -> Result<()> {
+    pub(crate) fn brake(&self) -> Result<()> {
         if self.should_apply_backpressure() {
             if scalo::logger::log_state_change(&PRESSURE_LOGGED, true) {
                 warn!("Memory pressure HIGH -- backpressure active");
@@ -1109,7 +1117,7 @@ impl PipelineState {
         let _lease = self.lease(payload.len() as u64)?;
 
         let routes = self.routes();
-        let mut dispatch = Dispatch::new(None, &routes);
+        let mut dispatch = Dispatch::new(None, &routes, ingest);
         self.process_inner(payload, Target::Routed, ingest, &mut dispatch)
             .await?;
         self.send_grpc(&mut dispatch).await?;
@@ -1392,7 +1400,7 @@ impl PipelineState {
         outcome: &mut BatchOutcome,
     ) -> Usage {
         let routes = self.routes();
-        let mut dispatch = Dispatch::new(ticket, &routes);
+        let mut dispatch = Dispatch::new(ticket, &routes, ingest);
         let mut taken = Vec::with_capacity(payloads.len());
         for (index, payload) in payloads.iter().enumerate() {
             dispatch.record = index;
@@ -1409,8 +1417,9 @@ impl PipelineState {
         }
         if outcome.unavailable.is_none() {
             let held = std::mem::take(&mut dispatch.bus);
-            let off_bus = std::mem::take(&mut dispatch.off_bus);
-            let uncounted = self.settle_bus(held, &off_bus, &mut taken, outcome).await;
+            let uncounted = self
+                .settle_bus(held, &dispatch.off_bus, dispatch.keep, &mut taken, outcome)
+                .await;
             for (record, org, bytes) in &dispatch.bus_usage {
                 if uncounted.contains(record) {
                     dispatch.usage.remove(org, *bytes);
@@ -1431,6 +1440,7 @@ impl PipelineState {
         &self,
         held: Vec<HeldOnBus>,
         off_bus: &[usize],
+        keep: Keep,
         taken: &mut [bool],
         outcome: &mut BatchOutcome,
     ) -> BTreeSet<usize> {
@@ -1444,9 +1454,10 @@ impl PipelineState {
                     record.piece.report(DeliveryStatus::Delivered);
                 }
                 Err(Error::Rejected(reason)) => {
+                    let (topic, payload, piece) = (&record.topic, &record.payload, record.piece);
                     let disposed = self
                         .rejects
-                        .dispose_held(&record.topic, &record.payload, &reason, record.piece)
+                        .dispose_held(topic, payload, &reason, piece, keep)
                         .await;
                     match disposed {
                         Ok(()) => {
@@ -1501,9 +1512,10 @@ impl PipelineState {
             payload
         };
         // A copy of the line beside `message` is dropped from a record the receiver forwards
-        // as sent. A record bound for the DLQ keeps what the sender wrote.
+        // as sent, and the record goes on as one line. One bound for the DLQ keeps what the
+        // sender wrote.
         let payload = if matches!(validation, ValidationResult::Valid) {
-            routing::strip_original(payload)
+            routing::one_line(routing::strip_original(payload))
         } else {
             payload
         };
@@ -1668,7 +1680,7 @@ impl PipelineState {
             }
             Err(Error::Rejected(reason)) => self
                 .rejects
-                .dispose_held(topic, payload, &reason, piece)
+                .dispose_held(topic, payload, &reason, piece, dispatch.keep)
                 .await
                 .map(|()| Sent::DeadLettered),
             Err(e) => Err(e),
@@ -1793,7 +1805,7 @@ impl PipelineState {
         match dispatch.ticket {
             Some(ticket) => self
                 .rejects
-                .dispose_held(topic, payload, reason, ticket.piece())
+                .dispose_held(topic, payload, reason, ticket.piece(), dispatch.keep)
                 .await
                 .map(|()| Sent::DeadLettered),
             None => self
@@ -1802,6 +1814,11 @@ impl PipelineState {
                 .await
                 .answer(reason.to_string()),
         }
+    }
+
+    /// Dead-letter bytes a listener could make no record of and can't refuse.
+    pub(crate) async fn set_aside(&self, payload: Vec<u8>, reason: &str) -> Disposal {
+        self.rejects.set_aside(payload, reason).await
     }
 
     /// Send a record validation refused to the DLQ via the unified scalo
@@ -1824,8 +1841,7 @@ impl PipelineState {
                 routing::strip_org_id(payload.clone()).unwrap_or_else(|_| payload.clone());
             let entry = DlqEntry::new("receiver", reason, payload.to_vec());
             let Some(ticket) = dispatch.ticket else {
-                // Taken only where a backend can hold all of it.
-                let (entry, unwritable) = rejects::as_written(dlq, entry);
+                let (entry, unwritable) = rejects::as_written(dlq, entry, dispatch.keep);
                 if let Some(unwritable) = unwritable {
                     rejects::count_unwritable(&unwritable.to_string(), None);
                     return Err(Error::Validation(reason.to_string()));
@@ -1836,7 +1852,7 @@ impl PipelineState {
                     .map_err(|e| Error::Config(format!("DLQ send failed: {e}")));
             };
             let piece = ticket.piece();
-            let written = rejects::dead_letter_confirmed(dlq, entry, Keep::Whole)
+            let written = rejects::dead_letter_confirmed(dlq, entry, dispatch.keep)
                 .await
                 .map_err(|e| Error::Transport(format!("DLQ did not confirm the write: {e}")))?;
             match written {
@@ -2453,8 +2469,19 @@ fn dlq_backends(
         dlq.kafka.enabled = false;
         return Ok((dlq, None));
     }
-    Ok((dlq, Some(config.kafka.to_scalo_kafka_config()?)))
+    let mut kafka = config.kafka.to_scalo_kafka_config()?;
+    if dlq.mode == scalo::dlq::DlqMode::Cascade
+        && dlq.file.enabled
+        && let Some(file) = dlq.file.write.max_bytes
+    {
+        // What the broker never took goes to the file in one write.
+        kafka.sizing.producer.buffer_memory_bytes = Some((file / 2).min(DLQ_QUEUE));
+    }
+    Ok((dlq, Some(kafka)))
 }
+
+/// The most the DLQ's Kafka producer queues where its file can hold it.
+const DLQ_QUEUE: u64 = 64 * 1024 * 1024;
 
 /// Start the DLQ the config asks for, or `None` when it is disabled or fails
 /// to start.
@@ -2593,7 +2620,8 @@ async fn build_sink_backend<S: crate::sink::Sink + 'static>(
             }
         }
     }
-    SinkBackend::InMemory(InMemoryBuffer::new(primary, buffer_config).with_rejects(rejects))
+    let buffer = InMemoryBuffer::new(primary, buffer_config).with_rejects(rejects);
+    SinkBackend::InMemory(Box::new(buffer))
 }
 
 /// Main pipeline orchestrator.
@@ -3698,6 +3726,26 @@ mod tests {
             kafka.is_some(),
             "the Kafka DLQ backend lost its client config"
         );
+    }
+
+    /// The DLQ's Kafka producer queues no more than a DLQ file holds, because
+    /// the file takes all of it in one write when the broker doesn't.
+    #[test]
+    fn the_dlq_producer_queues_no_more_than_a_file_holds() {
+        for (mode, file_max_bytes, want) in [
+            ("cascade", 32 << 20, Some(16 << 20)),
+            ("cascade", 1 << 30, Some(64 << 20)),
+            ("cascade", 0, None),
+            ("kafka_only", 32 << 20, None),
+        ] {
+            let mut config = test_config();
+            unroutable_bus(&mut config);
+            config.routing.dlq.mode = mode.to_string();
+            config.routing.dlq.file_max_bytes = file_max_bytes;
+            let (_, kafka) = dlq_backends(&config).unwrap();
+            let queue = kafka.unwrap().sizing.producer.buffer_memory_bytes;
+            assert_eq!(queue, want, "{mode}, files of {file_max_bytes}");
+        }
     }
 
     /// A bus config sending a PLAIN password over a plaintext transport.

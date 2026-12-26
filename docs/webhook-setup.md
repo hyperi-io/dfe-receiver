@@ -231,7 +231,7 @@ nothing on the topic. A sender that retries therefore duplicates nothing.
 
 The CEL filter is compiled at load, so a malformed expression is a startup
 error rather than a per-request surprise. A record the filter drops still
-answers 202: the sender did nothing wrong and must not retry.
+answers 200: the sender did nothing wrong and must not retry.
 [Why DFE uses CEL](https://github.com/hyperi-io/dfe-infra/blob/main/docs/design-principles.md#cel-what-it-is-and-why-dfe-uses-it) says what it is.
 
 `contains` matches a substring of a string and nothing else. Test list membership with `"pii" in tags` and a map key with `"region" in meta`. `tags.contains("pii")` on a list is an evaluation error. A filter that errors on a record, or answers with something other than a boolean or a number, rejects the whole request with a 500 `filter_error`, and nothing is delivered. A filter that answers false drops a record, and nothing else does.
@@ -244,7 +244,7 @@ On the shared listener the caller's secret is the one credential needed --
 
 | Status | Meaning | `error` field |
 |---|---|---|
-| 202 | Every record accepted, including a record the filter dropped | -- |
+| 200 | Every record confirmed, or taken where `webhook.acknowledgements.enabled` is `false`, including a record the filter dropped | -- |
 | 400 | The body format is wrong for the declared `body`, or validation refused a record for good | `body_not_an_array`, `record_not_an_object`, or the validation reason |
 | 401 | Authentication failed | `missing_signature`, `invalid_signature`, `missing_timestamp`, `invalid_timestamp`, `stale_signature`, `missing_auth_header`, `invalid_header_value` |
 | 404 | No caller of that name is declared | `unknown_caller` |
@@ -278,7 +278,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' \
   --data "$BODY"
 ```
 
-Then confirm the record arrived rather than assuming the 202 means delivery:
+Then confirm the record arrived rather than assuming the 200 means delivery:
 read the caller's topic, and check `receiver_requests_success_total` moved and
 `receiver_auth_failures_total` did not. The integration suite covers both
 halves -- the intake's behaviour in `tests/integration/webhook.rs`, and the path

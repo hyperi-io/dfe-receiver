@@ -138,6 +138,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     peer_addr: SocketAddr,
     max_message_size: usize,
 ) {
+    let ingest = Ingest::built(Principal::Listener(TRANSPORT), convert::SOURCE).without_refusals();
     let decoder = stream
         .decoder(GelfFrameDecoder::new(max_message_size))
         .charging(pipeline.buffer_lease());
@@ -188,7 +189,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         match converted {
                             Ok(payload) => {
                                 let held = [payload];
-                                if !hold_until_settled(&pipeline, &mut reserved, &held, &metrics, "gelf", &shutdown, &Acks::at_enqueue(), &Ingest::built(Principal::Listener(TRANSPORT), convert::SOURCE)).await {
+                                if !hold_until_settled(&pipeline, &mut reserved, &held, &metrics, "gelf", &shutdown, &Acks::at_enqueue(), &ingest).await {
                                     debug!(peer = %peer_addr, "GELF TCP connection closing (shutdown during a hold)");
                                     break;
                                 }
@@ -204,7 +205,10 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         if e.kind() == io::ErrorKind::OutOfMemory {
                             metrics.record_backpressure();
                         }
-                        if let Some(total) = READ_FAILED.due() {
+                        // A TLS client that left without a `close_notify` is no failure.
+                        if e.kind() != io::ErrorKind::UnexpectedEof
+                            && let Some(total) = READ_FAILED.due()
+                        {
                             warn!(peer = %peer_addr, error = %e, total, "GELF TCP read error (1 in 100)");
                         }
                         break;

@@ -1146,10 +1146,11 @@ pub struct ServerConfig {
     /// Maximum request body size in bytes.
     pub max_body_size: usize,
 
-    /// Most memory in bytes one request, or one Fluent Forward message, may take
-    /// while it is decoded, converted and sent, estimated from its wire form
-    /// before it is decoded. One past it is refused for good: a 400,
-    /// `INVALID_ARGUMENT`, or a closed Fluent connection. Zero, the default, is
+    /// Most memory in bytes one request, or one Fluent Forward or GELF message,
+    /// may take while it is decoded, converted and sent, estimated from its wire
+    /// form before it is decoded. A request past it gets a 400 or
+    /// `INVALID_ARGUMENT`. A Fluent Forward message with a `chunk` closes its
+    /// connection, and any other message is dropped alone. Zero, the default, is
     /// three quarters of the memory guard's limit, which is also the most it can
     /// be.
     pub max_request_memory: usize,
@@ -2561,14 +2562,15 @@ pub struct DlqConfig {
     pub file_path: String,
 
     /// Rotate the DLQ file before a write that would take it past this many
-    /// bytes. It rotates each day as well, and keeps no more of one record
-    /// than three quarters of this. 0 = by day alone, each record whole.
+    /// bytes. It rotates each day as well, and keeps a little under three
+    /// quarters of this of one record, and 1 KiB at least. 0 = by day alone,
+    /// each record whole.
     pub file_max_bytes: u64,
 
-    /// Rotated DLQ files kept, the oldest deleted first. With
-    /// `file_max_bytes` this bounds the disk the file DLQ keeps: 960 MiB by
-    /// default, inside the 1 GiB volume the chart mounts. 0 = no limit but
-    /// the 30 days every rotated file has.
+    /// Rotated DLQ files kept, the oldest deleted first. These and the one
+    /// being written, each up to `file_max_bytes`, are the disk the file DLQ
+    /// takes, so keep the total under the volume's limit. 0 = no limit but the
+    /// 30 days every rotated file has.
     pub file_max_files: u32,
 
     /// Kafka backend settings.
@@ -2579,6 +2581,12 @@ pub struct DlqConfig {
     /// scalo's default.
     pub kafka_send_timeout_ms: Option<u64>,
 }
+
+/// Room in a DLQ file for an entry's own fields, beside its payload.
+const DLQ_ENTRY_FIELDS: usize = 4 * 1024;
+
+/// The least of a record the file DLQ keeps, however small its files.
+const DLQ_LEAST_KEPT: usize = 1024;
 
 /// Where the file DLQ writes by default, and where the deployment contract
 /// mounts a writable volume for it.
@@ -2627,12 +2635,18 @@ impl DlqConfig {
             enabled: self.enabled,
             // The file holds what Kafka refuses for its size, up to what base64 makes a file of.
             max_payload_bytes: if to_file {
-                (file_max_bytes > 0).then_some(file_max_bytes / 4 * 3)
+                let kept = file_max_bytes.saturating_sub(DLQ_ENTRY_FIELDS) / 4 * 3;
+                (file_max_bytes > 0).then_some(kept.max(DLQ_LEAST_KEPT))
             } else {
                 defaults.max_payload_bytes
             },
-            // The file backend writes a batch in one piece, whatever its size.
-            batch_size: if to_file { 1 } else { defaults.batch_size },
+            // The file backend writes a batch in one piece, whatever its size. Beside a
+            // Kafka backend the batch is worth more than the file's exact limit.
+            batch_size: if mode == DlqMode::FileOnly {
+                1
+            } else {
+                defaults.batch_size
+            },
             mode,
             file: FileDlqConfig {
                 enabled: self.file_enabled,
@@ -3368,9 +3382,7 @@ impl ScalingConfig {
     /// `ScalingPressure` (the engine `/scaling/pressure` serves to KEDA) and
     /// any standalone engine register the SAME set. `queue_depth` is the sum of
     /// all sink producer queues (the outbound term) and `connections` is the
-    /// per-pod inbound concurrency proxy -- between them they subsume the
-    /// signals the old scalo runtime signal cell fed (in-flight, produce-queue
-    /// depth), so the pipeline no longer pushes a separate per-pod feed.
+    /// per-pod inbound concurrency proxy.
     #[must_use]
     pub fn components(&self) -> Vec<ScalingComponent> {
         vec![
@@ -3500,8 +3512,7 @@ mod tests {
 
     #[test]
     fn an_invalid_flow_block_fails_startup() {
-        // Unified and split at once: the flow handler refuses this at build, and
-        // the pod used to start and report ready without it.
+        // Unified and split at once, which the flow handler refuses at build.
         let mut config = flow_base();
         config.flow = scalo::yaml::from_str(
             "enabled: true\nsplit:\n  netflow:\n    ports: [2055]\n    topic: n\n  \
@@ -5170,6 +5181,38 @@ webhook:
                 (write.max_bytes, write.max_files),
                 (max_bytes, max_files),
                 "{set}"
+            );
+        }
+    }
+
+    /// What the file DLQ keeps of a record fits a file with the entry's fields,
+    /// and a tiny file still keeps some. Entries go to a broker in batches.
+    #[test]
+    fn the_dlq_payload_cap_and_batch_follow_its_backends() {
+        let kafka = scalo::dlq::DlqConfig::default();
+        for (mode, file_max_bytes, cap, batch) in [
+            ("cascade", 32 << 20, Some(25_162_752), kafka.batch_size),
+            ("fan_out", 32 << 20, Some(25_162_752), kafka.batch_size),
+            ("file_only", 32 << 20, Some(25_162_752), 1),
+            ("file_only", 1, Some(1024), 1),
+            ("file_only", 0, None, 1),
+            (
+                "kafka_only",
+                32 << 20,
+                kafka.max_payload_bytes,
+                kafka.batch_size,
+            ),
+        ] {
+            let dlq = DlqConfig {
+                mode: mode.into(),
+                file_max_bytes,
+                ..DlqConfig::default()
+            };
+            let got = dlq.to_scalo_config();
+            assert_eq!(
+                (got.max_payload_bytes, got.batch_size),
+                (cap, batch),
+                "{mode}, files of {file_max_bytes}"
             );
         }
     }

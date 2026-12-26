@@ -92,6 +92,7 @@ pub enum Principal {
 pub struct Ingest {
     principal: Principal,
     stamp: Option<&'static str>,
+    hears_refusals: bool,
 }
 
 impl Ingest {
@@ -101,6 +102,7 @@ impl Ingest {
         Self {
             principal,
             stamp: None,
+            hears_refusals: true,
         }
     }
 
@@ -112,7 +114,24 @@ impl Ingest {
         Self {
             principal,
             stamp: Some(stamp),
+            hears_refusals: true,
         }
+    }
+
+    /// The same for a protocol that can't tell its sender a record is refused.
+    /// The dead letter of a record too big to keep whole then keeps its start.
+    #[must_use]
+    pub fn without_refusals(self) -> Self {
+        Self {
+            hears_refusals: false,
+            ..self
+        }
+    }
+
+    /// Whether the sender can be told a record is refused for good.
+    #[must_use]
+    pub fn hears_refusals(&self) -> bool {
+        self.hears_refusals
     }
 
     /// Who sent the batch.

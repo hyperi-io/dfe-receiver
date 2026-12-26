@@ -330,9 +330,11 @@ impl Tally {
         let (mut cost, mut began) = (0, [0; 3]);
         let mut at = 0;
         while let Some(Ok(head)) = buf.get(at..).and_then(head) {
-            let header = &buf[at..at + head.len];
-            let payload = &buf[at + head.len..][..head.payload];
-            at += head.len + head.payload;
+            let Some(value) = buf[at..].get(..head.len + head.payload) else {
+                break;
+            };
+            let (header, payload) = value.split_at(head.len);
+            at += value.len();
             if let Some(began) = began.get_mut(open.len()) {
                 *began = cost;
             }

@@ -71,6 +71,8 @@ mod logstash;
 mod lumberjack;
 #[path = "integration/named_destinations.rs"]
 mod named_destinations;
+#[path = "integration/one_line.rs"]
+mod one_line;
 #[path = "integration/original_event.rs"]
 mod original_event;
 #[cfg(feature = "otlp")]

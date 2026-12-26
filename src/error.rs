@@ -33,6 +33,10 @@ pub enum Error {
     #[error("unsupported media: {0}")]
     UnsupportedMedia(String),
 
+    /// The request is over its listener's size limit once decompressed (413).
+    #[error("request too large: {0}")]
+    TooLarge(String),
+
     /// I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -110,6 +114,7 @@ impl Error {
         match self {
             Error::Validation(_)
             | Error::UnsupportedMedia(_)
+            | Error::TooLarge(_)
             | Error::Rejected(_)
             | Error::Auth(_) => false,
             Error::Config(_)
@@ -127,7 +132,10 @@ impl Error {
     #[must_use]
     pub fn public_message(&self) -> String {
         match self {
-            Error::Validation(msg) | Error::UnsupportedMedia(msg) | Error::Auth(msg) => msg.clone(),
+            Error::Validation(msg)
+            | Error::UnsupportedMedia(msg)
+            | Error::TooLarge(msg)
+            | Error::Auth(msg) => msg.clone(),
             Error::Rejected(_) => "record rejected".to_string(),
             Error::Buffer(_) => "service under pressure".to_string(),
             Error::Config(_)
@@ -175,6 +183,8 @@ impl IntoResponse for Error {
             StatusCode::UNAUTHORIZED
         } else if matches!(self, Error::UnsupportedMedia(_)) {
             StatusCode::UNSUPPORTED_MEDIA_TYPE
+        } else if matches!(self, Error::TooLarge(_)) {
+            StatusCode::PAYLOAD_TOO_LARGE
         } else if self.is_retryable() {
             StatusCode::SERVICE_UNAVAILABLE
         } else {
@@ -211,6 +221,7 @@ mod tests {
             (Error::Config("c".into()), "configuration error: c"),
             (Error::Validation("v".into()), "JSON validation failed: v"),
             (Error::UnsupportedMedia("m".into()), "unsupported media: m"),
+            (Error::TooLarge("l".into()), "request too large: l"),
             (Error::Tls("t".into()), "TLS error: t"),
             (Error::Auth("a".into()), "authentication failed: a"),
             (Error::Server("s".into()), "server error: s"),
@@ -373,6 +384,7 @@ mod tests {
             Error::Config("c".into()),
             Error::Validation("v".into()),
             Error::UnsupportedMedia("m".into()),
+            Error::TooLarge("l".into()),
             Error::Io(std::io::Error::other("io")),
             Error::Tls("t".into()),
             Error::Auth("a".into()),
@@ -392,6 +404,7 @@ mod tests {
                 err,
                 Error::Validation(_)
                     | Error::UnsupportedMedia(_)
+                    | Error::TooLarge(_)
                     | Error::Rejected(_)
                     | Error::Auth(_)
             );

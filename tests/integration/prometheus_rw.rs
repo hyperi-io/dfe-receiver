@@ -321,6 +321,25 @@ async fn test_invalid_snappy_returns_400() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
+/// A block that claims more than the limit is too large, not malformed.
+#[tokio::test]
+async fn a_body_past_the_decompressed_limit_is_a_413() {
+    let (shutdown, metrics, url) = start_rw_handler(test_config()).await;
+    let mut body = Vec::new();
+    prost::encoding::encode_varint((64 << 20) + 1, &mut body);
+    let resp = reqwest::Client::new()
+        .post(format!("{url}/api/v1/write"))
+        .header("Content-Type", "application/x-protobuf")
+        .header("Content-Encoding", "snappy")
+        .body(body)
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 413);
+    assert_eq!(metrics.get_body_size_rejected_total(), 1);
+    shutdown.cancel();
+}
+
 /// A native histogram the converter refuses fails the same way on every
 /// resend, so the request is answered 400, which Remote Write senders drop,
 /// not a 5xx they retry forever.

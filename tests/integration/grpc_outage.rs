@@ -1,6 +1,6 @@
 // Project:   dfe-receiver
 // File:      tests/integration/grpc_outage.rs
-// Purpose:   A record answered 202 survives a gRPC destination outage
+// Purpose:   A record answered 200 survives a gRPC destination outage
 // Language:  Rust
 //
 // License:   BUSL-1.1
@@ -8,10 +8,10 @@
 
 //! The receiver's no-loss contract across a gRPC destination outage.
 //!
-//! Every record the HTTP ingest answers 202 for must reach the destination
+//! Every record the HTTP ingest answers 200 for must reach the destination
 //! once it returns, including records accepted while it was down and records
 //! accepted after it came back. Answered at enqueue, the buffer carries the
-//! outage; held, no record is answered 202 until the destination took it. The
+//! outage; held, no record is answered 200 until the destination took it. The
 //! destination is scalo's own `GrpcTransport` in server mode, standing in for
 //! dfe-loader in-process.
 
@@ -107,7 +107,7 @@ async fn post_statuses(
     answers
 }
 
-/// POST one record per id and return the ids answered 202.
+/// POST one record per id and return the ids answered 200.
 async fn post_ids(url: &str, ids: impl IntoIterator<Item = u64>) -> BTreeSet<u64> {
     let client = reqwest::Client::new();
     let mut accepted = BTreeSet::new();
@@ -120,7 +120,7 @@ async fn post_ids(url: &str, ids: impl IntoIterator<Item = u64>) -> BTreeSet<u64
             .await
             .expect("request failed")
             .status();
-        if status == reqwest::StatusCode::ACCEPTED {
+        if status == reqwest::StatusCode::OK {
             accepted.insert(id);
         }
     }
@@ -166,7 +166,7 @@ async fn every_record_answered_202_arrives_after_a_destination_outage() {
     let lost: Vec<u64> = accepted.difference(&received).copied().collect();
     assert!(
         lost.is_empty(),
-        "{} of {} records answered 202 never arrived: {lost:?} \
+        "{} of {} records answered 200 never arrived: {lost:?} \
          (accepted during the outage: {}, after: {})",
         lost.len(),
         accepted.len(),
@@ -184,7 +184,7 @@ async fn a_held_answer_is_202_only_once_the_destination_took_the_record() {
     let during = post_ids(&url, 0..PER_PHASE).await;
     assert!(
         during.is_empty(),
-        "answered 202 while the destination was down: {during:?}"
+        "answered 200 while the destination was down: {during:?}"
     );
 
     let destination = closed.release();
@@ -192,7 +192,7 @@ async fn a_held_answer_is_202_only_once_the_destination_took_the_record() {
         .await
         .expect("bring the destination up on its original address");
 
-    // The sender retries each record until it is answered 202.
+    // The sender retries each record until it is answered 200.
     let deadline = tokio::time::Instant::now() + RECOVERY_BUDGET;
     let mut accepted = BTreeSet::new();
     while accepted.len() < PER_PHASE as usize && tokio::time::Instant::now() < deadline {
@@ -203,10 +203,10 @@ async fn a_held_answer_is_202_only_once_the_destination_took_the_record() {
     assert_eq!(
         accepted.len(),
         PER_PHASE as usize,
-        "the destination returned but only {accepted:?} were answered 202"
+        "the destination returned but only {accepted:?} were answered 200"
     );
 
-    // A held 202 means the destination already had the record.
+    // A held 200 means the destination already had the record.
     let mut received = BTreeSet::new();
     while let Ok(batch) = loader.recv(100).await {
         if batch.records.is_empty() {
@@ -219,7 +219,7 @@ async fn a_held_answer_is_202_only_once_the_destination_took_the_record() {
     let missing: Vec<u64> = accepted.difference(&received).copied().collect();
     assert!(
         missing.is_empty(),
-        "answered 202 before the destination had {missing:?}"
+        "answered 200 before the destination had {missing:?}"
     );
 }
 
@@ -253,7 +253,7 @@ async fn a_refused_destination_is_answered_503_and_each_record_arrives_once() {
         .await
         .expect("bring the destination up on its original address");
 
-    // The sender retries each record until it is answered 202.
+    // The sender retries each record until it is answered 200.
     let deadline = tokio::time::Instant::now() + RECOVERY_BUDGET;
     let mut accepted = BTreeSet::new();
     while accepted.len() < PER_PHASE as usize && tokio::time::Instant::now() < deadline {
@@ -264,7 +264,7 @@ async fn a_refused_destination_is_answered_503_and_each_record_arrives_once() {
     assert_eq!(
         accepted.len(),
         PER_PHASE as usize,
-        "the destination returned but only {accepted:?} were answered 202"
+        "the destination returned but only {accepted:?} were answered 200"
     );
 
     // Every copy the destination got, until it has been quiet for QUIET.

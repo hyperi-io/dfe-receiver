@@ -163,9 +163,7 @@ impl Reader {
                 () = &mut idle, if c.idle.is_some() => {
                     // A frame part way in is the frame timeout's to close.
                     if framed.read_buffer().is_empty() && !framed.decoder().get_ref().mid_frame() {
-                        let oversize = framed.decoder_mut().get_mut().take_discarded();
-                        self.metrics
-                            .add_records_dropped(TRANSPORT, DropReason::Oversize, oversize);
+                        self.count_oversize(&mut framed);
                         self.metrics.inc_connection_closed(TRANSPORT, "idle");
                         debug!(peer = %self.peer_addr, "Syslog TCP connection closing (idle)");
                         return;
@@ -185,9 +183,7 @@ impl Reader {
                 None => Some(End::Closed),
             };
 
-            let oversize = framed.decoder_mut().get_mut().take_discarded();
-            self.metrics
-                .add_records_dropped(TRANSPORT, DropReason::Oversize, oversize);
+            self.count_oversize(&mut framed);
             if !payloads.is_empty() {
                 let held = hold(
                     &self.pipeline,
@@ -201,15 +197,14 @@ impl Reader {
                 )
                 .await;
                 // A frame is a request, as a datagram is on UDP.
-                let (taken, refused) = match held {
-                    Held::Settled { rejected } => (payloads.len() - rejected, rejected),
-                    Held::Shutdown => (0, payloads.len()),
-                };
+                let (Held::Settled { rejected: failed } | Held::Shutdown { dropped: failed }) =
+                    held;
+                let taken = payloads.len() - failed;
                 self.metrics.add_requests_success(TRANSPORT, taken as u64);
-                self.metrics.add_requests_error(TRANSPORT, refused as u64);
+                self.metrics.add_requests_error(TRANSPORT, failed as u64);
                 payloads.clear();
                 trim(&mut payloads);
-                if held == Held::Shutdown {
+                if matches!(held, Held::Shutdown { .. }) {
                     debug!(peer = %self.peer_addr, "Syslog TCP connection closing (shutdown during a hold)");
                     self.count_cut(&mut framed);
                     return;
@@ -226,7 +221,10 @@ impl Reader {
                     if e.kind() == std::io::ErrorKind::OutOfMemory {
                         self.metrics.record_backpressure();
                     }
-                    if let Some(total) = READ_FAILED.due() {
+                    // A TLS client that left without a `close_notify` is no failure.
+                    if e.kind() != std::io::ErrorKind::UnexpectedEof
+                        && let Some(total) = READ_FAILED.due()
+                    {
                         warn!(peer = %self.peer_addr, error = %e, total, "Syslog TCP read error (1 in 100)");
                     }
                     self.count_cut(&mut framed);
@@ -236,10 +234,18 @@ impl Reader {
         }
     }
 
-    /// Count the part of a frame a connection ends with: left in the buffer,
-    /// or given up by the decoder at the end of the stream. The rest of an
-    /// oversize message is already counted.
+    /// Count the oversize messages discarded since they were last counted.
+    fn count_oversize<S>(&self, framed: &mut FramedRead<S, ClockedDecoder<SyslogFrameDecoder>>) {
+        let oversize = framed.decoder_mut().get_mut().take_discarded();
+        self.metrics
+            .add_records_dropped(TRANSPORT, DropReason::Oversize, oversize);
+    }
+
+    /// Count what a connection ends with: oversize messages, and the part of a
+    /// frame left in the buffer or given up by the decoder at the end of the
+    /// stream.
     fn count_cut<S>(&self, framed: &mut FramedRead<S, ClockedDecoder<SyslogFrameDecoder>>) {
+        self.count_oversize(framed);
         let held = !framed.read_buffer().trim_ascii().is_empty()
             && !framed.decoder().get_ref().mid_frame();
         let cut = framed.decoder_mut().get_mut().take_cut() + u64::from(held);

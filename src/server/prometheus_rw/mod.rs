@@ -349,12 +349,15 @@ async fn write_handler(
         hold_here(body.len() + claimed).map_err(no_room)?;
     }
     let decompressed = decompress(&body).map_err(|e| {
+        state.metrics.inc_requests_error("prometheus_rw");
+        let mut refused = RwError::bad_request(&format!("snappy decompression failed: {e}"));
         // A claim past the limit is valid snappy, so only a bad block is a parse failure.
-        if e.kind() != std::io::ErrorKind::FileTooLarge {
+        if e.kind() == std::io::ErrorKind::FileTooLarge {
+            refused.status = StatusCode::PAYLOAD_TOO_LARGE;
+        } else {
             state.metrics.inc_parse_failure("prometheus_rw");
         }
-        state.metrics.inc_requests_error("prometheus_rw");
-        RwError::bad_request(&format!("snappy decompression failed: {e}"))
+        refused
     })?;
     drop(body);
 

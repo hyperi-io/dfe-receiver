@@ -228,7 +228,7 @@ async fn post_signed(
 // =============================================================================
 
 #[tokio::test]
-async fn a_signed_post_is_accepted_with_202() {
+async fn a_signed_post_is_accepted_with_200() {
     let (_file, source) = secret_file(HMAC_SECRET);
     let started = start_own_listener(
         own_listener_config(vec![hmac_caller("pager", &source)]),
@@ -244,7 +244,7 @@ async fn a_signed_post_is_accepted_with_202() {
         r#"{"event":"alert","severity":"high"}"#,
     )
     .await;
-    assert_eq!(resp.status(), 202, "body: {}", resp.text().await.unwrap());
+    assert_eq!(resp.status(), 200, "body: {}", resp.text().await.unwrap());
     assert_eq!(started.metrics.get_requests_total(), 1);
     assert_eq!(started.metrics.get_requests_success(), 1);
     assert_eq!(started.metrics.get_auth_failures_total(), 0);
@@ -370,7 +370,7 @@ async fn a_static_header_secret_is_accepted_and_a_wrong_one_refused() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 202);
+    assert_eq!(resp.status(), 200);
 
     let resp = client()
         .post(format!("{}/webhook/runzero", started.url))
@@ -427,7 +427,7 @@ async fn a_caller_secret_is_not_valid_for_another_caller() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 202);
+    assert_eq!(resp.status(), 200);
 
     started.shutdown.cancel();
 }
@@ -486,7 +486,7 @@ async fn an_oversize_body_is_413_and_counted() {
         r#"{"ok":true}"#,
     )
     .await;
-    assert_eq!(resp.status(), 202);
+    assert_eq!(resp.status(), 200);
 
     started.shutdown.cancel();
 }
@@ -530,8 +530,33 @@ async fn a_request_under_pressure_is_503_with_retry_after() {
         r#"{"event":"alert"}"#,
     )
     .await;
-    assert_eq!(resp.status(), 202);
+    assert_eq!(resp.status(), 200);
 
+    started.shutdown.cancel();
+}
+
+/// A caller that fails on its headers is answered before its body is read.
+#[tokio::test]
+async fn a_caller_is_refused_before_its_body_is_read() {
+    let (_hmac, hmac_source) = secret_file(HMAC_SECRET);
+    let (_header, header_source) = secret_file(HEADER_SECRET);
+    let started = start_own_listener(
+        own_listener_config(vec![
+            hmac_caller("pager", &hmac_source),
+            header_caller("runzero", &header_source),
+        ]),
+        None,
+    )
+    .await;
+    let addr = started.url.trim_start_matches("http://").parse().unwrap();
+    for (path, status) in [
+        ("/webhook/pager", 401),
+        ("/webhook/runzero", 401),
+        ("/webhook/nobody", 404),
+    ] {
+        let answer = crate::common::post_stalled_body(addr, path, Duration::from_secs(5)).await;
+        assert_eq!(answer, Some(status), "{path}");
+    }
     started.shutdown.cancel();
 }
 
@@ -585,7 +610,7 @@ async fn an_array_body_is_fanned_out_when_declared() {
         r#"[{"n":1},{"n":2},{"n":3}]"#,
     )
     .await;
-    assert_eq!(resp.status(), 202);
+    assert_eq!(resp.status(), 200);
 
     // A non-array body on an array caller is the product's shape being wrong.
     let resp = post_signed(&started.url, "bulk", HMAC_SECRET, now_secs(), r#"{"n":1}"#).await;
@@ -645,7 +670,7 @@ async fn a_record_that_is_not_an_object_is_400() {
 }
 
 #[tokio::test]
-async fn a_filtered_out_record_is_dropped_and_still_202() {
+async fn a_filtered_out_record_is_dropped_and_still_200() {
     let (_file, source) = secret_file(HMAC_SECRET);
     let mut caller = hmac_caller("pager", &source);
     caller.filter = r#"severity == "high""#.to_string();
@@ -659,7 +684,7 @@ async fn a_filtered_out_record_is_dropped_and_still_202() {
         r#"{"severity":"low"}"#,
     )
     .await;
-    assert_eq!(resp.status(), 202);
+    assert_eq!(resp.status(), 200);
     let resp = post_signed(
         &started.url,
         "pager",
@@ -668,14 +693,14 @@ async fn a_filtered_out_record_is_dropped_and_still_202() {
         r#"{"severity":"high"}"#,
     )
     .await;
-    assert_eq!(resp.status(), 202);
+    assert_eq!(resp.status(), 200);
     assert_eq!(started.metrics.get_requests_success(), 2);
 
     started.shutdown.cancel();
 }
 
 /// A filter that cannot judge a record is a failure, not a drop: the request
-/// is answered 500 `filter_error` and counted as an error, never 202, and an
+/// is answered 500 `filter_error` and counted as an error, never 200, and an
 /// array with one unjudgeable element delivers none of its elements.
 #[tokio::test]
 async fn a_record_the_filter_cannot_judge_is_refused_not_dropped() {
@@ -745,7 +770,7 @@ async fn on_the_shared_listener_the_caller_secret_is_the_only_credential_needed(
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 202, "body: {}", resp.text().await.unwrap());
+    assert_eq!(resp.status(), 200, "body: {}", resp.text().await.unwrap());
 
     let resp = client()
         .post(format!("{}/webhook/runzero", started.url))
@@ -796,7 +821,7 @@ async fn on_the_shared_listener_the_webhook_body_limit_is_its_own() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 202);
+    assert_eq!(resp.status(), 200);
 
     started.shutdown.cancel();
 }
@@ -876,7 +901,7 @@ async fn on_its_own_listener_an_exhausted_rate_limit_is_429_with_retry_after() {
     for request in requests {
         let response = request.await.expect("request task panicked");
         match response.status().as_u16() {
-            202 => accepted += 1,
+            200 => accepted += 1,
             429 => {
                 limited += 1;
                 assert!(

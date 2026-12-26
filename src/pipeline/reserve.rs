@@ -19,10 +19,11 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use scalo::logger::log_debounced;
-use scalo::memory::{MemoryGuard, detect_memory_limit};
+use scalo::memory::{MemoryGuard, MemoryGuardConfig, detect_memory_high, detect_memory_limit};
 use tokio::time::Instant;
 
 use super::{BufferLease, PipelineState};
+use crate::config::ENV_PREFIX;
 use crate::error::{Error, Result};
 
 /// Most memory one request may take where the memory guard knows no limit, and
@@ -79,18 +80,16 @@ enum Room {
 }
 
 impl Ledger {
-    /// `used` is what the receiver holds before any request.
-    pub(super) fn new(used: u64) -> Self {
+    /// `used` is what the receiver holds before any request, and `ceiling` the
+    /// most a request alone may bring it to.
+    pub(super) fn new(used: u64, ceiling: u64) -> Self {
         Self {
             idle: used,
             floor: used,
             converting: 0,
             waiting: 0,
             freed: Instant::now(),
-            ceiling: match detect_memory_limit() {
-                0 => u64::MAX,
-                limit => limit.saturating_sub(FILE_PAGES),
-            },
+            ceiling,
         }
     }
 
@@ -119,6 +118,27 @@ impl Ledger {
     }
 }
 
+/// The most a request alone may bring the receiver to: the pod's own limit less
+/// [`FILE_PAGES`], or the memory limit the operator set where that is lower.
+pub(super) fn ceiling() -> u64 {
+    let set = [
+        MemoryGuardConfig::from_env(ENV_PREFIX).limit_bytes,
+        // Startup fails on a `memory` section that doesn't parse.
+        MemoryGuardConfig::from_cascade().map_or(0, |memory| memory.limit_bytes),
+    ];
+    let set = set.into_iter().find(|&limit| limit > 0);
+    let pod = [Some(detect_memory_limit()), detect_memory_high()];
+    lowest(set, pod.into_iter().flatten().filter(|&limit| limit > 0))
+}
+
+/// [`ceiling`] of the limit `set` and every limit on the `pod`.
+fn lowest(set: Option<u64>, pod: impl Iterator<Item = u64>) -> u64 {
+    pod.map(|limit| limit.saturating_sub(FILE_PAGES))
+        .chain(set)
+        .min()
+        .unwrap_or(u64::MAX)
+}
+
 /// What one request asks for: `bytes` in all, of which it already holds `mine`.
 #[derive(Debug, Clone, Copy)]
 struct Ask {
@@ -135,12 +155,11 @@ pub struct Reservation {
 }
 
 impl Reservation {
-    /// Whether it holds nothing.
     pub(crate) fn is_empty(&self) -> bool {
         self.lease.bytes == 0
     }
 
-    /// How much it holds.
+    /// The bytes of memory reserved, whether or not they are allocated yet.
     pub(crate) fn bytes(&self) -> usize {
         usize::try_from(self.lease.bytes).unwrap_or(usize::MAX)
     }
@@ -509,7 +528,29 @@ pub(crate) mod tests {
             mine: 0,
             bytes: 700,
         };
-        assert_eq!(Ledger::new(0).room(400, 0, ask, 0), Room::Yes, "no limit");
+        let unlimited = Ledger::new(0, u64::MAX);
+        assert_eq!(unlimited.room(400, 0, ask, 0), Room::Yes, "no limit");
+    }
+
+    /// The operator's own memory limit is the ceiling, and the pod's where that
+    /// is lower or none is set.
+    #[test]
+    fn the_ceiling_is_the_lowest_limit_there_is() {
+        const MB: u64 = 1 << 20;
+        for (set, pod, want) in [
+            (None, vec![], u64::MAX),
+            (None, vec![512 * MB], 480 * MB),
+            (None, vec![512 * MB, 400 * MB], 368 * MB),
+            (Some(256 * MB), vec![512 * MB], 256 * MB),
+            (Some(512 * MB), vec![512 * MB], 480 * MB),
+            (Some(256 * MB), vec![], 256 * MB),
+        ] {
+            let row = format!("{set:?} set in a pod of {pod:?}");
+            assert_eq!(lowest(set, pod.into_iter()), want, "{row}");
+        }
+        temp_env::with_var("DFE_RECEIVER_MEMORY_LIMIT_BYTES", Some("1048576"), || {
+            assert_eq!(ceiling(), MB);
+        });
     }
 
     fn ledger(converting: u64, freed: bool) -> Ledger {

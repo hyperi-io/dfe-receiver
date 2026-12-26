@@ -15,6 +15,8 @@
 
 pub mod codec;
 
+use std::fmt::Display;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -158,6 +160,71 @@ impl Intake<'_> {
         open
     }
 
+    /// Read the frames compressed in `data` onto `window`, each once there is
+    /// room for it, settling what is held where there isn't or it is due. False
+    /// when the connection must close.
+    async fn unpack<W: AsyncWrite + Unpin>(
+        &self,
+        data: &[u8],
+        window: &mut Window,
+        held: &mut Reservation,
+        writer: &mut W,
+    ) -> bool {
+        let block = data.len();
+        let mut frames = CompressedFrames::new(data);
+        loop {
+            let body = match frames.declared() {
+                0 => 0,
+                declared => declared + EVENT,
+            };
+            if !self.reserve(held, block + window.held + body) {
+                if !self.settle(window, held, block, writer).await {
+                    return false;
+                }
+                if !self.reserve(held, block + body) {
+                    self.no_room("an event its compressed frame holds");
+                    return false;
+                }
+            }
+            let due = match frames.next() {
+                None => return true,
+                Some(Ok(Frame::Window { size })) => {
+                    if !self.settle(window, held, block, writer).await {
+                        return false;
+                    }
+                    window.open(size);
+                    false
+                }
+                Some(Ok(Frame::JsonData { sequence, payload })) => {
+                    window.push(sequence, payload);
+                    window.held >= MAX_HELD_BYTES
+                }
+                // `CompressedFrames` reads one inside another as an error.
+                Some(Ok(Frame::Compressed { .. })) => return false,
+                // The events before the bad frame were sent whole, so they are settled first.
+                Some(Err(e)) => {
+                    if let Some(total) = BAD_BLOCK.due() {
+                        warn!(peer = %self.peer_addr, error = %e, total, "Lumberjack compressed frame not read, closing connection (1 in 100)");
+                    }
+                    self.metrics.inc_parse_failure(TRANSPORT);
+                    let _ = self.settle(window, held, block, writer).await;
+                    return false;
+                }
+            };
+            if due && !self.settle(window, held, block, writer).await {
+                return false;
+            }
+        }
+    }
+
+    /// Count and log that the connection closes because `what` has no room.
+    fn no_room(&self, what: impl Display) {
+        if let Some(total) = NO_ROOM.due() {
+            warn!(peer = %self.peer_addr, error = %what, total, "Lumberjack frame does not fit the memory limit, closing connection (1 in 100)");
+        }
+        self.metrics.record_backpressure();
+    }
+
     async fn offer<W: AsyncWrite + Unpin>(&self, window: &mut Window, writer: &mut W) -> bool {
         if window.payloads.is_empty() {
             return true;
@@ -176,7 +243,7 @@ impl Intake<'_> {
                 std::mem::take(&mut window.payloads),
                 self.acks,
                 None,
-                &Ingest::sent(Principal::Listener(TRANSPORT)),
+                &Ingest::sent(Principal::Listener(TRANSPORT)).without_refusals(),
             )
             .await
             .resend_unread();
@@ -205,12 +272,19 @@ impl Intake<'_> {
     }
 }
 
+/// Write the ACK for `sequence`. A TLS stream keeps what the socket had no room
+/// for until it is flushed.
+async fn send<W: AsyncWrite + Unpin>(writer: &mut W, sequence: u32) -> std::io::Result<()> {
+    writer.write_all(&encode_ack(sequence)).await?;
+    writer.flush().await
+}
+
 /// Acknowledge every event up to `sequence`. False when the write failed.
 async fn ack<W: AsyncWrite + Unpin>(writer: &mut W, sequence: u32, peer_addr: SocketAddr) -> bool {
     if sequence == 0 {
         return true;
     }
-    match writer.write_all(&encode_ack(sequence)).await {
+    match send(writer, sequence).await {
         Ok(()) => true,
         Err(e) => {
             if let Some(total) = ACK_FAILED.due() {
@@ -232,11 +306,7 @@ async fn ack_and_close<W: AsyncWrite + Unpin>(
     sequence: u32,
     peer_addr: SocketAddr,
 ) {
-    if sequence > 0
-        && let Err(e) = writer.write_all(&encode_ack(sequence)).await
-    {
-        debug!(peer = %peer_addr, error = %e, "Failed to send partial ACK");
-    }
+    ack(writer, sequence, peer_addr).await;
     debug!(peer = %peer_addr, acked = sequence, "Lumberjack event not taken; closing so the client resends");
 }
 
@@ -265,11 +335,16 @@ async fn next_frame<R: AsyncRead + Unpin>(
         },
         None => read.await,
     };
-    if read? == 0 {
-        return Ok(Next::Closed);
-    }
+    match read {
+        Ok(0) => return Ok(Next::Closed),
+        // A TLS client that closed without saying so, between frames.
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(Next::Closed),
+        read => read?,
+    };
     let frame = read_frame_held(&mut first.as_slice().chain(reader), held).await?;
-    Ok(frame.map_or(Next::Closed, Next::Frame))
+    // The first byte was read, so an end of the stream here cuts a frame short.
+    let frame = frame.ok_or(Error::Io(ErrorKind::UnexpectedEof.into()))?;
+    Ok(Next::Frame(frame))
 }
 
 /// Handle a single Lumberjack v2 client connection.
@@ -316,16 +391,13 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         debug!(peer = %peer_addr, "Lumberjack client disconnected");
                         break;
                     }
-                    Err(crate::error::Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory => {
-                        if let Some(total) = NO_ROOM.due() {
-                            warn!(peer = %peer_addr, error = %e, total, "Lumberjack frame does not fit the memory limit, closing connection (1 in 100)");
-                        }
-                        intake.metrics.record_backpressure();
+                    Err(Error::Io(e)) if e.kind() == ErrorKind::OutOfMemory => {
+                        intake.no_room(e);
                         // Acknowledged first, so the client's resend starts past them.
                         intake.settle(&mut window, &mut held, 0, &mut reader).await;
                         break;
                     }
-                    Err(Error::Io(e)) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
+                    Err(Error::Io(e)) if e.kind() != ErrorKind::UnexpectedEof => {
                         if let Some(total) = READ_FAILED.due() {
                             warn!(peer = %peer_addr, error = %e, total, "Lumberjack read error (1 in 100)");
                         }
@@ -364,46 +436,12 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
             }
 
             Frame::Compressed { data } => {
-                for inner in CompressedFrames::new(&data) {
-                    let due = match inner {
-                        Ok(Frame::Window { size }) => {
-                            if !intake
-                                .settle(&mut window, &mut held, data.len(), &mut reader)
-                                .await
-                            {
-                                return;
-                            }
-                            window.open(size);
-                            false
-                        }
-                        Ok(Frame::JsonData { sequence, payload }) => {
-                            window.push(sequence, payload);
-                            !intake.reserve(&mut held, data.len() + window.held)
-                                || window.held >= MAX_HELD_BYTES
-                        }
-                        // `CompressedFrames` reads one inside another as an error.
-                        Ok(Frame::Compressed { .. }) => return,
-                        // The events before the bad frame were sent whole, so they are settled first.
-                        Err(e) => {
-                            if let Some(total) = BAD_BLOCK.due() {
-                                warn!(peer = %peer_addr, error = %e, total, "Lumberjack compressed frame not read, closing connection (1 in 100)");
-                            }
-                            intake.metrics.inc_parse_failure(TRANSPORT);
-                            let _ = intake
-                                .settle(&mut window, &mut held, data.len(), &mut reader)
-                                .await;
-                            return;
-                        }
-                    };
-                    if due
-                        && !intake
-                            .settle(&mut window, &mut held, data.len(), &mut reader)
-                            .await
-                    {
-                        return;
-                    }
+                if !intake
+                    .unpack(&data, &mut window, &mut held, &mut reader)
+                    .await
+                {
+                    return;
                 }
-
                 // ACK after processing all events in compressed batch
                 drop(data);
                 if !intake.settle(&mut window, &mut held, 0, &mut reader).await {
@@ -541,6 +579,11 @@ impl Serve for Connection {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use tokio::io::ReadBuf;
+
     use super::*;
 
     #[test]
@@ -676,15 +719,163 @@ mod tests {
         }
     }
 
-    /// The log has 1 in 100 of these, so the counter has to have them all.
+    /// A client that sent `sent`, then left with the `end` error or none. Its
+    /// ACKs fail to arrive with `deaf`.
+    struct Gone {
+        sent: std::io::Cursor<Vec<u8>>,
+        end: Option<ErrorKind>,
+        deaf: bool,
+    }
+
+    impl AsyncRead for Gone {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let ended = self.sent.position() == self.sent.get_ref().len() as u64;
+            match self.end {
+                Some(end) if ended => Poll::Ready(Err(end.into())),
+                _ => Pin::new(&mut self.sent).poll_read(cx, buf),
+            }
+        }
+    }
+
+    impl AsyncWrite for Gone {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(if self.deaf {
+                Err(ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(buf.len())
+            })
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Every way a client's stream ends. A frame that can't be read, or that
+    /// the end cuts short, is counted each time and logged 1 in 100. A client
+    /// that leaves between frames is neither, whether or not it says so.
     #[tokio::test]
-    async fn every_unreadable_frame_is_counted() {
-        let totals = crate::metrics::testing::CounterTotals::default();
-        let _recorder = metrics::set_default_local_recorder(&totals);
+    async fn each_end_of_a_stream_is_counted_and_logged_for_what_it_is() {
+        const EOF: Option<ErrorKind> = Some(ErrorKind::UnexpectedEof);
+        let whole = data_frame(1, 8);
+        let then = |more: &[u8]| [&whole[..], more].concat();
+        let cut = "Lumberjack frame not read";
+        let block = "Lumberjack compressed frame not read";
+        let failed = "Lumberjack read error";
+        let unsent = "Failed to send a Lumberjack ACK";
+        let cases = [
+            ("closed", then(b""), None, false, 0, ""),
+            ("closed with no close_notify", then(b""), EOF, false, 0, ""),
+            ("cut after a byte", then(b"2"), None, false, 1, cut),
+            (
+                "cut after a byte, no close_notify",
+                then(b"2"),
+                EOF,
+                false,
+                1,
+                cut,
+            ),
+            ("cut in a frame", then(&whole[..12]), None, false, 1, cut),
+            (
+                "cut in a frame, no close_notify",
+                then(&whole[..12]),
+                EOF,
+                false,
+                1,
+                cut,
+            ),
+            ("no such frame", then(b"2?"), None, false, 1, cut),
+            (
+                "a block that is not one",
+                then(b"2C\0\0\0\x04text"),
+                None,
+                false,
+                1,
+                block,
+            ),
+            (
+                "reset",
+                then(b""),
+                Some(ErrorKind::ConnectionReset),
+                false,
+                0,
+                failed,
+            ),
+            ("an ACK that fails", then(b""), None, true, 0, unsent),
+        ];
+        let lines = crate::metrics::testing::capture_logs();
         let pipeline = crate::pipeline::reserve::tests::pipeline(64 << 20, 0).await;
-        let cut = &data_frame(1, 8)[..12];
-        let frames = [&b"2?"[..], b"2C\0\0\0\x04text", cut];
-        for (counted, sent) in frames.iter().enumerate() {
+        for (case, sent, end, deaf, counted, logged) in cases {
+            let totals = crate::metrics::testing::CounterTotals::default();
+            let _recorder = metrics::set_default_local_recorder(&totals);
+            let before = lines.text().len();
+            for _ in 0..100 {
+                let intake = Intake {
+                    pipeline: &pipeline,
+                    metrics: &Metrics::default(),
+                    acks: &Acks::at_enqueue(),
+                    peer_addr: "127.0.0.1:5044".parse().unwrap(),
+                    patience: Duration::from_secs(30),
+                };
+                let sent = std::io::Cursor::new(sent.clone());
+                let clocked = Clocked::new(
+                    BufReader::new(Gone { sent, end, deaf }),
+                    Duration::from_secs(30),
+                    Arc::default(),
+                    TRANSPORT,
+                );
+                handle_connection(clocked, intake, CancellationToken::new()).await;
+            }
+            let failures = totals.total("receiver_parse_failures_total");
+            assert_eq!(failures, counted * 100, "{case}");
+            let text = lines.text();
+            let said: Vec<&str> = text[before..]
+                .lines()
+                .filter(|line| line.contains("WARN"))
+                .collect();
+            // The first of its kind is logged as well as every hundredth.
+            assert_eq!(said.is_empty(), logged.is_empty(), "{case}");
+            assert!(said.len() <= 2, "{case}");
+            assert!(said.iter().all(|line| line.contains(logged)), "{case}");
+        }
+
+        // The ACK for part of a window is no different.
+        let before = lines.text().len();
+        for _ in 0..100 {
+            let mut gone = Gone {
+                sent: std::io::Cursor::default(),
+                end: None,
+                deaf: true,
+            };
+            ack_and_close(&mut gone, 3, "127.0.0.1:5044".parse().unwrap()).await;
+        }
+        assert!(lines.text()[before..].contains(unsent), "part ACK");
+    }
+
+    /// The events in a compressed frame are taken where each has room, and one
+    /// with none closes the connection with no ACK.
+    #[tokio::test]
+    async fn an_event_in_a_compressed_frame_is_held_to_the_room_there_is() {
+        const EVENT: usize = 3 << 20;
+        for (limit, acked) in [
+            (48_u64 << 20, encode_ack(2).to_vec()),
+            (2 << 20, Vec::new()),
+        ] {
+            let pipeline = crate::pipeline::reserve::tests::pipeline(limit, 0).await;
+            let guard = Arc::clone(pipeline.memory_guard());
+            let _other = pipeline.reserve(1 << 20).unwrap();
             let intake = Intake {
                 pipeline: &pipeline,
                 metrics: &Metrics::default(),
@@ -692,8 +883,11 @@ mod tests {
                 peer_addr: "127.0.0.1:5044".parse().unwrap(),
                 patience: Duration::from_secs(30),
             };
-            let (mut client, server) = tokio::io::duplex(1 << 16);
-            client.write_all(sent).await.unwrap();
+            let window = b"2W\0\0\0\x02".to_vec();
+            let events = [data_frame(1, EVENT), data_frame(2, EVENT)].concat();
+            let sent = [window, compressed_frame(&events)].concat();
+            let (mut client, server) = tokio::io::duplex(1 << 20);
+            client.write_all(&sent).await.unwrap();
             client.shutdown().await.unwrap();
             let clocked = Clocked::new(
                 BufReader::new(server),
@@ -702,8 +896,10 @@ mod tests {
                 TRANSPORT,
             );
             handle_connection(clocked, intake, CancellationToken::new()).await;
-            let total = totals.total("receiver_parse_failures_total");
-            assert_eq!(total, counted as u64 + 1, "{sent:?}");
+            let mut acks = Vec::new();
+            client.read_to_end(&mut acks).await.unwrap();
+            assert_eq!(acks, acked, "{limit}");
+            assert_eq!(guard.reserved_bytes(), 1 << 20, "{limit}");
         }
     }
 

@@ -106,18 +106,6 @@ impl Vector for VectorService {
         &self,
         request: Request<PushEventsRequest>,
     ) -> std::result::Result<Response<PushEventsResponse>, Status> {
-        // Shed load under memory pressure.
-        if !self.pipeline.is_ready() {
-            debug!(
-                transport = "grpc",
-                "gRPC push_events rejected -- pipeline not ready (backpressure)"
-            );
-            self.metrics.inc_requests_total("grpc");
-            self.metrics.inc_requests_error("grpc");
-            self.metrics.record_backpressure();
-            return Err(Status::unavailable(OVERLOADED));
-        }
-
         let deadline = sender_deadline(request.metadata());
         let ingest = Ingest::sent(principal_or_listener(request.extensions().get(), TRANSPORT));
         let req = request.into_inner();

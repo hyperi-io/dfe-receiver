@@ -11,13 +11,7 @@
 //! Handles the primary `/ingest` endpoint for receiving JSON payloads.
 //! Supports TLS termination and mTLS client certificate validation.
 //!
-//! # Security Hardening
-//!
-//! This server is designed for internet-facing deployment with:
-//! - **Early auth rejection**: Authentication checked in middleware before body parsing
-//! - **Request body limits**: Prevents memory exhaustion from large payloads
-//! - **Request timeouts**: Prevents slow loris and connection exhaustion attacks
-//! - **TLS handshake timeout**: Prevents TLS renegotiation attacks
+//! `docs/hardening.md` lists what it refuses, and in which order.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -377,18 +371,9 @@ async fn serve(
         "Security limits configured"
     );
 
-    // Build router with security layers applied in correct order.
+    // The cheapest refusal comes first: rate limit, concurrency, memory, timeout,
+    // body size, auth, then pressure, behind the accept loop's IP filter.
     //
-    // LAYER ORDER (outermost to innermost, i.e. first to execute):
-    // 1. IP filter - Reject banned IPs immediately (zero work done)
-    // 2. Rate limit - Reject IPs exceeding rate (per-IP GCRA)
-    // 3. ConcurrencyLimit - Reject when too many in-flight requests
-    // 4. TimeoutLayer - Reject slow requests early (prevents slow loris)
-    // 5. RequestBodyLimitLayer - Reject oversized bodies before reading
-    // 6. Auth middleware - Reject unauthenticated requests before processing
-    // 7. Handler - Only reached by filtered, rate-limited, authenticated requests
-    //
-    // This order ensures minimal resource usage for malicious/bot requests.
     // /livez + /readyz are the whole probe surface, matching scalo. No aliases:
     // an alias that keeps answering 200 hides a probe still aimed at a retired
     // name, which is how this service's chart and image drifted apart for six
@@ -1075,9 +1060,11 @@ pub(crate) async fn run_tls_server(
 /// (memory pressure, sink failure, shutdown). This gives clients a clear
 /// backpressure signal to back off rather than accepting and dropping.
 ///
-/// With `server.acknowledgements` on, the 202 waits until every destination
-/// confirmed the records; a 503 then says they were not confirmed, and some
-/// may still land, so a resend can duplicate them.
+/// The success answer is a 200, because senders exist that take no other 2xx
+/// but 201 and 204 as delivered. With `server.acknowledgements` on it waits
+/// until every destination confirmed the records. A 503 then says they were
+/// not confirmed, and some may still land, so a resend can duplicate them. With
+/// it off, a 200 says the records were taken.
 #[inline]
 async fn ingest_handler(
     State(state): State<HttpState>,
@@ -1089,18 +1076,6 @@ async fn ingest_handler(
         principal.as_ref().map(|Extension(p)| p),
         TRANSPORT,
     ));
-    // Shed load under memory pressure.
-    if !state.pipeline.is_ready() {
-        debug!(
-            transport = "http",
-            "Request rejected -- pipeline not ready (backpressure)"
-        );
-        state.metrics.inc_requests_total("http");
-        state.metrics.inc_requests_error("http");
-        state.metrics.record_backpressure();
-        return Ok(unavailable_response("server is overloaded"));
-    }
-
     let body_len = body.len();
     debug!(
         transport = "http",
@@ -1183,7 +1158,7 @@ async fn ingest_handler(
                 "HTTP ingest request accepted"
             );
             state.metrics.inc_requests_success("http");
-            Ok(StatusCode::ACCEPTED.into_response())
+            Ok(StatusCode::OK.into_response())
         }
         Err(e) => {
             debug!(
@@ -1286,7 +1261,7 @@ pub fn autoparse_lines(autoparser: &Autoparser, body: &Bytes) -> Option<Result<V
 ///
 /// The deployment contract advertises NDJSON on this endpoint, but an
 /// unsplit NDJSON body fails validation as a whole and lands in the DLQ, so
-/// the client sees 202 and no data.
+/// the client sees 200 and no data.
 ///
 /// Splitting needs a rule that a pretty-printed single object cannot trip,
 /// since its lines are not JSON on their own: a body only splits when it has
@@ -1623,12 +1598,12 @@ mod tests {
             .unwrap();
     }
 
-    /// With acknowledgements off the same record is answered 202 once queued.
+    /// With acknowledgements off the same record is answered 200 once queued.
     #[tokio::test]
-    async fn an_ingest_at_enqueue_answers_202_before_kafka_confirms() {
+    async fn an_ingest_at_enqueue_answers_200_before_kafka_confirms() {
         let response = ingest_with_an_unreachable_broker(AcknowledgementsConfig::new(false)).await;
 
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     fn split_ok(body: &Bytes) -> Vec<Bytes> {

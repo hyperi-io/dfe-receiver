@@ -631,10 +631,7 @@ async fn test_otlp_bytes_received_tracked() {
 // Auth on the HTTP endpoint
 // =============================================================================
 //
-// `otlp.auth` is one block for both endpoints. It was applied to the gRPC
-// server only: run_http_server built its Router with three POST routes and no
-// auth layer, so a bearer mode with tokens configured closed 4317 and left 4318
-// accepting anything.
+// `otlp.auth` is one block for both endpoints, so each must apply it.
 
 /// A config with OTLP bearer auth armed on both endpoints.
 fn bearer_config() -> Config {
@@ -877,9 +874,8 @@ fn length_delimited(tag: u32, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Five million empty log records are about 10 KB gzipped and 10 MB on the
-/// wire, and decoded they took the binary past 2 GB. The export is refused
-/// before it decodes, the process stays small, and SIGTERM still ends it.
+/// An export past the record limit is refused before it decodes, the process
+/// stays small, and SIGTERM still ends it.
 #[tokio::test]
 async fn an_export_past_the_record_budget_is_refused_before_it_decodes() {
     use std::io::Write as _;
@@ -1060,7 +1056,25 @@ async fn a_compressed_export_reserves_its_decoded_size() {
     assert!(small.is_ok(), "{small:?}");
     let large = client.export(long_logs_request(10 << 20)).await;
     assert_eq!(large.unwrap_err().code(), Code::Unavailable);
-    guard.release(60 << 20);
+    // What can't be decoded is reserved as it inflates, before it's looked at.
+    guard.add_bytes(15 << 20);
+    let undecodable = pb::common::v1::InstrumentationScope {
+        name: "\u{7}".repeat(38 << 20),
+        ..Default::default()
+    };
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{}", otlp.grpc));
+    let channel = channel.unwrap().connect().await.unwrap();
+    let mut raw = tonic::client::Grpc::new(channel).send_compressed(CompressionEncoding::Gzip);
+    raw.ready().await.unwrap();
+    let path = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+    let codec = tonic_prost::ProstCodec::<
+        pb::common::v1::InstrumentationScope,
+        pb::collector::logs::v1::ExportLogsServiceResponse,
+    >::default();
+    let request = tonic::Request::new(undecodable);
+    let refused = raw.unary(request, path.parse().unwrap(), codec).await;
+    assert_eq!(refused.unwrap_err().code(), Code::Unavailable);
+    guard.release(75 << 20);
 
     let alone = client.export(long_logs_request(10 << 20)).await;
     assert!(alone.is_ok(), "{alone:?}");

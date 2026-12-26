@@ -12,12 +12,10 @@
 //! JSON payloads. Handles both `/services/collector/event` (structured) and
 //! `/services/collector/raw` (plain text) formats.
 
-use std::fmt;
-
 use bytes::Bytes;
-use serde::de::value::MapAccessDeserializer;
-use serde::de::{self, MapAccess, Unexpected, Visitor};
+use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
 
 use crate::config::RawCapture;
 use crate::error::{Error, Result};
@@ -42,19 +40,19 @@ pub struct HecEvent {
     pub time: Option<f64>,
 
     /// Hostname of the event source.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string")]
     pub host: Option<String>,
 
     /// Data source identifier.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string")]
     pub source: Option<String>,
 
     /// Event classification for parsing rules.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string")]
     pub sourcetype: Option<String>,
 
     /// Target index name.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string")]
     pub index: Option<String>,
 
     /// Extra indexed fields (flat key-value map).
@@ -62,71 +60,33 @@ pub struct HecEvent {
     pub fields: Option<Members>,
 }
 
-/// What a string is called in the error for one, in place of its text.
-const STRING: Unexpected<'static> = Unexpected::Other("string");
-
-/// Reads a number or null, and nothing of any other value.
-struct Number;
-
-impl Visitor<'_> for Number {
-    type Value = Option<f64>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a number")
+/// Read null, or the value `wanted` names, which begins with a byte that
+/// `begins` takes. serde_json's own error for the wrong type decodes the value
+/// and quotes it.
+fn typed<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    value: D,
+    wanted: &str,
+    begins: fn(u8) -> bool,
+) -> std::result::Result<Option<T>, D::Error> {
+    let raw = <&RawValue>::deserialize(value)?.get();
+    match raw.bytes().next() {
+        Some(b'n') => Ok(None),
+        Some(first) if begins(first) => serde_json::from_str(raw).map(Some),
+        _ => Err(serde_json::Error::custom("the wrong type")),
     }
-
-    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    #[allow(clippy::cast_precision_loss)]
-    fn visit_i64<E: de::Error>(self, n: i64) -> std::result::Result<Self::Value, E> {
-        Ok(Some(n as f64))
-    }
-
-    #[allow(clippy::cast_precision_loss)]
-    fn visit_u64<E: de::Error>(self, n: u64) -> std::result::Result<Self::Value, E> {
-        Ok(Some(n as f64))
-    }
-
-    fn visit_f64<E: de::Error>(self, n: f64) -> std::result::Result<Self::Value, E> {
-        Ok(Some(n))
-    }
-
-    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
-        Err(E::invalid_type(STRING, &self))
-    }
+    .map_err(|_| D::Error::custom(format_args!("a field is not {wanted}")))
 }
 
 fn number<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<f64>, D::Error> {
-    value.deserialize_any(Number)
+    typed(value, "a number", |b| b == b'-' || b.is_ascii_digit())
 }
 
-/// Reads an object or null, as [`Number`] does a number.
-struct Object;
-
-impl<'de> Visitor<'de> for Object {
-    type Value = Option<Members>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an object")
-    }
-
-    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
-        Ok(None)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
-        Members::deserialize(MapAccessDeserializer::new(map)).map(Some)
-    }
-
-    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
-        Err(E::invalid_type(STRING, &self))
-    }
+fn string<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<String>, D::Error> {
+    typed(value, "a string", |b| b == b'"')
 }
 
 fn object<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<Members>, D::Error> {
-    value.deserialize_any(Object)
+    typed(value, "an object", |b| b == b'{')
 }
 
 /// Parse an HEC request body into individual events.
@@ -141,9 +101,10 @@ pub fn parse_hec_events(body: &[u8]) -> Result<Vec<HecEvent>> {
     let mut events = Vec::new();
     loop {
         // Looked at here, so that the error names no part of it.
-        if body[stream.byte_offset()..].trim_ascii_start().first() == Some(&b'"') {
+        let first = body[stream.byte_offset()..].trim_ascii_start().first();
+        if first.is_some_and(|&first| first != b'{') {
             return Err(Error::Validation(
-                "HEC event parse error: an event is a string, not an object".into(),
+                "HEC event parse error: an event is not an object".into(),
             ));
         }
         let Some(result) = stream.next() else {
@@ -495,6 +456,40 @@ mod tests {
     fn test_invalid_json() {
         let err = parse_hec_events(b"not json at all").unwrap_err();
         assert!(err.to_string().contains("parse error"));
+    }
+
+    /// A field of the wrong type is named by what it isn't, and never quoted.
+    #[test]
+    fn a_wrong_value_is_not_in_the_error() {
+        for wrong in [
+            "4242",
+            "-4242.5",
+            r#""4242""#,
+            r#""\u00344242""#,
+            "[4242]",
+            r#"{"4242":1}"#,
+        ] {
+            for field in ["time", "host", "source", "sourcetype", "index", "fields"] {
+                let body = format!(r#"{{"event":"e","{field}":{wrong}}}"#);
+                match parse_hec_events(body.as_bytes()) {
+                    Ok(_) => {
+                        let first = wrong.as_bytes()[0];
+                        let right = match field {
+                            "time" => first == b'-' || first.is_ascii_digit(),
+                            "fields" => first == b'{',
+                            _ => first == b'"',
+                        };
+                        assert!(right, "{field} took {wrong}");
+                    }
+                    Err(e) => assert!(!e.to_string().contains("4242"), "{field}: {e}"),
+                }
+            }
+            let bare = parse_hec_events(wrong.as_bytes()).unwrap_err().to_string();
+            assert!(!bare.contains("4242"), "{bare}");
+        }
+        assert!(
+            parse_hec_events(br#"{"event":"e","time":null,"host":null,"fields":null}"#).is_ok()
+        );
     }
 
     /// Each body against the decode budget: events and raw lines at and past

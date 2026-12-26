@@ -37,7 +37,7 @@ use dfe_receiver::server::flow::dispatch::ProtocolKind;
 use dfe_receiver::server::fluent::convert::fluent_to_json;
 use dfe_receiver::server::gelf::convert::gelf_to_json;
 use dfe_receiver::server::http::{autoparse_lines, split_batch_body};
-use dfe_receiver::server::lumberjack::codec::read_frame;
+use dfe_receiver::server::lumberjack::codec::{CompressedFrames, read_frame};
 use dfe_receiver::server::otlp::convert::{
     OtlpMode, convert_logs, convert_metrics, convert_traces,
 };
@@ -57,6 +57,7 @@ use otlp::pb::common::v1::{
 use otlp::pb::resource::v1::Resource;
 use otlp::pb::{logs::v1 as logs, metrics::v1 as metrics, trace::v1 as trace};
 use prost::Message;
+use prost::encoding::WireType;
 use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
 use tokio_util::sync::CancellationToken;
 
@@ -1210,10 +1211,18 @@ fn a_refusal_does_not_repeat_the_request() {
             .map_err(|e| e.to_string())
     });
     let list = format!("[1{}]", ",1".repeat(LONG / 2));
-    let mut hec = vec![bare.clone()];
+    let escaped = format!(r#""\n{text}""#);
+    let after_one = format!(r#"{{"event":"e"}}{bare}"#);
+    let mut hec = vec![bare.clone(), escaped.clone(), after_one];
     for field in ["time", "fields"] {
-        hec.extend([&bare, &list].map(|long| format!(r#"{{"event":"e","{field}":{long}}}"#)));
+        let wrong = [&bare, &escaped, &list];
+        hec.extend(wrong.map(|long| format!(r#"{{"event":"e","{field}":{long}}}"#)));
     }
+    refused_briefly("gelf escaped", 0.1, || {
+        gelf_to_json(escaped.as_bytes())
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
     for (at, body) in hec.iter().enumerate() {
         refused_briefly(&format!("hec {at}"), 0.1, || {
             parse_hec_events(body.as_bytes())
@@ -1251,6 +1260,43 @@ fn a_refusal_does_not_repeat_the_request() {
             .map(drop)
             .map_err(|e| e.to_string())
     });
+    // Past the first frame, or the first field, of a request that begins well.
+    let mut block = b"2J\0\0\0\x01\0\0\0\x02{}2?".to_vec();
+    block.extend_from_slice(&unreadable);
+    let mut deflated = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+    std::io::Write::write_all(&mut deflated, &block).unwrap();
+    let block = deflated.finish().unwrap();
+    refused_briefly("lumberjack block", 0.1, || {
+        CompressedFrames::new(&block)
+            .collect::<Result<Vec<_>>>()
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    // prost copies a string out before it reads it as UTF-8.
+    let not_text = |field: u32, inside: &[u32]| {
+        let mut wire = unreadable.clone();
+        for &tag in std::iter::once(&field).chain(inside) {
+            let mut outer = Vec::new();
+            prost::encoding::encode_key(tag, WireType::LengthDelimited, &mut outer);
+            prost::encoding::encode_varint(wire.len() as u64, &mut outer);
+            outer.append(&mut wire);
+            wire = outer;
+        }
+        wire
+    };
+    // A scope's schema URL, and a label's value.
+    let export = not_text(3, &[2, 1]);
+    refused_briefly("otlp text", 1.5, || {
+        ExportLogsServiceRequest::decode(&export[..])
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    let write = not_text(2, &[1, 1]);
+    refused_briefly("remote write text", 1.5, || {
+        proto::WriteRequest::decode(&write[..])
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
     refused_briefly("sflow", 0.1, || {
         SflowDecoder::new()
             .decode(
@@ -1274,6 +1320,14 @@ fn a_refusal_does_not_repeat_the_request() {
         Value::Array(vec![text.as_str().into()]),
         Value::Map(vec![(text.as_str().into(), text.as_str().into())]),
     ] {
+        if !matches!(long, Value::Map(_)) {
+            let message = Value::Array(vec!["tag".into(), 1.into(), long.clone()]);
+            refused_briefly("fluent record", 0.1, || {
+                fluent_to_json(&message, 32 << 20)
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            });
+        }
         for at in 0..=valid.len() {
             // A long tag, a list of entries, a record and unread options are all taken.
             if matches!(

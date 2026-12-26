@@ -162,7 +162,7 @@ A retry can deliver a record twice, because a destination can take a record and 
 
 **Operations.** Routing, validation, enrichment and the gRPC destinations reload on SIGHUP and when the config file changes. The Kafka producer and the DLQ need a restart to change. A bearer token rotates without a restart, refreshed from its secret source. [internals.md](internals.md#configuration) has the config cascade and what a reload does to each destination.
 
-**Performance.** The receiver is designed for petabytes a day, so the core path copies and parses as little as it can. A payload stays `bytes::Bytes` from socket to sink, and routing reads its fields straight out of the payload instead of building a parsed tree. [performance.md](performance.md) has the tuning.
+**Performance.** The core path copies and parses as little as it can. A payload stays `bytes::Bytes` from socket to sink, and routing reads its fields straight out of the payload instead of building a parsed tree. [performance.md](performance.md) has the tuning.
 
 ## Why it's built this way
 

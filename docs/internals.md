@@ -11,7 +11,7 @@ How the receiver's shared path works: what it rejects, how a record is routed, w
 
 JSON is the one payload format. MessagePack, supported in DFE/XDR 2.0 and 2.1, was dropped in DFE 2.2: the JSON path (SIMD parsing with sonic-rs, zstd on the wire) left it no CPU saving. Fluent Forward is still accepted, and converted to JSON here.
 
-Validation reads the payload with sonic-rs `LazyValue` and `get_from_slice()`, never a full DOM, so it proves the payload is a JSON object carrying the required fields and nothing more.
+Validation reads the payload with sonic-rs `LazyValue` and `get_from_slice()`, never a full DOM, so it proves the payload is a JSON object carrying the required fields and nothing more. A record printed over several lines is then passed on as one line, with each line break a space.
 
 ## Routing a record
 
@@ -21,7 +21,7 @@ One pass per record (`src/routing/mod.rs`):
 2. The rule set runs over the record's fields, read lazily from the bytes: the first `_source` row that matches, then the first `_org_id` row, which can test the `_source` just chosen.
 3. The clamp holds `_org_id` to the orgs the request's principal is bound to. A value outside them is replaced by the binding's default org and counted on `rules_clamped_total`. The record is never refused for it.
 4. The `_source` a row set, else `routing.default_source`, picks the destinations (`destinations.sources`, else `destinations.default`) and the topic.
-5. `_timestamp_received`, `_source` and `_org_id` are written back in one pass: appended before the closing brace when the record lacks them, a serde rewrite when one must be replaced or its key is spelled twice or with an escape. A sender's `_timestamp_received` is kept as `_timestamp_received_original`, swapped in the bytes with no parse when its key is spelled once and nothing else needs the rewrite. The `_source` written is the row's, else the listener's stamp (`syslog`, `fluent`, `gelf`, the flow protocol, or `prometheus` on a series with no `_source` label), else the default. Any other `_source` in the record is the sender's, a remote-write `_source` label included, and is kept as `_source_original` when this replaces it, or as the next free `_source_original_<n>` when the record has one.
+5. `_timestamp_received`, `_source` and `_org_id` are written back in one pass: appended before the closing brace when the record lacks them, and spliced into its bytes when one must be replaced or its key is spelled twice or with an escape. Every other member keeps its bytes. A sender's `_timestamp_received` is kept as `_timestamp_received_original`, swapped in the bytes with no parse when its key is spelled once and nothing else needs the splice. The `_source` written is the row's, else the listener's stamp (`syslog`, `fluent`, `gelf`, the flow protocol, or `prometheus` on a series with no `_source` label), else the default. Any other `_source` in the record is the sender's, a remote-write `_source` label included, and is kept as `_source_original` when this replaces it, or as the next free `_source_original_<n>` when the record has one.
 
 The principal is a bearer token's credential id, an unnamed credential (a token listed with no id, or an accepted header value), or the listener itself for a request with no credential the receiver can name. mTLS client identity is not read: such a request takes its listener's binding.
 
@@ -86,7 +86,7 @@ librdkafka batches per scalo's `throughput` sizing profile: `batch.size` 128 KiB
 There are two ways in.
 
 - Without `--config` it's scalo's cascade: compiled defaults, then `defaults.yaml`, `settings.yaml` and `settings.{env}.yaml`, each searched in `./`, `./config/`, `/config/` and `~/.config/dfe-receiver/`, then `./.env`, then `DFE_RECEIVER_*` environment variables, then CLI arguments.
-- The container passes `--config /etc/dfe-receiver/config.yaml`, which reads that mounted file over the compiled defaults, then the flat `DFE_RECEIVER_*` variables.
+- The container passes `--config /etc/dfe-receiver/config.yaml`, which reads that mounted file over the compiled defaults, then the `DFE_RECEIVER_*` variables, nested (`DFE_RECEIVER_LOADER__TRANSPORT`) and flat alike.
 
 Routing, validation and enrichment reload on SIGHUP and when the config file changes, and so do the gRPC destinations. A reload builds a sender for a destination it adds. It retires one it removes, sending that destination's buffered records to it, or to the DLQ when it can't. With disk spillover on, a destination whose address changed moves to the new one on the same spool once no request is using its old sender, and replays what that sender spooled. The Kafka producer and the DLQ need a restart to change.
 

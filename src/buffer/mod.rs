@@ -34,9 +34,8 @@ use crate::sink::{Sent, Sink as ReceiverSink};
 /// Backend for message delivery -- in-memory only or with disk spillover.
 pub enum SinkBackend<S: ReceiverSink + 'static> {
     /// In-memory buffer with circuit breaker (default, no disk).
-    InMemory(InMemoryBuffer<S>),
-    /// scalo TieredSink with disk spool (opt-in via spillover config), boxed
-    /// because it is far larger than the in-memory buffer.
+    InMemory(Box<InMemoryBuffer<S>>),
+    /// scalo TieredSink with disk spool (opt-in via spillover config).
     Tiered(Box<scalo::tiered_sink::TieredSink<adapter::ScaloSinkAdapter<S>>>),
 }
 
@@ -353,7 +352,8 @@ mod tests {
                     pressure_threshold: 1.0,
                     ..Default::default()
                 };
-                SinkBackend::InMemory(InMemoryBuffer::new(Arc::clone(&primary), &config))
+                let buffer = InMemoryBuffer::new(Arc::clone(&primary), &config);
+                SinkBackend::InMemory(Box::new(buffer))
             };
             let backend = Arc::new(backend);
             let _drain = Arc::clone(&backend).start_drain_task(CancellationToken::new());

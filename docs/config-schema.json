@@ -672,7 +672,7 @@
           "default": 10485760
         },
         "max_request_memory": {
-          "description": "Most memory in bytes one request, or one Fluent Forward message, may take\nwhile it is decoded, converted and sent, estimated from its wire form\nbefore it is decoded. One past it is refused for good: a 400,\n`INVALID_ARGUMENT`, or a closed Fluent connection. Zero, the default, is\nthree quarters of the memory guard's limit, which is also the most it can\nbe.",
+          "description": "Most memory in bytes one request, or one Fluent Forward or GELF message,\nmay take while it is decoded, converted and sent, estimated from its wire\nform before it is decoded. A request past it gets a 400 or\n`INVALID_ARGUMENT`. A Fluent Forward message with a `chunk` closes its\nconnection, and any other message is dropped alone. Zero, the default, is\nthree quarters of the memory guard's limit, which is also the most it can\nbe.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
@@ -2487,7 +2487,7 @@
       }
     },
     "OutputMode": {
-      "description": "How an event is emitted: one per packet, or one per flow record.\n\nRaw record retention is no longer a mode. It is\n`flow.raw_capture.enabled`, which composes with either mode and writes\nthe common-header `_raw` field like every other transport.",
+      "description": "How an event is emitted: one per packet, or one per flow record.\n\nRaw record retention is `flow.raw_capture.enabled`, which composes with\neither mode and writes the common-header `_raw` field like every other\ntransport.",
       "type": "string",
       "enum": [
         "canonical",
@@ -2969,14 +2969,14 @@
           "default": "/var/spool/dfe/dlq"
         },
         "file_max_bytes": {
-          "description": "Rotate the DLQ file before a write that would take it past this many\nbytes. It rotates each day as well, and keeps no more of one record\nthan three quarters of this. 0 = by day alone, each record whole.",
+          "description": "Rotate the DLQ file before a write that would take it past this many\nbytes. It rotates each day as well, and keeps a little under three\nquarters of this of one record, and 1 KiB at least. 0 = by day alone,\neach record whole.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
           "default": 33554432
         },
         "file_max_files": {
-          "description": "Rotated DLQ files kept, the oldest deleted first. With\n`file_max_bytes` this bounds the disk the file DLQ keeps: 960 MiB by\ndefault, inside the 1 GiB volume the chart mounts. 0 = no limit but\nthe 30 days every rotated file has.",
+          "description": "Rotated DLQ files kept, the oldest deleted first. These and the one\nbeing written, each up to `file_max_bytes`, are the disk the file DLQ\ntakes, so keep the total under the volume's limit. 0 = no limit but the\n30 days every rotated file has.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0,

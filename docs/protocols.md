@@ -40,11 +40,13 @@ RFC 5424 structured data that does not parse, like `[x@1 k=v]`, stays in `messag
 
 On TCP and TLS a frame is octet-counted (RFC 6587) when it opens with a count, one space and the `<` of a PRI. Anything else is an LF-terminated line, so a line opening with digits, like `2026 Oct 11 ...`, is never read as a count. A message over `syslog.max_message_size` is skipped and counted as dropped (reason `oversize`), and the connection goes on: an octet-counted one by its count, a line up to its LF. A count over `syslog.max_frame_size` (default 256 KiB) is not trusted as a count, and that frame is read as a line.
 
-Syslog UDP reads every datagram ready on a wake, up to `syslog.udp_batch_size` (default 64), in batched receive calls, and hands them to the pipeline as one batch. The queue for the pipeline takes up to `syslog.udp_queue_size` bytes of memory (default 16 MiB) for each UDP listener, on top of the pod's other memory. A read that doesn't fit is counted as dropped, reason `queue_full`. Its socket asks for a `syslog.udp_recv_buffer_size` receive buffer (default 8 MiB), and logs a warning when `net.core.rmem_max` grants less. Datagrams the kernel drops for a full buffer are read from `/proc/net/udp` every 10 seconds and counted as dropped, reason `kernel`. Syslog TCP settles every frame one read brought in with a single hold on the pipeline.
+Syslog UDP reads every datagram ready on a wake, up to `syslog.udp_batch_size` (default 64), in batched receive calls, and hands them to the pipeline as one batch. The queue for the pipeline takes up to `syslog.udp_queue_size` bytes of memory (default 16 MiB) for each UDP listener, on top of the pod's other memory. A read that doesn't fit is counted as dropped, reason `queue_full`, but for one bigger than the whole queue, which an empty queue takes.
+
+Its socket asks for a `syslog.udp_recv_buffer_size` receive buffer (default 8 MiB), and logs a warning when `net.core.rmem_max` grants less. Datagrams the kernel drops for a full buffer are read from `/proc/net/udp` every 10 seconds and counted as dropped, reason `kernel`. Syslog TCP settles every frame one read brought in with a single hold on the pipeline.
 
 ## HTTP bodies
 
-`/ingest` takes these bodies, gzipped or not, and splits a batch without rewriting its records:
+`/ingest` takes these bodies, gzipped or not, and splits a batch without rewriting its records, but for a line break between two members, which becomes a space:
 
 - A JSON object is one record.
 - A JSON array is one record an element.

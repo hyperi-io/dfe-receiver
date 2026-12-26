@@ -184,9 +184,10 @@ async fn read_declared<R: AsyncRead + Unpin>(
     whole(buf, len)
 }
 
-/// [`read_declared`] from a decompressed block.
+/// [`read_declared`] from a decompressed block, for a caller that has room for
+/// all of `len`.
 fn read_declared_sync<R: std::io::Read>(reader: &mut R, len: u32) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity((len as usize).min(READ_CHUNK));
+    let mut buf = Vec::with_capacity(len as usize);
     std::io::Read::read_to_end(&mut std::io::Read::take(reader, u64::from(len)), &mut buf)?;
     whole(buf, len)
 }
@@ -234,9 +235,39 @@ fn parse_frames_from_buf(buf: &[u8]) -> Result<Vec<Frame>> {
 }
 
 /// Parse one frame synchronously, `None` at a clean end between frames.
+#[cfg(test)]
+fn parse_frame_sync<R: std::io::Read>(reader: &mut R) -> Result<Option<Frame>> {
+    let head = parse_head(reader)?;
+    head.map(|head| parse_body(reader, head)).transpose()
+}
+
+/// A frame of a decompressed block, as far as its body.
+#[derive(Clone, Copy)]
+enum Head {
+    Window { size: u32 },
+    JsonData { sequence: u32, length: u32 },
+}
+
+/// Read the rest of the frame `head` begins.
+fn parse_body<R: std::io::Read>(reader: &mut R, head: Head) -> Result<Frame> {
+    match head {
+        Head::Window { size } => Ok(Frame::Window { size }),
+        Head::JsonData { sequence, length } => {
+            let payload = read_declared_sync(reader, length).map_err(|e| {
+                Error::Validation(format!("lumberjack: truncated JSON payload: {e}"))
+            })?;
+            Ok(Frame::JsonData {
+                sequence,
+                payload: Bytes::from(payload),
+            })
+        }
+    }
+}
+
+/// Parse a frame up to its body, `None` at a clean end between frames.
 ///
 /// Uses `std::io::Read` explicitly to avoid ambiguity with `AsyncReadExt`.
-fn parse_frame_sync<R: std::io::Read>(reader: &mut R) -> Result<Option<Frame>> {
+fn parse_head<R: std::io::Read>(reader: &mut R) -> Result<Option<Head>> {
     use std::io::Read;
 
     let mut header = [0u8; 2];
@@ -272,7 +303,7 @@ fn parse_frame_sync<R: std::io::Read>(reader: &mut R) -> Result<Option<Frame>> {
                     "lumberjack: window size {size} exceeds maximum {MAX_WINDOW_SIZE}"
                 )));
             }
-            Ok(Some(Frame::Window { size }))
+            Ok(Some(Head::Window { size }))
         }
         FRAME_JSON_DATA => {
             let mut buf = [0u8; 8];
@@ -280,22 +311,15 @@ fn parse_frame_sync<R: std::io::Read>(reader: &mut R) -> Result<Option<Frame>> {
                 Error::Validation(format!("lumberjack: truncated JSON data frame: {e}"))
             })?;
             let sequence = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
-            let payload_len = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+            let length = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
 
-            if payload_len > MAX_PAYLOAD_SIZE {
+            if length > MAX_PAYLOAD_SIZE {
                 return Err(Error::Validation(format!(
-                    "lumberjack: JSON payload size {payload_len} exceeds maximum {MAX_PAYLOAD_SIZE}"
+                    "lumberjack: JSON payload size {length} exceeds maximum {MAX_PAYLOAD_SIZE}"
                 )));
             }
 
-            let payload = read_declared_sync(reader, payload_len).map_err(|e| {
-                Error::Validation(format!("lumberjack: truncated JSON payload: {e}"))
-            })?;
-
-            Ok(Some(Frame::JsonData {
-                sequence,
-                payload: Bytes::from(payload),
-            }))
+            Ok(Some(Head::JsonData { sequence, length }))
         }
         _ => Err(Error::Validation(format!(
             "lumberjack: unexpected frame type 0x{frame_type:02x} in compressed block"
@@ -326,6 +350,8 @@ pub fn encode_ack(sequence: u32) -> [u8; 6] {
 /// the 64 MiB cap costs one inner frame of memory, not all of it.
 pub struct CompressedFrames<'a> {
     decoder: std::io::Take<flate2::read::ZlibDecoder<&'a [u8]>>,
+    /// The next frame, read as far as its body.
+    head: Option<Result<Head>>,
     done: bool,
 }
 
@@ -336,7 +362,31 @@ impl<'a> CompressedFrames<'a> {
 
         Self {
             decoder: flate2::read::ZlibDecoder::new(compressed).take(MAX_DECOMPRESSED_SIZE),
+            head: None,
             done: false,
+        }
+    }
+
+    /// The bytes the next frame allocates for its body, to find room for before
+    /// it is read. Zero for one with no body or that can't be read, and at the
+    /// end.
+    pub(super) fn declared(&mut self) -> usize {
+        if self.head.is_none() && !self.done {
+            self.head = self.read_head();
+        }
+        match self.head {
+            Some(Ok(Head::JsonData { length, .. })) => length as usize,
+            _ => 0,
+        }
+    }
+
+    fn read_head(&mut self) -> Option<Result<Head>> {
+        match parse_head(&mut self.decoder) {
+            // A block cut at the limit would read as a clean end and drop the rest.
+            Ok(None) if self.decoder.limit() == 0 => Some(Err(Error::Validation(format!(
+                "lumberjack: compressed block expands past {MAX_DECOMPRESSED_SIZE} bytes"
+            )))),
+            parsed => parsed.transpose(),
         }
     }
 }
@@ -348,13 +398,11 @@ impl Iterator for CompressedFrames<'_> {
         if self.done {
             return None;
         }
-        let parsed = match parse_frame_sync(&mut self.decoder) {
-            // A block cut at the limit would read as a clean end and drop the rest.
-            Ok(None) if self.decoder.limit() == 0 => Err(Error::Validation(format!(
-                "lumberjack: compressed block expands past {MAX_DECOMPRESSED_SIZE} bytes"
-            ))),
-            parsed => parsed.transpose()?,
+        let head = match self.head.take() {
+            Some(head) => head,
+            None => self.read_head()?,
         };
+        let parsed = head.and_then(|head| parse_body(&mut self.decoder, head));
         self.done = parsed.is_err();
         Some(parsed)
     }
@@ -390,12 +438,7 @@ mod tests {
             assert_eq!((read.len(), read.capacity()), (len, len));
 
             let read = read_declared_sync(&mut sent.as_slice(), declared).unwrap();
-            assert_eq!(read.len(), len);
-            assert!(
-                read.capacity() < 2 * len.max(1),
-                "{len} took {}",
-                read.capacity()
-            );
+            assert_eq!((read.len(), read.capacity()), (len, len));
         }
         let cut = read_declared(&mut [b'x'; 5].as_slice(), 7, |_| true).await;
         assert_eq!(cut.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
