@@ -171,8 +171,67 @@ where
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
+    use std::io;
+    use std::sync::Arc;
+
+    use rustls::SupportedProtocolVersion;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use tokio::net::TcpStream;
+
     use super::*;
+
+    /// A certificate for `localhost` and its key, in files gone once this drops.
+    pub(crate) struct Localhost(tempfile::TempDir);
+
+    impl Localhost {
+        pub(crate) fn new() -> Self {
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+            let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+                .unwrap()
+                .self_signed(&key)
+                .unwrap();
+            let files = Self(tempfile::tempdir().unwrap());
+            std::fs::write(files.file("tls.crt"), cert.pem()).unwrap();
+            std::fs::write(files.file("tls.key"), key.serialize_pem()).unwrap();
+            files
+        }
+
+        fn file(&self, name: &str) -> String {
+            self.0.path().join(name).to_string_lossy().into_owned()
+        }
+
+        /// The `tls:` block of a listener that serves it.
+        pub(crate) fn block(&self) -> TlsConfig {
+            TlsConfig {
+                enabled: true,
+                cert_file: Some(self.file("tls.crt")),
+                key_file: Some(self.file("tls.key")),
+                ..TlsConfig::default()
+            }
+        }
+
+        /// A client's handshake over `stream`, trusting this certificate alone.
+        pub(crate) async fn connect(
+            &self,
+            stream: TcpStream,
+            version: &'static SupportedProtocolVersion,
+        ) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+            let mut roots = rustls::RootCertStore::empty();
+            let cert = CertificateDer::from_pem_file(self.file("tls.crt")).unwrap();
+            roots.add(cert).unwrap();
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let client = rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[version])
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            tokio_rustls::TlsConnector::from(Arc::new(client))
+                .connect(ServerName::try_from("localhost").unwrap(), stream)
+                .await
+        }
+    }
 
     fn enabled() -> TlsConfig {
         TlsConfig {
@@ -218,26 +277,10 @@ mod tests {
     /// exception at load and the TLS 1.2 handshake.
     #[tokio::test]
     async fn a_listener_takes_tls_1_2_senders_only_through_its_exception() {
-        use std::sync::Arc;
-
-        use rustls::pki_types::{CertificateDer, ServerName};
         use rustls::version::{TLS12, TLS13};
         use scalo::crypto::{CryptoProfile, TlsException};
 
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
-        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
-            .unwrap()
-            .self_signed(&key)
-            .unwrap();
-        let dir = tempfile::TempDir::new().unwrap();
-        let (cert_file, key_file) = (dir.path().join("tls.crt"), dir.path().join("tls.key"));
-        std::fs::write(&cert_file, cert.pem()).unwrap();
-        std::fs::write(&key_file, key.serialize_pem()).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(CertificateDer::from(cert.der().to_vec()))
-            .unwrap();
-
+        let localhost = Localhost::new();
         let with = Some(
             TlsException::new("syslog-tls12", "rsyslog on RHEL 7 has no TLS 1.3")
                 .versions(["tls12"]),
@@ -254,9 +297,7 @@ mod tests {
             let seen = lines.text().len();
             let tls = TlsConfig {
                 exception,
-                cert_file: Some(cert_file.to_string_lossy().into_owned()),
-                key_file: Some(key_file.to_string_lossy().into_owned()),
-                ..enabled()
+                ..localhost.block()
             };
             let server = load_server_tls(
                 &tls,
@@ -275,16 +316,8 @@ mod tests {
                     .is_some()
             });
 
-            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-            let client = rustls::ClientConfig::builder_with_provider(provider)
-                .with_protocol_versions(&[version])
-                .unwrap()
-                .with_root_certificates(roots.clone())
-                .with_no_client_auth();
-            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let connected = tokio_rustls::TlsConnector::from(Arc::new(client))
-                .connect(ServerName::try_from("localhost").unwrap(), stream)
-                .await;
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let connected = localhost.connect(stream, version).await;
             assert_eq!(connected.is_ok(), served, "{name}: client side");
             if let Ok(stream) = connected {
                 assert_eq!(

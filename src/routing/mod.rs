@@ -1853,8 +1853,8 @@ mod tests {
         }
     }
 
-    /// The strip leaves every other member's bytes, and reads as the parse it
-    /// replaced did wherever that parse could hold the value.
+    /// The strip leaves every other member's bytes, and reads as a whole parse
+    /// does wherever that can hold the value.
     #[test]
     fn test_strip_org_id_keeps_every_other_member_as_written() {
         for (record, want) in [

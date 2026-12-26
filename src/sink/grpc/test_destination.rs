@@ -87,6 +87,7 @@ impl TestDestination {
             .expect("invariant: a bound listener has an address");
         let counts = Arc::new(Counts::default());
         let service = TransportServer::new(Service(Arc::clone(&counts)))
+            .max_decoding_message_size(crate::config::DEFAULT_GRPC_MAX_MESSAGE_SIZE)
             .accept_compressed(CompressionEncoding::Gzip)
             .send_compressed(CompressionEncoding::Gzip);
         let server = tokio::spawn(async move {

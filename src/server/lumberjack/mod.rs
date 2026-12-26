@@ -18,9 +18,11 @@ pub mod codec;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use scalo::tls::ServerTlsOptions;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -68,6 +70,8 @@ struct Window {
     payloads: Vec<bytes::Bytes>,
     /// Memory the unsettled events take.
     held: usize,
+    /// When the first unsettled event arrived.
+    since: Option<Instant>,
 }
 
 impl Window {
@@ -80,6 +84,7 @@ impl Window {
     fn push(&mut self, sequence: u32, payload: bytes::Bytes) {
         self.received = self.received.saturating_add(1);
         self.held += payload.len() + EVENT;
+        self.since.get_or_insert_with(Instant::now);
         self.sequences.push(sequence);
         self.payloads.push(payload);
     }
@@ -105,6 +110,7 @@ impl Window {
         trim(&mut self.sequences);
         self.payloads.clear();
         self.held = 0;
+        self.since = None;
     }
 }
 
@@ -114,6 +120,9 @@ struct Intake<'a> {
     metrics: &'a Metrics,
     acks: &'a Acks,
     peer_addr: SocketAddr,
+    /// How long events wait for the rest of their window:
+    /// `server.connections.frame_timeout_ms`.
+    patience: Duration,
 }
 
 impl Intake<'_> {
@@ -234,11 +243,44 @@ async fn ack_and_close<W: AsyncWrite + Unpin>(
     debug!(peer = %peer_addr, acked = sequence, "Lumberjack event not taken; closing so the client resends");
 }
 
+/// What a connection does next.
+enum Next {
+    Frame(Frame),
+    /// The events it holds have waited long enough for the rest of their window.
+    Overdue,
+    Closed,
+}
+
+/// Read a frame as [`read_frame_held`] does, waiting for it to begin no later
+/// than `overdue`. Only a frame's first byte is waited for against the clock,
+/// because no other read can stop part way.
+async fn next_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    overdue: Option<Instant>,
+    held: impl FnMut(usize) -> bool,
+) -> Result<Next> {
+    let mut first = [0_u8; 1];
+    let read = reader.read(&mut first);
+    let read = match overdue {
+        Some(overdue) => match tokio::time::timeout_at(overdue, read).await {
+            Ok(read) => read,
+            Err(_) => return Ok(Next::Overdue),
+        },
+        None => read.await,
+    };
+    if read? == 0 {
+        return Ok(Next::Closed);
+    }
+    let frame = read_frame_held(&mut first.as_slice().chain(reader), held).await?;
+    Ok(frame.map_or(Next::Closed, Next::Frame))
+}
+
 /// Handle a single Lumberjack v2 client connection.
 ///
 /// Reads frames in a loop and hands each window's events to the pipeline
-/// together once the window is complete, or at the end of a compressed frame,
-/// then ACKs them. With `acks` holding, the ACK waits until every destination
+/// together once the window is complete, at the end of a compressed frame, or
+/// once they have waited for the rest of the window as long as a frame may
+/// take, then ACKs them. With `acks` holding, the ACK waits until every destination
 /// confirmed the events. A window the pipeline cannot take ends the connection
 /// after a partial ACK for the events before the first it could not take, so
 /// the client resends the rest and nothing behind it is acknowledged.
@@ -255,18 +297,25 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
     loop {
         let unsettled = window.held;
+        let overdue = window.since.map(|since| since + intake.patience);
         let frame = tokio::select! {
             _ = shutdown.cancelled() => {
                 debug!(peer = %peer_addr, "Lumberjack connection closing (shutdown)");
                 break;
             }
-            result = read_frame_held(&mut reader, |arrived| intake.reserve(&mut held, unsettled + growing(arrived))) => {
+            result = next_frame(&mut reader, overdue, |arrived| intake.reserve(&mut held, unsettled + growing(arrived))) => {
                 match result {
-                    Ok(Some(frame)) => {
+                    Ok(Next::Frame(frame)) => {
                         clock.frame_ended();
                         frame
                     }
-                    Ok(None) => {
+                    Ok(Next::Overdue) => {
+                        if !intake.settle(&mut window, &mut held, 0, &mut reader).await {
+                            return;
+                        }
+                        continue;
+                    }
+                    Ok(Next::Closed) => {
                         debug!(peer = %peer_addr, "Lumberjack client disconnected");
                         break;
                     }
@@ -419,6 +468,8 @@ impl ProtocolHandler for LumberjackHandler {
             self.metrics.clone(),
             TRANSPORT,
         );
+        let connections = self.pipeline.config().server.connections;
+        let patience = Duration::from_millis(connections.frame_timeout_ms);
         let acks = self
             .pipeline
             .acks("lumberjack", self.config.acknowledgements, None);
@@ -480,7 +531,7 @@ impl ProtocolHandler for LumberjackHandler {
                             let Some(Some(tls_stream)) = stopping.run_until_cancelled(secured).await else {
                                 return;
                             };
-                            let intake = Intake { pipeline: &pipeline, metrics: &metrics, acks: &acks, peer_addr };
+                            let intake = Intake { pipeline: &pipeline, metrics: &metrics, acks: &acks, peer_addr, patience };
                             handle_connection(accept.clock(BufReader::new(tls_stream)).closing_idle(quiet.idle), intake, conn_shutdown).await;
                         });
                     } else {
@@ -490,7 +541,7 @@ impl ProtocolHandler for LumberjackHandler {
                             if !accept.first_byte(&stream, &stopping).await {
                                 return;
                             }
-                            let intake = Intake { pipeline: &pipeline, metrics: &metrics, acks: &acks, peer_addr };
+                            let intake = Intake { pipeline: &pipeline, metrics: &metrics, acks: &acks, peer_addr, patience };
                             handle_connection(accept.clock(BufReader::new(stream)).closing_idle(quiet.idle), intake, conn_shutdown).await;
                         });
                     }
@@ -512,8 +563,6 @@ impl ProtocolHandler for LumberjackHandler {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     #[test]
@@ -580,6 +629,7 @@ mod tests {
                 metrics: &metrics,
                 acks: &acks,
                 peer_addr: "127.0.0.1:5044".parse().unwrap(),
+                patience: Duration::from_secs(30),
             };
             let shutdown = CancellationToken::new();
             let client_side = async {
@@ -610,6 +660,49 @@ mod tests {
         }
     }
 
+    /// Events of a window its client leaves short are taken and acknowledged
+    /// once they have waited, and the rest is read on the same connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_window_left_short_is_settled() {
+        use tokio::io::AsyncReadExt;
+
+        let pipeline = crate::pipeline::reserve::tests::pipeline(64 << 20, 0).await;
+        let intake = Intake {
+            pipeline: &pipeline,
+            metrics: &Metrics::default(),
+            acks: &Acks::at_enqueue(),
+            peer_addr: "127.0.0.1:5044".parse().unwrap(),
+            patience: Duration::from_secs(30),
+        };
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        let clocked = Clocked::new(
+            BufReader::new(server),
+            Duration::from_secs(30),
+            Arc::default(),
+            TRANSPORT,
+        );
+        let shutdown = CancellationToken::new();
+        let sender = async {
+            let mut acks = Vec::new();
+            client.write_all(b"2W\0\0\0\x05").await.unwrap();
+            for events in [1..=2, 3..=5] {
+                let sent: Vec<u8> = events.flat_map(|seq| data_frame(seq, 2)).collect();
+                client.write_all(&sent).await.unwrap();
+                let (began, mut ack) = (tokio::time::Instant::now(), [0_u8; 6]);
+                tokio::time::timeout(Duration::from_secs(60), client.read_exact(&mut ack))
+                    .await
+                    .expect("held for the rest of the window")
+                    .unwrap();
+                acks.push((ack[5], began.elapsed().as_secs()));
+                assert_eq!(pipeline.memory_guard().reserved_bytes(), 0);
+            }
+            shutdown.cancel();
+            acks
+        };
+        let (acks, ()) = tokio::join!(sender, handle_connection(clocked, intake, shutdown.clone()));
+        assert_eq!(acks, [(2, 30), (5, 0)], "last event, seconds it waited");
+    }
+
     /// Events waiting for the rest of their window are charged for their places
     /// as well as their bytes, and a part frame for its buffer's copies.
     #[tokio::test]
@@ -623,6 +716,7 @@ mod tests {
             metrics: &metrics,
             acks: &acks,
             peer_addr: "127.0.0.1:5044".parse().unwrap(),
+            patience: Duration::from_secs(30),
         };
         let (mut client, server) = tokio::io::duplex(1 << 20);
         let clocked = Clocked::new(

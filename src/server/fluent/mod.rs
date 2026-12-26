@@ -269,6 +269,13 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                     };
                     metrics.inc_requests_total("fluent");
+                    if consumed > max_buffer_size {
+                        warn!(peer = %peer_addr, size = consumed, limit = max_buffer_size, "Fluent Forward message exceeded max size, closing connection");
+                        metrics.inc_requests_error("fluent");
+                        metrics.inc_body_size_rejected("fluent");
+                        count_unread(&pending[done..], DropReason::Oversize, &metrics);
+                        return;
+                    }
                     let message = &pending[done..done + consumed];
                     let Some((read, mut reserved)) = room.read(message, max_buffer_size, &metrics, &shutdown).await else {
                         debug!(peer = %peer_addr, "Fluent Forward connection closing (shutdown before a message had room)");

@@ -478,29 +478,31 @@ async fn test_otlp_http_metrics() {
     otlp.shutdown.cancel();
 }
 
-/// Test that invalid protobuf returns 400 on HTTP.
+/// An export that can't be read is refused 400 and counted as an error: one
+/// that is not protobuf, and one past `server.max_request_memory`.
 #[tokio::test]
-async fn test_otlp_http_invalid_protobuf() {
-    let otlp = start_otlp_handler(test_config()).await;
-
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .post(format!("http://{}/v1/logs", otlp.http))
-        .header("content-type", "application/x-protobuf")
-        .body("not valid protobuf")
-        .send()
-        .await
-        .expect("Failed to send request");
-
-    // Should be a client error (4xx or 5xx depending on implementation)
-    assert!(
-        resp.status().is_client_error() || resp.status().is_server_error(),
-        "Expected error status for invalid protobuf, got {}",
-        resp.status()
-    );
-
-    otlp.shutdown.cancel();
+async fn an_unreadable_http_export_is_counted_as_an_error() {
+    let mut large = build_logs_request();
+    let records = &mut large.resource_logs[0].scope_logs[0].log_records;
+    *records = vec![records[0].clone(); 1000];
+    for (name, body) in [
+        ("not protobuf", b"not valid protobuf".to_vec()),
+        ("past the cap", large.encode_to_vec()),
+    ] {
+        let mut config = test_config();
+        config.server.max_request_memory = 100_000;
+        let otlp = start_otlp_handler(config).await;
+        let resp = reqwest::Client::new()
+            .post(format!("http://{}/v1/logs", otlp.http))
+            .header("content-type", "application/x-protobuf")
+            .body(body)
+            .send()
+            .await
+            .expect("Failed to send request");
+        assert_eq!(resp.status(), 400, "{name}");
+        assert_eq!(otlp.metrics.get_requests_error(), 1, "{name}");
+        otlp.shutdown.cancel();
+    }
 }
 
 /// What the OTLP HTTP endpoint will not read is refused 415 with the supported
@@ -535,6 +537,7 @@ async fn otlp_http_refuses_json_and_other_encodings_with_415() {
         assert!(text.contains(names), "{content_type} {encoding:?}: {text}");
         assert_eq!(otlp.metrics.get_unsupported_encoding_total(), 1);
         assert_eq!(otlp.metrics.get_requests_success(), 0);
+        assert_eq!(otlp.metrics.get_requests_error(), 1);
         otlp.shutdown.cancel();
     }
 }

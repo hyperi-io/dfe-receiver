@@ -1378,7 +1378,8 @@ async fn readiness_handler(State(state): State<HttpState>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AcceptedHeader, AuthConfig, BearerConfig, Config, TlsConfig};
+    use crate::config::{AcceptedHeader, AuthConfig, BearerConfig, Config};
+    use crate::server::tls::tests::Localhost;
     use scalo::transport::AcknowledgementsConfig;
 
     /// POST one record to `/ingest` on a receiver whose only destination is a
@@ -1486,7 +1487,7 @@ mod tests {
         addr: std::net::SocketAddr,
         /// Told of each request once its headers are read.
         begun: Arc<tokio::sync::Notify>,
-        _certs: tempfile::TempDir,
+        _localhost: Localhost,
     }
 
     async fn ingest_server(
@@ -1532,24 +1533,10 @@ mod tests {
                     next.run(request)
                 },
             ));
-        let certs = tempfile::tempdir().unwrap();
+        let localhost = Localhost::new();
         let (accepting, stop) = (accept.clone(), shutdown.clone());
         let task = if secure {
-            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
-            let names = vec!["localhost".to_string()];
-            let cert = rcgen::CertificateParams::new(names).unwrap();
-            let cert = cert.self_signed(&key).unwrap();
-            let (cert_file, key_file) =
-                (certs.path().join("tls.crt"), certs.path().join("tls.key"));
-            std::fs::write(&cert_file, cert.pem()).unwrap();
-            std::fs::write(&key_file, key.serialize_pem()).unwrap();
-            let tls = TlsConfig {
-                enabled: true,
-                cert_file: Some(cert_file.to_string_lossy().into_owned()),
-                key_file: Some(key_file.to_string_lossy().into_owned()),
-                ..TlsConfig::default()
-            };
-            let connections = &config.server.connections;
+            let (tls, connections) = (localhost.block(), &config.server.connections);
             let tls = load_server_tls(&tls, connections, ServerTlsOptions::default())
                 .await
                 .unwrap()
@@ -1563,7 +1550,7 @@ mod tests {
             accept,
             addr,
             begun,
-            _certs: certs,
+            _localhost: localhost,
         }
     }
 

@@ -43,9 +43,17 @@ pub const MAX_COPIED_BYTES: usize = 64 * 1024 * 1024;
 /// The setting a refusal names.
 pub(crate) const SETTING: &str = "server.max_request_memory";
 
-/// Copies of a request's records the send holds at once: the converted
-/// records, the stamped ones and the encoded batch.
-const SEND_COPIES: usize = 3;
+/// Copies of a request's records the send holds beside the batch it encodes:
+/// the converted records and the stamped ones.
+const SEND_COPIES: usize = 2;
+
+/// Copies of the records an encoded batch takes. Its buffer doubles as it
+/// grows, with the old one held beside the new until the bytes have moved.
+const ENCODED_COPIES: usize = 3;
+
+/// The most one encoded batch takes: a gRPC destination's calls carry 16 MiB
+/// each, one after the other.
+const ENCODED: usize = ENCODED_COPIES * 16 * 1024 * 1024;
 
 /// What a record takes in the send besides its text: its stamped fields, and
 /// its place in each list that holds it.
@@ -53,7 +61,10 @@ const SEND_ROW: usize = 768;
 
 /// What the send of `rows` records of `text` bytes in all takes.
 pub(crate) fn send_bytes(text: usize, rows: usize) -> usize {
+    // A Kafka producer copies every record.
+    let encoded = text.saturating_mul(ENCODED_COPIES).min(ENCODED).max(text);
     text.saturating_mul(SEND_COPIES)
+        .saturating_add(encoded)
         .saturating_add(SEND_ROW.saturating_mul(rows))
 }
 
@@ -812,12 +823,13 @@ impl<U: Message + Default + Budgeted> Decoder for BudgetDecoder<U> {
 
     fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> std::result::Result<Option<U>, Status> {
         let message = buf.copy_to_bytes(buf.remaining());
-        let estimate = admit(&message, U::shape(), U::WHAT, charged::cap_here())
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        charged::hold_decoding(estimate)?;
-        U::decode(message)
-            .map(Some)
-            .map_err(|e| Status::internal(e.to_string()))
+        admit(&message, U::shape(), U::WHAT, charged::cap_here())
+            .and_then(charged::hold_here)
+            .map_err(|e| charged::refuse_here(&e))?;
+        U::decode(message).map(Some).map_err(|e| {
+            let e = Error::Validation(format!("{} is not valid protobuf: {e}", U::WHAT));
+            charged::unreadable_here(&e)
+        })
     }
 
     fn buffer_settings(&self) -> BufferSettings {
@@ -938,6 +950,80 @@ mod tests {
         for (name, body, shape, want) in cases {
             let (_, rows) = walk(&body, shape, 0, false, &mut Spent::default()).unwrap();
             assert_eq!(rows.text, want, "{name}");
+        }
+    }
+
+    /// The most the send of `rows` records of `each` bytes held, from the
+    /// converted records to a gRPC destination's answer.
+    fn held_to_send(rows: usize, each: usize) -> u64 {
+        use bytes::Bytes;
+        use scalo::transport::AcknowledgementsConfig;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::config::{Config, DestinationSpec, GrpcDestination, SharedConfig};
+        use crate::pipeline::PipelineState;
+        use crate::sink::grpc::test_destination::TestDestination;
+        use crate::tenancy::{Ingest, Principal};
+
+        // The allocations of one thread are counted, and the destination's are not the receiver's.
+        let elsewhere = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let destination = elsewhere.block_on(async { TestDestination::start() });
+        let mut config = Config::default();
+        config.destinations.default = "alpha".into();
+        config.destinations.named.insert(
+            "alpha".to_string(),
+            DestinationSpec {
+                grpc: Some(GrpcDestination {
+                    endpoint: destination.endpoint().to_string(),
+                    ..GrpcDestination::default()
+                }),
+                kafka: None,
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pipeline = PipelineState::new(SharedConfig::new(config), CancellationToken::new());
+        let pipeline = runtime.block_on(pipeline).unwrap();
+        let acks = pipeline.acks("test", AcknowledgementsConfig::default(), None);
+        let ingest = Ingest::sent(Principal::Listener("test"));
+        let send = |rows: usize| {
+            let record = format!(r#"{{"a":"{}"}}"#, "x".repeat(each - 8));
+            let records = (0..rows).map(|_| Bytes::from(record.clone())).collect();
+            let sent =
+                pipeline.process_reserved(pipeline.reservation(), records, &acks, None, &ingest);
+            assert_eq!(runtime.block_on(sent).accepted, rows);
+        };
+        // The connection to the destination is made once.
+        send(1);
+        allocation_counter::measure(|| send(rows)).bytes_max
+    }
+
+    /// What a send holds is within what is reserved for it, for records of
+    /// little text, where their places count most, and of much.
+    #[test]
+    fn a_send_holds_no_more_than_is_reserved_for_it() {
+        for (rows, each) in [
+            (20_000, 8),
+            // Batches whose buffer has just doubled.
+            (5_000, 137),
+            (1_000, 1_000),
+            (100, 11_250),
+            // One call, and more than one.
+            (15, 1_000_000),
+            (60, 1_000_000),
+        ] {
+            let held = held_to_send(rows, each);
+            let reserved = (send_bytes(rows * each, rows) + FIXED) as u64;
+            assert!(
+                held <= reserved,
+                "{rows} records of {each} bytes: {held} of {reserved}"
+            );
         }
     }
 

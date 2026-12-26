@@ -20,7 +20,7 @@ The receiver serves Prometheus metrics on its metrics listener (`metrics.address
 | `receiver_lossy_decodes_total` | Counter | `transport` | Syslog messages and Fluent Forward records kept with invalid UTF-8 replaced by U+FFFD |
 | `receiver_validation_failures_total` | Counter | `reason` | Records refused by validation: `invalid_json`, `missing_field`, `nesting_too_deep`, `not_an_object` |
 | `receiver_auth_failures_total` | Counter | `reason` | Refused credentials |
-| `receiver_request_timeouts_total`, `receiver_body_size_rejected_total` | Counter | `transport` | 408s and 413s |
+| `receiver_request_timeouts_total`, `receiver_body_size_rejected_total` | Counter | `transport` | 408s and 413s, the second with gRPC and Fluent Forward messages over their size limit |
 | `receiver_rate_limited_total` | Counter | `transport` | 429s from `server.rate_limit` |
 | `receiver_ip_filter_rejected_total` | Counter | `transport` | Connections and datagrams the IP filter refused |
 | `receiver_unsupported_encoding_total` | Counter | `transport` | 415s for a `Content-Encoding` or media type the receiver does not read |

@@ -234,10 +234,8 @@ impl<S: Sink + Send + Sync + 'static> InMemoryBuffer<S> {
                             drained += 1;
                             self.circuit.record_success().await;
                         }
-                        // Requeued, a record refused for good would hold up every
-                        // record behind it, so it leaves once settled; its sender
-                        // was answered when it was queued, so a DLQ refusal keeps
-                        // it at the front.
+                        // It leaves once the DLQ has it. Its sender was answered
+                        // when it was queued, so nobody else holds a copy.
                         Err(Error::Rejected(reason)) => {
                             match self
                                 .rejects

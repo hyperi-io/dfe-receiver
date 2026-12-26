@@ -217,11 +217,11 @@ The hold sits short of the listener's request timeout or a gRPC sender's `grpc-t
 
 | Bound | Default | Source |
 |---|---|---|
-| The hold | 25 s | `MAX_HOLD`, `src/pipeline/acks.rs` |
+| The hold | 25 s | `max_hold`, `src/pipeline/acks.rs` |
 | The hold for OTLP HTTP exports | 9 s, under the OTel exporters' 10 s | `otlp.http_max_hold_ms` |
-| `message.timeout.ms` of the producer for held answers, unless the operator set one | 20 s | `HELD_MESSAGE_TIMEOUT`, `src/pipeline/acks.rs` |
+| `message.timeout.ms` of the producer for held answers, unless the operator set one | 20 s | `next_hop_deadline`, `src/pipeline/acks.rs` |
 | `topic.metadata.propagation.max.ms` of the producer for held answers, unless the operator set one: how long a topic the cluster does not serve is waited for | 2 s | `HELD_TOPIC_PROPAGATION`, `src/sink/kafka/mod.rs` |
-| A gRPC destination's send deadline | 20 s | `NEXT_HOP_DEADLINE_MS`, and `loader.timeout_ms` for the loader |
+| A gRPC destination's send deadline | 20 s | `next_hop_deadline`, `src/pipeline/acks.rs`, and `loader.timeout_ms` for the loader |
 
 A listener holds at most a quarter of the memory limit in unanswered bytes, 256 MiB when the guard reports no limit, and answers a request past it with the retry signal. Admission, that ceiling and the `transport_ack_*` metrics are scalo's `Tickets`, behind the pipeline's pressure brake and memory lease. The lease answers the retry signal to a request the brake let through whose bytes would take the memory guard's usage reading past the memory limit.
 

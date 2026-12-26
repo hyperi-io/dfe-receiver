@@ -184,7 +184,7 @@ pub enum DropReason {
     Rejected,
     /// Shutdown came while the record was held for a retry.
     Shutdown,
-    /// Over the listener's message size limit, skipped by its framing.
+    /// Over the listener's message size limit.
     Oversize,
     /// Lost by the kernel before the listener read it: a full UDP receive buffer.
     Kernel,

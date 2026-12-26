@@ -39,6 +39,9 @@ const NO_ROOM: &str = "server is overloaded, retry later";
 /// The most bytes gzip makes of one.
 pub(crate) const GZIP_RATIO: usize = 1032;
 
+/// The gRPC method that says whether the receiver is ready.
+const HEALTH_CHECK: &str = "/vector.Vector/HealthCheck";
+
 /// The compression flag and length ahead of a gRPC message.
 const PREFIX: usize = 5;
 
@@ -99,11 +102,17 @@ impl Here {
         tracing::debug!(transport, error = %e, "Request refused");
         metrics.inc_requests_total(transport);
         count_refusal(metrics, transport, e);
-        if e.is_retryable() {
-            Status::unavailable(NO_ROOM)
-        } else {
-            Status::invalid_argument(e.to_string())
-        }
+        answer(e)
+    }
+}
+
+/// The status a gRPC sender refused with `e` gets: `UNAVAILABLE` where it
+/// retries, `INVALID_ARGUMENT` where it doesn't.
+fn answer(e: &Error) -> Status {
+    if e.is_retryable() {
+        Status::unavailable(NO_ROOM)
+    } else {
+        Status::invalid_argument(e.to_string())
     }
 }
 
@@ -155,16 +164,20 @@ pub(crate) fn hold_parsed(
     hold_here(estimate::admit(estimate(body), what, cap_here())?)
 }
 
-/// [`hold_here`] for a gRPC codec, which runs before any handler.
-///
-/// # Errors
-///
-/// `UNAVAILABLE` where a sender retries, `INVALID_ARGUMENT` where it doesn't.
-pub(crate) fn hold_decoding(bytes: usize) -> std::result::Result<(), Status> {
-    hold_here(bytes).map_err(|e| {
-        HERE.try_with(|here| here.refuse(&e))
-            .unwrap_or_else(|_| Status::unavailable(NO_ROOM))
-    })
+/// What a gRPC codec, which runs before any handler, answers a message it
+/// refuses with `e`. The request on this task is counted.
+pub(crate) fn refuse_here(e: &Error) -> Status {
+    HERE.try_with(|here| here.refuse(e))
+        .unwrap_or_else(|_| answer(e))
+}
+
+/// As [`refuse_here`], for a message the decoder couldn't read.
+pub(crate) fn unreadable_here(e: &Error) -> Status {
+    let _ = HERE.try_with(|here| {
+        let listener = &here.listener;
+        listener.metrics.inc_parse_failure(listener.transport);
+    });
+    refuse_here(e)
 }
 
 /// Take what the request on this task holds, to hand to `pipeline` with its
@@ -270,6 +283,8 @@ where
             listener: Arc::clone(&self.listener),
             held: Arc::default(),
         };
+        let health_check = matches!(self.listener.reads, Reads::Message(_))
+            && request.uri().path() == HEALTH_CHECK;
         let request = request.map(|body| ChargedBody {
             body,
             here: here.clone(),
@@ -277,6 +292,7 @@ where
             charged: None,
             whole: Vec::new(),
             prefix: [0; PREFIX],
+            health_check,
             ended: false,
         });
         HERE.scope(here, self.inner.call(request))
@@ -301,6 +317,8 @@ pub(crate) struct ChargedBody<B> {
     whole: Vec<u8>,
     /// The bytes ahead of a gRPC message, as far as they arrived.
     prefix: [u8; PREFIX],
+    /// A gRPC health check, which is answered with no room to wait for its body.
+    health_check: bool,
     ended: bool,
 }
 
@@ -404,6 +422,12 @@ where
             let frame = match Pin::new(&mut this.body).poll_frame(cx) {
                 Poll::Pending => match this.wait() {
                     Ok(()) => return Poll::Pending,
+                    // The message has no fields, so the handler can answer without it.
+                    Err(_) if this.health_check && this.arrived == 0 => {
+                        this.ended = true;
+                        let empty = Bytes::from_static(&[0; PREFIX]);
+                        return Poll::Ready(Some(Ok(Frame::data(empty))));
+                    }
                     Err(e) => break e,
                 },
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e.into()))),
@@ -777,8 +801,8 @@ mod tests {
     async fn a_cancelled_request_gives_its_reservation_back() {
         let pipeline = Arc::new(pipeline(MB as u64, 0).await);
         let mut service = http(&pipeline).layer(tower::service_fn(|_: Request<_>| async {
-            hold_decoding(300 * KB)?;
-            std::future::pending::<std::result::Result<(), Status>>().await
+            hold_here(300 * KB)?;
+            std::future::pending::<Result<()>>().await
         }));
         let mut call = Box::pin(service.call(Request::new(Frames::of(&[]))));
         let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -833,6 +857,63 @@ mod tests {
         let body = Frames(VecDeque::from([Some(Bytes::from(wire))]));
         let read = service.call(Request::new(body)).await.unwrap();
         assert_eq!(read, (events, estimate as u64));
+    }
+
+    /// What a gRPC handler for `path` reads of `frames`.
+    async fn call(layer: &ReserveLayer, path: &str, frames: Frames) -> Option<Status> {
+        let mut service = layer.layer(tower::service_fn(|request: Request<_>| async {
+            let body: ChargedBody<Frames> = request.into_body();
+            let decoder = BudgetCodec::<Push, Push>::default().decoder();
+            tonic::Streaming::new_request(decoder, body, None, None)
+                .message()
+                .await
+        }));
+        let request = Request::post(path).body(frames).unwrap();
+        service.call(request).await.err()
+    }
+
+    /// Under pressure a health check whose body is still to come reaches its
+    /// handler, which says so. A push stops being read.
+    #[tokio::test]
+    async fn a_health_check_is_answered_under_pressure() {
+        let pipeline = Arc::new(pipeline(MB as u64, 0).await);
+        let layer = grpc(&pipeline, 4 * MB);
+        let _other = pipeline.reserve(900 * KB).unwrap();
+        assert!(!pipeline.is_ready());
+        for (path, refused) in [
+            (HEALTH_CHECK, None),
+            ("/vector.Vector/PushEvents", Some(Code::Unavailable)),
+        ] {
+            let frames = Frames(VecDeque::from([None, Some(Bytes::from(message(0, 0)))]));
+            let got = call(&layer, path, frames).await.map(|e| e.code());
+            assert_eq!(got, refused, "{path}");
+        }
+    }
+
+    /// A message the codec can't take never reaches a handler, so it's counted
+    /// here, and its sender is told not to send it again.
+    #[tokio::test]
+    async fn a_message_the_codec_refuses_is_counted() {
+        let pipeline = Arc::new(pipeline(MB as u64, 0).await);
+        let totals = crate::metrics::testing::CounterTotals::default();
+        let _recorder = metrics::set_default_local_recorder(&totals);
+        for (name, body, unreadable) in [
+            ("past the cap", [0x0a, 0].repeat(20_000), 0),
+            ("not protobuf", vec![0xff; 3], 1),
+        ] {
+            let metrics = Arc::new(Metrics::default());
+            let layer =
+                ReserveLayer::grpc(Arc::clone(&pipeline), Arc::clone(&metrics), "grpc", 4 * MB);
+            let mut wire = message(0, body.len());
+            wire[PREFIX..].copy_from_slice(&body);
+            let frames = Frames(VecDeque::from([Some(Bytes::from(wire))]));
+            let refused = call(&layer, "/vector.Vector/PushEvents", frames).await;
+            assert_eq!(refused.unwrap().code(), Code::InvalidArgument, "{name}");
+            let counted = (metrics.get_requests_total(), metrics.get_requests_error());
+            assert_eq!(counted, (1, 1), "{name}");
+            let failures = totals.total("receiver_parse_failures_total");
+            assert_eq!(failures, unreadable, "{name}");
+        }
     }
 
     /// Outside a request there is a cap and nothing to charge, and inside one
