@@ -211,7 +211,8 @@ enum Compression {
     /// No option, or `text`.
     None,
     Gzip,
-    /// Any other codec, named as the sender wrote it.
+    /// Any other codec: the start of the name the sender wrote, or the type of
+    /// a value that is no name.
     Other(String),
 }
 
@@ -231,7 +232,22 @@ fn compression(arr: &[Value]) -> Compression {
         Some("gzip") => Compression::Gzip,
         // The name is the sender's, so it is cut short before it reaches a log line.
         Some(other) => Compression::Other(other.chars().take(32).collect()),
-        None => Compression::Other(format!("{codec}").chars().take(32).collect()),
+        None => Compression::Other(type_name(codec).to_owned()),
+    }
+}
+
+/// What a value is, for an error to name in place of the value.
+const fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Nil => "nil",
+        Value::Boolean(_) => "a boolean",
+        Value::Integer(_) => "an integer",
+        Value::F32(_) | Value::F64(_) => "a float",
+        Value::String(_) => "a string that is not UTF-8",
+        Value::Binary(_) => "binary",
+        Value::Array(_) => "an array",
+        Value::Map(_) => "a map",
+        Value::Ext(..) => "an extension",
     }
 }
 
@@ -731,7 +747,7 @@ mod tests {
             (Value::String("gzip".into()), None),
             (Value::String("text".into()), None),
             (Value::String("zstd".into()), Some("zstd")),
-            (Value::Integer(1.into()), Some("1")),
+            (Value::Integer(1.into()), Some("an integer")),
         ] {
             let msg = with_options(packed.clone(), codec.clone());
             assert_eq!(unsupported_compression(&msg).as_deref(), want, "{codec}");
