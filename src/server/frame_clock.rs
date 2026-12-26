@@ -357,6 +357,13 @@ impl<D: Framing> Decoder for ClockedDecoder<D> {
         let frame = self.inner.decode(src)?;
         if frame.is_some() {
             self.clock.frame_ended();
+            // The frame alone keeps the buffer it grew, and its listener charges it.
+            if self.grown > KEPT && src.len() <= KEPT {
+                self.renew(src);
+                if let Some(lease) = &mut self.lease {
+                    lease.resize(0);
+                }
+            }
         } else {
             self.clock
                 .holding(!src.is_empty() || self.inner.mid_frame());
@@ -558,6 +565,29 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// A connection keeps neither the buffer a frame grew nor the charge for it
+    /// once the frame is whole.
+    #[tokio::test]
+    async fn a_whole_frame_takes_its_buffer_with_it() {
+        let pipeline = crate::pipeline::reserve::tests::pipeline(1 << 30, 0).await;
+        let reserved = || pipeline.memory_guard().reserved_bytes();
+        let (_client, server) = tokio::io::duplex(8);
+        let mut decoder = Clocked::new(server, LIMIT, Arc::new(Metrics::default()), "test")
+            .decoder(GelfFrameDecoder::new(1 << 20))
+            .charging(pipeline.buffer_lease());
+
+        let mut src = BytesMut::from(&vec![b'x'; 100_000][..]);
+        assert!(decoder.decode(&mut src).unwrap().is_none());
+        assert_eq!(reserved(), 200_000);
+        src.extend_from_slice(b"\0rest");
+        let frame = decoder.decode(&mut src).unwrap().unwrap();
+
+        assert_eq!(frame.len(), 100_000);
+        assert_eq!(reserved(), 0);
+        assert_eq!(&src[..], b"rest");
+        assert!(src.capacity() <= KEPT, "{} kept", src.capacity());
     }
 
     /// A peer that stops reading gets the write deadline, not the task.

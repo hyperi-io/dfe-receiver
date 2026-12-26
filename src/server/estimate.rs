@@ -263,6 +263,15 @@ pub fn hec_events(body: &[u8]) -> usize {
     converted(parsed, text, events)
 }
 
+/// A GELF message, its `short_message` in the record twice.
+#[must_use]
+pub fn gelf(body: &[u8]) -> usize {
+    let json = Json::scan(body);
+    let text = 2 * (body.len() + json.exponents * EXPONENT) + STAMP;
+    // The record is written into a buffer that can double.
+    converted(3 * body.len() + 2 * json.tree() + text, text, 1)
+}
+
 /// What a filter that reads one JSON record of `body` as a value takes.
 pub(crate) fn json_value(body: &[u8]) -> usize {
     Json::scan(body).tree() + 4 * body.len()

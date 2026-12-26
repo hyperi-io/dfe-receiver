@@ -30,11 +30,12 @@ use tracing::{debug, info, warn};
 use crate::config::GelfConfig;
 use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
-use crate::pipeline::{Acks, PipelineState};
+use crate::pipeline::{Acks, PipelineState, Reservation};
 use crate::server::drain::Connections;
+use crate::server::estimate::{self, UNCOUNTED};
 use crate::server::frame_clock::{Clocked, Framing, Quiet, keep_alive, next_frame};
 use crate::server::frame_scan::FrameScan;
-use crate::server::hold::hold_until_settled;
+use crate::server::hold::{hold_until_settled, reserve_when_free};
 use crate::server::http::{Accept, ConnectionLimits};
 use crate::server::ip_filter::IpFilter;
 use crate::server::listen::listen;
@@ -100,10 +101,28 @@ impl Decoder for GelfFrameDecoder {
 // TCP per-connection handler
 // ---------------------------------------------------------------------------
 
+/// The memory `raw` takes to convert and send, reserved once there is room.
+/// `None` at shutdown.
+async fn room(
+    raw: &[u8],
+    pipeline: &PipelineState,
+    metrics: &Metrics,
+    shutdown: &CancellationToken,
+) -> Option<Result<Reservation>> {
+    if raw.len() <= UNCOUNTED {
+        return Some(Ok(pipeline.reservation()));
+    }
+    match estimate::admit(estimate::gelf(raw), "GELF message", pipeline.request_cap()) {
+        Ok(bytes) => reserve_when_free(pipeline, bytes, metrics, shutdown).await,
+        Err(e) => Some(Err(e)),
+    }
+}
+
 /// Handle a single GELF TCP connection.
 ///
-/// A message the pipeline cannot take is held, and the socket is not read,
-/// until it can: null-delimited GELF has no acknowledgement to ask for a retry.
+/// A message there is no room for, or that the pipeline cannot take, is held,
+/// and the socket is not read, until it can be taken: null-delimited GELF has
+/// no acknowledgement to ask for a retry.
 async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     stream: Clocked<S>,
     pipeline: Arc<PipelineState>,
@@ -134,10 +153,28 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         metrics.inc_requests_total("gelf");
                         metrics.add_bytes_received("gelf", raw.len() as u64);
 
-                        match gelf_to_json(&raw) {
+                        let mut reserved = match room(&raw, &pipeline, &metrics, &shutdown).await {
+                            Some(Ok(reserved)) => reserved,
+                            Some(Err(e)) => {
+                                warn!(peer = %peer_addr, error = %e, "GELF message dropped, too large to read");
+                                metrics.add_records_dropped(TRANSPORT, DropReason::Rejected, 1);
+                                metrics.inc_requests_error("gelf");
+                                continue;
+                            }
+                            None => {
+                                debug!(peer = %peer_addr, "GELF TCP connection closing (shutdown before a message had room)");
+                                metrics.add_records_dropped(TRANSPORT, DropReason::Shutdown, 1);
+                                metrics.inc_requests_error("gelf");
+                                break;
+                            }
+                        };
+                        let converted = gelf_to_json(&raw);
+                        drop(raw);
+
+                        match converted {
                             Ok(payload) => {
                                 let held = [payload];
-                                if !hold_until_settled(&pipeline, &mut pipeline.reservation(), &held, &metrics, "gelf", &shutdown, &Acks::at_enqueue(), &Ingest::built(Principal::Listener(TRANSPORT), convert::SOURCE)).await {
+                                if !hold_until_settled(&pipeline, &mut reserved, &held, &metrics, "gelf", &shutdown, &Acks::at_enqueue(), &Ingest::built(Principal::Listener(TRANSPORT), convert::SOURCE)).await {
                                     debug!(peer = %peer_addr, "GELF TCP connection closing (shutdown during a hold)");
                                     break;
                                 }

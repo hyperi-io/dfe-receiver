@@ -30,6 +30,7 @@ use dfe_receiver::server::autoparse::Autoparser;
 use dfe_receiver::server::budget::{self, Budgeted, MAX_RECORDS};
 use dfe_receiver::server::estimate::{self, Tally};
 use dfe_receiver::server::fluent::convert::fluent_to_json;
+use dfe_receiver::server::gelf::convert::gelf_to_json;
 use dfe_receiver::server::http::{autoparse_lines, split_batch_body};
 use dfe_receiver::server::otlp::convert::{
     OtlpMode, convert_logs, convert_metrics, convert_traces,
@@ -983,6 +984,24 @@ fn a_hec_event_request_holds_no_more_than_its_estimate() {
             let records = parse_hec_events(body)?.into_iter().map(hec_event_to_json);
             records.collect::<Result<Vec<Bytes>>>()
         })
+    });
+}
+
+#[test]
+fn a_gelf_message_holds_no_more_than_its_estimate() {
+    cases("gelf", |seed| {
+        let mut maker = Maker::new(seed);
+        let mut body = r#"{"version":"1.1","host":"h","short_message":"#.to_string();
+        if maker.one_in(3) {
+            maker.write_object(0, &mut body);
+        } else {
+            body.push_str(&maker.quoted());
+        }
+        body.push_str(r#","_more":"#);
+        maker.write_object(0, &mut body);
+        body.push('}');
+        let body = Bytes::from(body);
+        share_of(&body, estimate::gelf(&body), |body| gelf_to_json(body))
     });
 }
 

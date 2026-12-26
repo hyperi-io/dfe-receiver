@@ -70,9 +70,10 @@ pub fn gelf_to_json(raw: &[u8]) -> Result<Bytes> {
         serde_json::Value::String(SOURCE.to_string()),
     );
 
-    serde_json::to_vec(&obj)
-        .map(Bytes::from)
-        .map_err(|e| Error::Validation(format!("GELF JSON serialisation failed: {e}")))
+    let mut json = Vec::with_capacity(raw.len() + raw.len() / 2);
+    serde_json::to_writer(&mut json, &obj)
+        .map_err(|e| Error::Validation(format!("GELF JSON serialisation failed: {e}")))?;
+    Ok(json.into())
 }
 
 // ---------------------------------------------------------------------------

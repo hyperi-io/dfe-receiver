@@ -21,6 +21,7 @@ use scalo::backoff::Backoff;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
+use crate::error::Result;
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::{Acks, Offer, PipelineState, Reservation};
 use crate::tenancy::Ingest;
@@ -122,6 +123,29 @@ pub(crate) async fn hold_until_settled(
         Held::Shutdown => {
             metrics.inc_requests_error(transport);
             false
+        }
+    }
+}
+
+/// Reserve `bytes` for a message its sender can't be told to send again,
+/// waiting until there is room and holding the socket until then. An error is
+/// for good, and `None` means shutdown came first.
+pub(crate) async fn reserve_when_free(
+    pipeline: &PipelineState,
+    bytes: usize,
+    metrics: &Metrics,
+    shutdown: &CancellationToken,
+) -> Option<Result<Reservation>> {
+    let mut failures = 0_u32;
+    loop {
+        match pipeline.reserve(bytes) {
+            Err(e) if e.is_retryable() => {
+                failures = failures.saturating_add(1);
+                metrics.record_backpressure();
+                let wait = tokio::time::sleep(Backoff::TRANSIENT.delay(failures));
+                shutdown.run_until_cancelled(wait).await?;
+            }
+            settled => return Some(settled),
         }
     }
 }
@@ -324,7 +348,28 @@ mod tests {
         assert_eq!(metrics.get_requests_success(), 0);
     }
 
-    /// A record refused for good is not retried: it is counted as dropped.
+    /// A message waits for the memory it takes until others give it back or the
+    /// listener stops, and one that could never have it isn't waited for.
+    #[tokio::test]
+    async fn a_message_waits_for_room_until_shutdown() {
+        let pipeline = pipeline().await;
+        let metrics = Metrics::default();
+        let shutdown = CancellationToken::new();
+        let reserve = || reserve_when_free(&pipeline, 400_000, &metrics, &shutdown);
+
+        pipeline.memory_guard().add_bytes(700_000);
+        let waited = tokio::time::timeout(Duration::from_millis(300), reserve()).await;
+        assert!(waited.is_err(), "took room there is none of");
+        pipeline.memory_guard().release(700_000);
+        let reserved = reserve().await.unwrap().unwrap();
+        assert_eq!(reserved.bytes(), 400_000);
+        drop(reserved);
+
+        pipeline.memory_guard().add_bytes(700_000);
+        shutdown.cancel();
+        assert!(reserve().await.is_none(), "waited past shutdown");
+    }
+
     /// A stream reads on at once with no pressure, waits while there is some,
     /// and stops reading at shutdown.
     #[tokio::test]
@@ -351,6 +396,7 @@ mod tests {
         assert!(!until_ready(&pipeline, &metrics, &shutdown).await);
     }
 
+    /// A record refused for good is not retried: it is counted as dropped.
     #[tokio::test]
     async fn a_rejected_record_is_not_held() {
         let pipeline = pipeline().await;
