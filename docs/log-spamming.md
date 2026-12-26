@@ -12,7 +12,9 @@ An outage repeats one failure per record, so a log line per record would bury th
 | A validation refusal | once per 5 s per reason | `receiver_validation_failures_total{reason}` |
 | A gRPC destination down, or answering an error | once per 10 s per class per destination | `receiver_destination_send_failures_total{reason}` |
 | Memory pressure, on the pipeline and on each flow listener | on each change of state | `scaling_memory_pressure` |
-| A HEC conversion, Lumberjack frame, remote-write empty decode, DLQ refusal or webhook filter error | 1 in 100 | the listener's counter |
+| A HEC conversion, Lumberjack window, remote-write empty decode, DLQ refusal or webhook filter error | 1 in 100 | the listener's counter |
+| A syslog TCP, GELF, Fluent Forward or Lumberjack connection that fails: a read error, a failed ACK, or a frame that is unreadable, oversize or past the memory limit | 1 in 100 of each kind per listener, with the total so far in the line | `receiver_parse_failures_total{transport}` for an unreadable frame, `receiver_body_size_rejected_total{transport}` for an oversize one |
+| A GELF or Fluent Forward message with no room in memory | once per 1 s per listener | `receiver_records_dropped_total{transport,reason}` |
 | A syslog UDP receive error | once per 5 s | |
 | A remote-write series no metric type can hold | once per 5 s | `receiver_prometheus_rw_unrecorded_total{kind}` |
 

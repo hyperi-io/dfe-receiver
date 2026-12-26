@@ -48,7 +48,7 @@ use crate::server::frame_clock::{Clocked, Quiet, keep_alive};
 use crate::server::hold::hold_until_settled;
 use crate::server::http::{Accept, ConnectionLimits};
 use crate::server::ip_filter::IpFilter;
-use crate::server::listen::listen;
+use crate::server::listen::{Sampled, listen};
 use crate::server::tls::handshake;
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
@@ -59,6 +59,10 @@ use scan::{Scan, Scanner};
 const TRANSPORT: &str = "fluent";
 
 static NOT_TAKEN_LOGGED: AtomicU64 = AtomicU64::new(0);
+static READ_FAILED: Sampled = Sampled::new();
+static OVERSIZE: Sampled = Sampled::new();
+static UNSUPPORTED: Sampled = Sampled::new();
+static NO_ROOM: Sampled = Sampled::new();
 
 // ---------------------------------------------------------------------------
 // TCP per-connection handler
@@ -245,7 +249,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     Ok(n) => n,
                     Err(e) => {
-                        warn!(peer = %peer_addr, error = %e, "Fluent Forward read error");
+                        READ_FAILED.warn(peer_addr, e, "Fluent Forward read error");
                         break;
                     }
                 };
@@ -270,7 +274,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     };
                     metrics.inc_requests_total("fluent");
                     if consumed > max_buffer_size {
-                        warn!(peer = %peer_addr, size = consumed, limit = max_buffer_size, "Fluent Forward message exceeded max size, closing connection");
+                        OVERSIZE.warn(peer_addr, format_args!("{consumed} bytes, over {max_buffer_size}"), "Fluent Forward message exceeded max size, closing connection");
                         metrics.inc_requests_error("fluent");
                         metrics.inc_body_size_rejected("fluent");
                         count_unread(&pending[done..], DropReason::Oversize, &metrics);
@@ -293,7 +297,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                         // Not acknowledged, so the sender keeps the chunk and resends.
                         Read::Unsupported(codec) => {
-                            warn!(peer = %peer_addr, codec = ?codec, "Fluent Forward chunk uses an unsupported compression codec (gzip only), closing the connection without an ack");
+                            UNSUPPORTED.warn(peer_addr, format_args!("codec {codec:?}"), "Fluent Forward chunk uses an unsupported compression codec (gzip only), closing the connection without an ack");
                             metrics.inc_parse_failure("fluent");
                             metrics.inc_requests_error("fluent");
                             return;
@@ -367,16 +371,13 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 pending.drain(..done);
                 // The limit is on what is left: whole messages read with it are gone.
                 if pending.len() > max_buffer_size {
-                    warn!(
-                        peer = %peer_addr,
-                        size = pending.len(),
-                        limit = max_buffer_size,
-                        "Fluent Forward buffer exceeded max size, closing connection"
-                    );
+                    let error = format_args!("{} bytes, over {max_buffer_size}", pending.len());
+                    OVERSIZE.warn(peer_addr, error, "Fluent Forward buffer exceeded max size, closing connection");
                     break;
                 }
                 if !buffered.resize(growing(pending.len())) {
-                    warn!(peer = %peer_addr, size = pending.len(), "Fluent Forward message does not fit the memory limit, closing connection");
+                    let error = format_args!("{} bytes", pending.len());
+                    NO_ROOM.warn(peer_addr, error, "Fluent Forward message does not fit the memory limit, closing connection");
                     metrics.record_backpressure();
                     break;
                 }

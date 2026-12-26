@@ -15,7 +15,7 @@ The receiver serves Prometheus metrics on its metrics listener (`metrics.address
 | `receiver_connections_closed_total` | Counter | `transport`, `reason` | Connections closed for a limit: `over_limit`, `no_first_byte`, `frame_timeout`, `write_timeout`, `idle` |
 | `receiver_autoparse_hits_total` | Counter | `transport`, `format` | Records [autoparse](protocols.md#autoparse) sent as the fields of the format that took them |
 | `receiver_autoparse_misses_total` | Counter | `transport` | Records autoparse offered that no format took, sent as they came |
-| `receiver_parse_failures_total` | Counter | `transport` | Bodies a protocol decoder could not read, an XML `/ingest` body the reader refuses, and a syslog message `syslog.message_xml` could not read |
+| `receiver_parse_failures_total` | Counter | `transport` | Bodies and frames a protocol decoder could not read, an XML `/ingest` body the reader refuses, and a syslog message `syslog.message_xml` could not read |
 | `receiver_empty_decodes_total` | Counter | `transport` | Non-empty bodies that decoded to no records, answered as accepted |
 | `receiver_lossy_decodes_total` | Counter | `transport` | Syslog messages and Fluent Forward records kept with invalid UTF-8 replaced by U+FFFD |
 | `receiver_validation_failures_total` | Counter | `reason` | Records refused by validation: `invalid_json`, `missing_field`, `nesting_too_deep`, `not_an_object` |

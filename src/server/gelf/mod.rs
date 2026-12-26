@@ -41,7 +41,7 @@ use crate::server::frame_scan::FrameScan;
 use crate::server::hold::{hold_until_settled, reserve_when_free};
 use crate::server::http::{Accept, ConnectionLimits};
 use crate::server::ip_filter::IpFilter;
-use crate::server::listen::listen;
+use crate::server::listen::{Sampled, listen};
 use crate::server::tls::handshake;
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
@@ -51,6 +51,7 @@ use convert::gelf_to_json;
 const TRANSPORT: &str = "gelf";
 
 static DROPPED_LOGGED: AtomicU64 = AtomicU64::new(0);
+static READ_FAILED: Sampled = Sampled::new();
 
 // ---------------------------------------------------------------------------
 // Null-byte framing codec
@@ -204,7 +205,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         if e.kind() == io::ErrorKind::OutOfMemory {
                             metrics.record_backpressure();
                         }
-                        warn!(peer = %peer_addr, error = %e, "GELF TCP read error");
+                        READ_FAILED.warn(peer_addr, e, "GELF TCP read error");
                         break;
                     }
                     None => {

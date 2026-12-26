@@ -24,7 +24,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 use tokio_util::codec::{Decoder, FramedRead};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use scalo::tls::ServerTls;
 
@@ -39,9 +39,11 @@ use crate::server::frame_clock::{Clocked, ClockedDecoder, Framing, keep_alive, n
 use crate::server::hold::{Held, hold};
 use crate::server::http::{Accept, ConnectionLimits};
 use crate::server::ip_filter::IpFilter;
-use crate::server::listen::listen;
+use crate::server::listen::{Sampled, listen};
 use crate::server::tls::handshake;
 use crate::server::traits::BoundAddr;
+
+static READ_FAILED: Sampled = Sampled::new();
 
 /// The idle timer's period with idle closing off, when it is never polled.
 const NEVER: Duration = Duration::from_hours(24);
@@ -253,7 +255,7 @@ impl Reader {
                     if e.kind() == std::io::ErrorKind::OutOfMemory {
                         self.metrics.record_backpressure();
                     }
-                    warn!(peer = %self.peer_addr, error = %e, "Syslog TCP read error");
+                    READ_FAILED.warn(self.peer_addr, e, "Syslog TCP read error");
                     self.count_cut(&mut framed);
                     return;
                 }
