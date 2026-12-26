@@ -18,9 +18,11 @@ mod oracle;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use bytes::{Bytes, BytesMut};
 use scalo::grippo::framing::{StreamConfig, StreamSplit};
+use scalo::logger::log_debounced;
 use scalo::tls::{ServerTls, ServerTlsOptions};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Decoder, FramedRead};
@@ -30,6 +32,7 @@ use tracing::{debug, info, warn};
 use crate::config::GelfConfig;
 use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
+use crate::pipeline::reserve::REFUSAL_LOG_INTERVAL_MS;
 use crate::pipeline::{Acks, PipelineState, Reservation};
 use crate::server::drain::Connections;
 use crate::server::estimate::{self, UNCOUNTED};
@@ -46,6 +49,8 @@ use convert::gelf_to_json;
 
 /// The transport label the GELF listener counts under.
 const TRANSPORT: &str = "gelf";
+
+static DROPPED_LOGGED: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // Null-byte framing codec
@@ -158,7 +163,9 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         let mut reserved = match room(&raw, &pipeline, &metrics, &shutdown).await {
                             Some(Ok(reserved)) => reserved,
                             Some(Err(e)) => {
-                                warn!(peer = %peer_addr, error = %e, "GELF message dropped, no room to read it");
+                                if log_debounced(&DROPPED_LOGGED, REFUSAL_LOG_INTERVAL_MS) {
+                                    warn!(peer = %peer_addr, error = %e, "GELF message dropped, no room to read it");
+                                }
                                 let reason = if e.is_retryable() {
                                     DropReason::Unavailable
                                 } else {

@@ -130,7 +130,7 @@ pub(crate) async fn hold_until_settled(
 /// Reserve `bytes` for a message of `held` bytes its sender can't be told to
 /// send again, waiting until there is room and holding the socket until then.
 /// `None` means shutdown came first. An error is for good: retryable where the
-/// message was given up because it couldn't fit with every request ended.
+/// message was given up because it couldn't fit beside the others that wait.
 pub(crate) async fn reserve_when_free(
     pipeline: &PipelineState,
     held: usize,

@@ -23,11 +23,13 @@ use std::mem::MaybeUninit;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::task::{Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
 use scalo::backoff::Backoff;
+use scalo::logger::log_debounced;
 use scalo::tls::{ServerTls, ServerTlsOptions};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::Instant;
@@ -37,6 +39,7 @@ use tracing::{debug, info, warn};
 use crate::config::FluentConfig;
 use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
+use crate::pipeline::reserve::REFUSAL_LOG_INTERVAL_MS;
 use crate::pipeline::{Acks, PipelineState, Reservation, growing, trim};
 use crate::server::charged::ReserveLayer;
 use crate::server::drain::Connections;
@@ -54,6 +57,8 @@ use scan::{Scan, Scanner};
 
 /// The transport label the Fluent Forward listener counts under.
 const TRANSPORT: &str = "fluent";
+
+static NOT_TAKEN_LOGGED: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // TCP per-connection handler
@@ -115,8 +120,8 @@ impl Room {
     /// for is tried again, and reserves nothing between tries, so two
     /// connections can't block each other. A message with a `chunk` gives up
     /// once the wait runs out, because its sender keeps the chunk. One without
-    /// gives up only where it couldn't fit with every request ended. `None` at
-    /// shutdown.
+    /// gives up only where it couldn't fit beside the others that wait. `None`
+    /// at shutdown.
     async fn read(
         &self,
         message: &[u8],
@@ -129,13 +134,15 @@ impl Room {
         let (mut sent_again, mut waiting) = (None, None);
         let (mut room, mut failures) = (0, 0_u32);
         loop {
-            let (read, reserved) = self
+            let (read, mut reserved) = self
                 .reserve
                 .run(|| read_message(message, tally.as_ref(), room, limit));
             let Read::Message(_, Err(Refused::NoRoom(bytes))) = &read else {
                 return Some((read, reserved));
             };
             room = room.max(*bytes);
+            // What it got so far isn't another request's.
+            reserved.keep(0);
             let sent_again = *sent_again.get_or_insert_with(|| Wire::of(message).names_chunk());
             let waiting = waiting.get_or_insert_with(|| self.reserve.waiting(message.len()));
             let gives_up = if sent_again {
@@ -317,7 +324,9 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         (Err(e @ (Refused::NoRoom(_) | Refused::TooBig(_))), _) => {
                             // One not decoded has no chunk id read yet.
                             let sent_again = Wire::of(message).names_chunk();
-                            warn!(peer = %peer_addr, error = %e, sent_again, "Fluent Forward message not taken");
+                            if log_debounced(&NOT_TAKEN_LOGGED, REFUSAL_LOG_INTERVAL_MS) {
+                                warn!(peer = %peer_addr, error = %e, sent_again, "Fluent Forward message not taken");
+                            }
                             metrics.inc_requests_error("fluent");
                             let reason = if matches!(e, Refused::TooBig(_)) {
                                 metrics.inc_body_size_rejected("fluent");

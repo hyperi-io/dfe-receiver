@@ -44,8 +44,8 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// kernel charges and the guard's figure leaves out.
 const FILE_PAGES: u64 = 32 * 1024 * 1024;
 
-/// The most often a request refused for good is logged.
-const REFUSAL_LOG_INTERVAL_MS: u64 = 1_000;
+/// The most often a request or a message refused for good is logged.
+pub(crate) const REFUSAL_LOG_INTERVAL_MS: u64 = 1_000;
 
 static REFUSAL_LOGGED: AtomicU64 = AtomicU64::new(0);
 
@@ -179,27 +179,26 @@ pub(crate) struct Waiting {
     guard: Arc<MemoryGuard>,
     bytes: u64,
     since: Instant,
-    /// The least the receiver has held since, less what is reserved and what
-    /// waits. The least, as memory freed shows for a while.
-    beside: u64,
     shown: metrics::Gauge,
 }
 
 impl Waiting {
     /// Whether the message has to be given up: it has waited [`PATIENCE`], and
-    /// the `asked` bytes it needs wouldn't fit with every request ended, beside
-    /// what connections hold and the messages that wait too. One given up is no
-    /// longer counted, so no more go than have to.
+    /// the `asked` bytes it needs couldn't fit beside the messages that wait,
+    /// whatever else is freed. One given up is no longer counted, so no more go
+    /// than have to.
     pub(crate) fn give_up(&mut self, asked: usize) -> bool {
         let mut ledger = self.ledger.lock();
-        let counted = self.guard.reserved_bytes().saturating_add(ledger.waiting);
-        let beside = self.guard.current_bytes().saturating_sub(counted);
-        self.beside = self.beside.min(beside.max(ledger.floor));
-        let least = self
-            .beside
+        let least = ledger
+            .floor
             .saturating_add(ledger.waiting)
             .saturating_add(asked as u64);
-        if self.since.elapsed() < PATIENCE || least <= ledger.ceiling {
+        // Only a request alone may pass the guard's limit.
+        let most = match self.guard.limit_bytes() {
+            limit if limit > 0 && self.guard.reserved_bytes() > 0 => limit,
+            _ => ledger.ceiling,
+        };
+        if self.since.elapsed() < PATIENCE || least <= most {
             return false;
         }
         ledger.waiting -= std::mem::take(&mut self.bytes);
@@ -272,7 +271,6 @@ impl PipelineState {
             guard: Arc::clone(&self.memory_guard),
             bytes,
             since: Instant::now(),
-            beside: u64::MAX,
             shown,
         }
     }
@@ -591,45 +589,37 @@ pub(crate) mod tests {
     }
 
     /// Messages of 100 bytes that wait are given up after a while where they
-    /// couldn't fit with every request ended, and no more of them than leaves
-    /// room for the rest. Each row: what the receiver holds as they start to
-    /// wait and later, how much of that is reserved, what each message asks
-    /// for, and which are given up.
+    /// can't fit beside each other, and no more of them than leaves room for the
+    /// rest. Each row: what the receiver holds, what another request reserves,
+    /// what each message asks for, and which are given up.
     #[tokio::test(start_paused = true)]
     async fn waiting_messages_that_cannot_fit_are_given_up() {
-        let rows: [(u64, u64, usize, usize, &[bool]); 7] = [
-            // Alone, beside what connections hold.
-            (800, 800, 0, 300, &[false]),
-            (800, 800, 0, 301, &[true]),
-            // Once the other request ends, or what was in use is freed.
-            (800, 800, 500, 800, &[false]),
-            (800, 400, 0, 700, &[false]),
-            // Beside others that wait.
-            (900, 900, 0, 200, &[false, false]),
-            (900, 900, 0, 300, &[true, false]),
-            (900, 900, 0, 301, &[true, true]),
+        let rows: [(u64, usize, usize, &[bool]); 7] = [
+            // Memory in use may be freed.
+            (900, 0, 910, &[false]),
+            (190, 0, 911, &[true]),
+            (290, 0, 810, &[false, false]),
+            (290, 0, 811, &[true, false]),
+            // Beside another request there is less.
+            (190, 1, 810, &[false]),
+            (190, 1, 811, &[true]),
+            (290, 1, 711, &[true, false]),
         ];
-        for (at_first, later, reserved, asked, want) in rows {
-            let row = format!("{asked} asked with {at_first} then {later}, {reserved} reserved");
-            let (usage, source) = Usage::of(at_first);
+        for (used, reserved, asked, want) in rows {
+            let row = format!("{asked} asked with {used} used, {reserved} reserved");
+            let (_usage, source) = Usage::of(used);
             let state = pipeline_reading(source, 1000, 0).await;
             {
                 let mut ledger = state.ledger.lock();
                 (ledger.floor, ledger.ceiling) = (90, 1100);
             }
-            let mut other = state.reservation();
-            state.memory_guard().add_bytes(reserved as u64);
-            other.lease.bytes = reserved as u64;
-            usage.set(at_first);
+            let mut other = state.buffer_lease();
+            assert!(other.resize(reserved));
 
             let mut waiting: Vec<_> = want.iter().map(|_| state.waiting(100, "gelf")).collect();
             let mut give_up =
                 || -> Vec<bool> { waiting.iter_mut().map(|one| one.give_up(asked)).collect() };
             assert_eq!(give_up(), vec![false; want.len()], "{row}: at once");
-            usage.set(later);
-            give_up();
-            // Memory taken since may go again.
-            usage.set(1000);
             tokio::time::advance(PATIENCE).await;
             assert_eq!(give_up(), want, "{row}");
             drop(waiting);
