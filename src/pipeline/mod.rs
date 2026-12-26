@@ -44,7 +44,7 @@ use tracing::{debug, error, info, trace, warn};
 pub use acks::Acks;
 pub use reserve::Reservation;
 
-use crate::buffer::rejects::DeadLetter;
+use crate::buffer::rejects::{self, DeadLetter, Keep};
 use crate::buffer::{
     InMemoryBuffer, InMemoryBufferStats, MemoryGuard, MemoryGuardConfig, MemoryPressure, Rejects,
     SinkBackend,
@@ -778,7 +778,7 @@ impl PipelineState {
             }
         };
 
-        let dlq = spawn_dlq(&config, &shutdown)?;
+        let dlq = spawn_dlq(&config)?;
         // Records a destination refuses for good go to the same DLQ.
         let rejects = Rejects::new(dlq.clone(), metrics.clone());
 
@@ -1279,45 +1279,33 @@ impl PipelineState {
         };
         // A slow destination must not hold the answer past the sender's deadline.
         let hold_ends = ticket.deadline();
-        let stopping = self.hold_over.cancelled();
-        tokio::pin!(stopping);
         let dispatched = self.dispatch(payloads, target, ingest, Some(&ticket), &mut outcome);
+        // A send cut off here may still land: the resend is a duplicate, never a loss.
         let dispatched = tokio::select! {
             biased;
-            dispatched = tokio::time::timeout_at(hold_ends, dispatched) => dispatched.ok(),
-            () = &mut stopping => {
-                outcome.retry_all(stopping_refusal());
-                return outcome;
+            dispatched = tokio::time::timeout_at(hold_ends, dispatched) => {
+                dispatched.map_err(|_| Error::Transport("delivery not confirmed within the hold".into()))
+            }
+            () = self.hold_over.cancelled() => Err(stopping_refusal()),
+        };
+        let usage = match dispatched {
+            Ok(usage) => usage,
+            Err(e) => {
+                outcome.unavailable = Some(e);
+                Usage::default()
             }
         };
-        let Some(usage) = dispatched else {
-            // A send cut off here may still land: the resend is a duplicate, never a loss.
+        if outcome.unavailable.is_some() {
             ticket.piece().report(DeliveryStatus::Errored);
-            let answered = ticket.outcome().await;
-            debug!(
-                outcome = answered.as_str(),
-                records = payloads.len(),
-                "Destinations did not answer within the hold; answering retryable"
-            );
-            outcome.retry_all(Error::Transport(format!(
-                "delivery not confirmed within the hold ({})",
-                answered.as_str()
-            )));
-            return outcome;
-        };
+        }
+        // Every piece ended with the dispatch, so this waits for nothing.
+        let answered = ticket.outcome().await;
         // A held answer is all or nothing: the sender resends the whole batch.
         if let Some(e) = outcome.unavailable.take() {
+            debug!(error = %e, records = payloads.len(), "Held batch not taken; answering retryable");
             outcome.retry_all(e);
             return outcome;
         }
-        let answered = tokio::select! {
-            biased;
-            answered = ticket.outcome() => answered,
-            () = &mut stopping => {
-                outcome.retry_all(stopping_refusal());
-                return outcome;
-            }
-        };
         if !answered.is_success() {
             debug!(
                 outcome = answered.as_str(),
@@ -1364,8 +1352,9 @@ impl PipelineState {
         if outcome.unavailable.is_none() {
             let held = std::mem::take(&mut dispatch.bus);
             let off_bus = std::mem::take(&mut dispatch.off_bus);
-            for record in self.settle_bus(held, &off_bus, &mut taken, outcome).await {
-                for (_, org, bytes) in dispatch.bus_usage.iter().filter(|(r, ..)| *r == record) {
+            let uncounted = self.settle_bus(held, &off_bus, &mut taken, outcome).await;
+            for (record, org, bytes) in &dispatch.bus_usage {
+                if uncounted.contains(record) {
                     dispatch.usage.remove(org, *bytes);
                 }
             }
@@ -1386,9 +1375,9 @@ impl PipelineState {
         off_bus: &[usize],
         taken: &mut [bool],
         outcome: &mut BatchOutcome,
-    ) -> Vec<usize> {
-        let mut untaken = Vec::new();
-        let mut dead_lettered = Vec::new();
+    ) -> BTreeSet<usize> {
+        let mut untaken = BTreeSet::new();
+        let mut dead_lettered = BTreeSet::new();
         let mut delivered = Vec::new();
         for record in held {
             match record.confirmation.confirmed().await {
@@ -1402,11 +1391,13 @@ impl PipelineState {
                         .dispose_held(&record.topic, &record.payload, &reason, record.piece)
                         .await;
                     match disposed {
-                        Ok(()) => dead_lettered.push(record.record),
+                        Ok(()) => {
+                            dead_lettered.insert(record.record);
+                        }
                         Err(e) if taken.get(record.record).copied().unwrap_or(false) => {
                             taken[record.record] = false;
                             outcome.untake(e);
-                            untaken.push(record.record);
+                            untaken.insert(record.record);
                         }
                         Err(_) => {}
                     }
@@ -1415,11 +1406,9 @@ impl PipelineState {
                 Err(_) => {}
             }
         }
-        // Held in record order, so a record refused on two topics is listed once.
-        dead_lettered.dedup();
-        dead_lettered.retain(|record| {
-            !off_bus.contains(record) && !delivered.contains(record) && !untaken.contains(record)
-        });
+        for record in off_bus.iter().chain(&delivered) {
+            dead_lettered.remove(record);
+        }
         untaken.append(&mut dead_lettered);
         untaken
     }
@@ -1777,13 +1766,19 @@ impl PipelineState {
                 routing::strip_org_id(payload.clone()).unwrap_or_else(|_| payload.clone());
             let entry = DlqEntry::new("receiver", reason, payload.to_vec());
             let Some(ticket) = dispatch.ticket else {
+                // Taken only where a backend can hold all of it.
+                let (entry, unwritable) = rejects::as_written(dlq, entry);
+                if let Some(unwritable) = unwritable {
+                    rejects::count_unwritable(&unwritable.to_string(), None);
+                    return Err(Error::Validation(reason.to_string()));
+                }
                 return dlq
                     .send(entry)
                     .await
                     .map_err(|e| Error::Config(format!("DLQ send failed: {e}")));
             };
             let piece = ticket.piece();
-            let written = crate::buffer::rejects::dead_letter_confirmed(dlq, entry)
+            let written = rejects::dead_letter_confirmed(dlq, entry, Keep::Whole)
                 .await
                 .map_err(|e| Error::Transport(format!("DLQ did not confirm the write: {e}")))?;
             match written {
@@ -2360,7 +2355,7 @@ async fn dead_letter_retired(name: &str, held: Vec<Bytes>, dlq: &Dlq) -> Vec<Byt
     while let Some(payload) = rest.next() {
         let entry =
             DlqEntry::new("receiver", RETIRED_REASON, payload.to_vec()).with_destination(name);
-        match crate::buffer::rejects::dead_letter_confirmed(dlq, entry).await {
+        match rejects::dead_letter_confirmed(dlq, entry, Keep::Start).await {
             Ok(DeadLetter::Written) => count_retired("dead_lettered", 1),
             // Counted in pipeline_dead_letters_dropped_total, and logged, as it was refused.
             Ok(DeadLetter::Unwritable) => count_retired("dropped", 1),
@@ -2415,13 +2410,15 @@ fn dlq_backends(
 ///
 /// [`Error::Config`] when the Kafka config is refused, before any client is
 /// built: the main producer shares it and would be refused next.
-fn spawn_dlq(config: &Config, shutdown: &CancellationToken) -> Result<Option<Arc<Dlq>>> {
+fn spawn_dlq(config: &Config) -> Result<Option<Arc<Dlq>>> {
     if !config.routing.dlq.enabled {
         debug!("DLQ disabled by config");
         return Ok(None);
     }
     let (dlq_config, kafka) = dlq_backends(config)?;
-    match Dlq::spawn(&dlq_config, "receiver", kafka.as_ref(), shutdown.clone()) {
+    // On a token of its own: a sink still dead-letters while it flushes at shutdown.
+    let open = CancellationToken::new();
+    match Dlq::spawn(&dlq_config, "receiver", kafka.as_ref(), open) {
         Ok(d) => {
             info!(
                 mode = ?dlq_config.mode,
@@ -2682,7 +2679,7 @@ impl Orchestrator {
         });
     }
 
-    /// Flush every sink once the listeners have stopped.
+    /// Flush every sink once the listeners have stopped, then close the DLQ.
     pub async fn shutdown(&self) -> Result<()> {
         info!("Pipeline orchestrator shutting down");
 
@@ -2710,6 +2707,13 @@ impl Orchestrator {
             error!(error = %e, "Failed to flush file sink");
         }
 
+        // Last, because every flush above can still dead-letter a record.
+        if let Some(ref dlq) = self.state.dlq
+            && let Err(e) = dlq.shutdown().await
+        {
+            error!(error = %e, "Failed to close the DLQ");
+        }
+
         info!("Pipeline orchestrator stopped");
         Ok(())
     }
@@ -2725,6 +2729,8 @@ mod tests {
     /// what is left, inside the listeners' drain.
     #[tokio::test(start_paused = true)]
     async fn a_batch_arriving_late_in_a_shutdown_gets_what_is_left_of_the_hold() {
+        let totals = CounterTotals::default();
+        let _recorder = metrics::set_default_local_recorder(&totals);
         let mut config = Config::default();
         config.kafka.brokers = vec!["192.0.2.1:9092".to_string()];
         let shutdown = CancellationToken::new();
@@ -2746,8 +2752,9 @@ mod tests {
             .await;
 
         assert!(outcome.unavailable.is_some(), "{outcome:?}");
-        let waited = arrived.elapsed();
-        assert!(waited < Duration::from_millis(1100), "held {waited:?}");
+        let waited = arrived.elapsed().as_millis();
+        assert!((90..1100).contains(&waited), "held {waited} ms");
+        assert_eq!(totals.total("transport_ack_released_total"), 1);
     }
 
     fn test_config() -> Config {
@@ -3450,6 +3457,29 @@ mod tests {
         );
     }
 
+    /// The DLQ takes records past the shutdown signal, until the sinks are
+    /// flushed.
+    #[tokio::test]
+    async fn the_dlq_closes_after_the_sinks_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        file_dlq(&mut config, dir.path());
+        let shutdown = CancellationToken::new();
+        let orchestrator =
+            Orchestrator::new(config, Arc::new(Metrics::default()), shutdown.clone())
+                .await
+                .unwrap();
+        let rejects = Rejects::new(orchestrator.state().dlq.clone(), None);
+        let record = Bytes::from_static(b"{}");
+        let dispose = || rejects.dispose("events", &record, "refused");
+
+        shutdown.cancel();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(dispose().await, rejects::Disposal::DeadLettered);
+        orchestrator.shutdown().await.unwrap();
+        assert_eq!(dispose().await, rejects::Disposal::Refused);
+    }
+
     /// A dead letter drops a sender's `_org_id`, the same as a delivered record.
     #[tokio::test]
     async fn a_dead_letter_drops_a_sender_org_id() {
@@ -3669,9 +3699,7 @@ mod tests {
         let recorder = crate::buffer::rejects::CountedKeys::default();
         let lines = crate::metrics::testing::capture_logs();
 
-        let dlq = metrics::with_local_recorder(&recorder, || {
-            spawn_dlq(&config, &CancellationToken::new())
-        });
+        let dlq = metrics::with_local_recorder(&recorder, || spawn_dlq(&config));
 
         dlq.expect("a DLQ that fails to start is not fatal");
         assert_eq!(
@@ -3725,11 +3753,10 @@ mod tests {
         assert_eq!(state.sink_confirmation, SinkConfirmation::None);
     }
 
-    /// Held, a record too large for the topic goes to a Kafka-only DLQ capped,
-    /// never dropped as too large for it. That DLQ's broker is unreachable, so
-    /// the sender is told to retry.
+    /// Held, a record too large for the topic and for a Kafka-only DLQ is
+    /// refused for good, because an answer would say all of it was taken.
     #[tokio::test]
-    async fn a_record_too_large_for_the_bus_goes_to_its_capped_dlq() {
+    async fn a_record_too_large_for_the_bus_and_its_dlq_is_refused() {
         let mut config = test_config();
         unroutable_bus(&mut config);
         config.routing.dlq = crate::config::DlqConfig {
@@ -3749,13 +3776,10 @@ mod tests {
             state.process_batch_acked(&[record], &holding(&state), None, &http()),
         )
         .await
-        .expect("answered once the DLQ write fails");
+        .expect("answered without a DLQ write");
 
-        assert_eq!(outcome.rejected, 0, "not dropped as too large for the DLQ");
-        assert!(
-            outcome.into_error().is_some_and(|e| e.is_retryable()),
-            "the sender keeps the record"
-        );
+        assert_eq!(outcome.rejected, 1, "{outcome:?}");
+        assert!(outcome.unavailable.is_none(), "{outcome:?}");
     }
 
     /// `loader.transport: kafka` is the bus with no fixed topic, so a record

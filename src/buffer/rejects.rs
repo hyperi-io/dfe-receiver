@@ -21,8 +21,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use scalo::dlq::{Dlq, DlqEntry, DlqError};
-use scalo::transport::{DeliveryStatus, PieceFinalizer};
+use scalo::dlq::{DEFAULT_MAX_PAYLOAD_BYTES, Dlq, DlqEntry, DlqError};
+use scalo::transport::{DeadLetterReason, DeliveryStatus, PieceFinalizer};
 use tracing::{error, warn};
 
 use crate::error::{Error, Result};
@@ -93,12 +93,34 @@ pub(crate) enum DeadLetter {
     Unwritable,
 }
 
+/// How much of a dead letter has to be written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Keep {
+    /// All of it, because its sender is told it was taken.
+    Whole,
+    /// Its start where no backend holds all of it, because its sender was
+    /// answered and nobody else has the record.
+    Start,
+}
+
+/// `entry` as the DLQ writes it, and why that is not all of it.
+pub(crate) fn as_written(dlq: &Dlq, entry: DlqEntry) -> (DlqEntry, Option<DeadLetterReason>) {
+    let bytes = entry.payload.len();
+    let entry = dlq.cap(entry);
+    let limit = entry.payload.len();
+    let reason = if limit < bytes {
+        Some(DeadLetterReason::TooLarge { bytes, limit })
+    } else {
+        dlq.refusal(&entry)
+    };
+    (entry, reason)
+}
+
 /// Write `entry` and wait until the DLQ reports whether it holds it.
 ///
 /// The answer is about this entry alone: another writer's refusal never
-/// reaches it. The size check reads the entry as the DLQ writes it, payload
-/// capped, and an entry every backend still refuses is never written, since
-/// each retry would be refused the same.
+/// reaches it. An entry every backend refuses for its size is never written,
+/// since each retry would be refused the same.
 ///
 /// # Errors
 ///
@@ -106,25 +128,38 @@ pub(crate) enum DeadLetter {
 pub(crate) async fn dead_letter_confirmed(
     dlq: &Dlq,
     entry: DlqEntry,
+    keep: Keep,
 ) -> std::result::Result<DeadLetter, DlqError> {
-    let entry = dlq.cap(entry);
-    if let Some(refusal) = dlq.refusal(&entry) {
-        metrics::counter!("pipeline_dead_letters_dropped_total", "reason" => refusal.as_str())
-            .increment(1);
-        if scalo::logger::log_sampled(&UNWRITABLE, 100) {
-            let total = UNWRITABLE.load(Ordering::Relaxed);
-            error!(
-                error = %refusal,
-                destination = entry.destination.as_deref().unwrap_or(""),
-                total,
-                "No DLQ backend can hold this dead letter; dropped it (logged 1 in 100)"
-            );
-        }
-        return Ok(DeadLetter::Unwritable);
+    let (mut entry, mut unwritable) = as_written(dlq, entry);
+    if unwritable.is_some() && keep == Keep::Start {
+        entry = entry.truncate_to(DEFAULT_MAX_PAYLOAD_BYTES);
+        unwritable = dlq.refusal(&entry);
     }
-    dlq.write_confirmed(vec![entry])
-        .await
-        .map(|()| DeadLetter::Written)
+    let destination = entry.destination.clone();
+    let error = match unwritable {
+        Some(reason) => reason.to_string(),
+        None => match dlq.write_confirmed(vec![entry]).await {
+            Ok(()) => return Ok(DeadLetter::Written),
+            Err(refused @ DlqError::Refused(_)) => refused.to_string(),
+            Err(e) => return Err(e),
+        },
+    };
+    count_unwritable(&error, destination.as_deref());
+    Ok(DeadLetter::Unwritable)
+}
+
+/// Count and log a dead letter every backend refuses for its size.
+pub(crate) fn count_unwritable(error: &str, destination: Option<&str>) {
+    metrics::counter!("pipeline_dead_letters_dropped_total", "reason" => "too_large").increment(1);
+    if scalo::logger::log_sampled(&UNWRITABLE, 100) {
+        let total = UNWRITABLE.load(Ordering::Relaxed);
+        error!(
+            error,
+            destination = destination.unwrap_or(""),
+            total,
+            "No DLQ backend can hold this dead letter; dropped it (logged 1 in 100)"
+        );
+    }
 }
 
 /// Log a DLQ write that was not confirmed, the first and then 1 in 100.
@@ -165,14 +200,16 @@ impl Rejects {
     /// offer again.
     pub async fn dispose(&self, topic: &str, payload: &Bytes, reason: &str) -> Disposal {
         let disposal = match &self.dlq {
-            Some(dlq) => match dead_letter_confirmed(dlq, entry(topic, payload, reason)).await {
-                Ok(DeadLetter::Written) => Disposal::DeadLettered,
-                Ok(DeadLetter::Unwritable) => Disposal::Dropped,
-                Err(e) => {
-                    log_dlq_refusal(&e, topic);
-                    Disposal::Refused
+            Some(dlq) => {
+                match dead_letter_confirmed(dlq, entry(topic, payload, reason), Keep::Start).await {
+                    Ok(DeadLetter::Written) => Disposal::DeadLettered,
+                    Ok(DeadLetter::Unwritable) => Disposal::Dropped,
+                    Err(e) => {
+                        log_dlq_refusal(&e, topic);
+                        Disposal::Refused
+                    }
                 }
-            },
+            }
             None => Disposal::Dropped,
         };
         self.count(disposal, topic, payload, reason);
@@ -182,7 +219,7 @@ impl Rejects {
     /// Settle a refused record of a held request.
     ///
     /// With a DLQ the piece reports `Rejected` once the DLQ confirmed the
-    /// write; a write it refused leaves the piece unreported, which counts as
+    /// whole record written; a write it refused leaves the piece unreported, which counts as
     /// `Errored`, so the sender resends. With no DLQ, or one none of whose
     /// backends can hold the entry, the refusal is the sender's to hear: the
     /// piece reports `Dropped` and the error names the record as refused for
@@ -204,7 +241,7 @@ impl Rejects {
             self.count(Disposal::Dropped, topic, payload, reason);
             return Err(Error::Rejected(reason.to_string()));
         };
-        match dead_letter_confirmed(dlq, entry(topic, payload, reason)).await {
+        match dead_letter_confirmed(dlq, entry(topic, payload, reason), Keep::Whole).await {
             Ok(DeadLetter::Written) => {
                 piece.report(DeliveryStatus::Rejected);
                 self.count(Disposal::DeadLettered, topic, payload, reason);
@@ -516,51 +553,56 @@ mod tests {
         );
     }
 
-    /// Answered at enqueue, the same record leaves the queue dropped rather
-    /// than waiting at its head for a write that can never land.
+    /// Where no backend holds a record whole, the start of one already answered
+    /// is written, and one whose sender still has it is not written in part.
     #[test]
-    fn a_queued_dead_letter_no_backend_can_hold_is_dropped() {
-        let recorder = CountedKeys::default();
-        let disposal = counted(&recorder, async {
-            Rejects::new(Some(test_dlq::kafka_only_dlq(false)), None)
-                .dispose("events", &test_dlq::oversize_record(), "too large")
+    fn only_an_answered_record_is_dead_lettered_in_part() {
+        for (keep, capped, unwritable) in [
+            (Keep::Start, true, false),
+            (Keep::Start, false, false),
+            (Keep::Whole, true, true),
+            (Keep::Whole, false, true),
+        ] {
+            let recorder = CountedKeys::default();
+            let result = counted(&recorder, async {
+                let dlq = test_dlq::kafka_only_dlq(capped);
+                let record = test_dlq::oversize_record().to_vec();
+                let entry = DlqEntry::new("receiver", "too large", record);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    dead_letter_confirmed(&dlq, entry, keep),
+                )
                 .await
-        });
-
-        assert_eq!(disposal, Disposal::Dropped);
-        assert_eq!(
-            recorder.get("pipeline_dead_letters_dropped_total{reason=too_large}"),
-            1
-        );
+            });
+            assert_eq!(
+                matches!(result, Ok(Ok(DeadLetter::Unwritable))),
+                unwritable,
+                "{keep:?}, capped {capped}: {result:?}"
+            );
+            assert_eq!(
+                recorder.get("pipeline_dead_letters_dropped_total{reason=too_large}"),
+                u64::from(unwritable),
+                "{keep:?}, capped {capped}"
+            );
+        }
     }
 
-    /// A record over the Kafka ceiling whole but under it once the DLQ caps
-    /// its payload goes to the write, never dropped as unwritable.
-    #[test]
-    fn a_dead_letter_that_fits_once_capped_is_written_not_dropped() {
-        let recorder = CountedKeys::default();
-        let result = counted(&recorder, async {
-            let dlq = test_dlq::kafka_only_dlq(true);
-            let entry = DlqEntry::new(
-                "receiver",
-                "too large",
-                test_dlq::oversize_record().to_vec(),
-            );
-            tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                dead_letter_confirmed(&dlq, entry),
-            )
+    /// The file backend holds a record of any size whole.
+    #[tokio::test]
+    async fn a_large_record_lands_whole_in_the_file_dlq() {
+        let dir = tempfile::tempdir().unwrap();
+        let rejects = Rejects::new(Some(file_dlq(dir.path())), None);
+        let text = "x".repeat(2 * DEFAULT_MAX_PAYLOAD_BYTES);
+        let payload = Bytes::from(serde_json::json!({ "m": text }).to_string());
+        let tickets = Tickets::new("test", 1 << 20);
+        let ticket = held_ticket(&tickets);
+        rejects
+            .dispose_held("events", &payload, "too large", ticket.piece())
             .await
-        });
-
-        assert!(
-            !matches!(result, Ok(Ok(DeadLetter::Unwritable))),
-            "got {result:?}"
-        );
-        assert_eq!(
-            recorder.get("pipeline_dead_letters_dropped_total{reason=too_large}"),
-            0
-        );
+            .unwrap();
+        let written = std::fs::read_to_string(dir.path().join("receiver/dlq.ndjson")).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(written.trim_end()).unwrap();
+        assert_eq!(entry["_json"]["m"], text);
     }
 
     /// A write the DLQ does not confirm is reported, not counted as taken.

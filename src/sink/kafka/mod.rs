@@ -66,9 +66,9 @@ enum Settling {
 type Settlement = Box<Settling>;
 
 /// How long the shutdown flush gives librdkafka to drain. The process exits
-/// 35 s after its signal, and the pre-stop delay (5 s on Kubernetes) and the
-/// listeners' drain (3 s) come first.
-const FLUSH_TIMEOUT: Duration = Duration::from_secs(25);
+/// 35 s after its signal. The pre-stop delay (5 s on Kubernetes) and the
+/// listeners' drain (3 s) come first, and closing the DLQ (5 s) after.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Sampled counter for failures to build the one-record producer.
 static NO_ALONE_PRODUCER: AtomicU64 = AtomicU64::new(0);

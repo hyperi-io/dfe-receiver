@@ -903,8 +903,8 @@ async fn a_record_refused_for_good_counts_no_usage() {
 }
 
 /// A record answered at enqueue that the broker refuses on its delivery report
-/// is dead-lettered: its sender holds no copy. One the DLQ refuses is kept, and
-/// new records are refused until the DLQ takes it.
+/// is dead-lettered: its sender holds no copy. One the DLQ refuses is kept until
+/// the DLQ takes it, and other records are still delivered.
 #[tokio::test]
 async fn a_record_refused_after_its_answer_is_dead_lettered() {
     use dfe_receiver::config::SharedConfig;
@@ -941,24 +941,31 @@ async fn a_record_refused_after_its_answer_is_dead_lettered() {
     std::fs::write(&service_dir, b"not a directory").expect("block the DLQ");
     let sink = make_sink(&kf).with_rejects(rejects);
     let record = Bytes::from_static(br#"{"n":2}"#);
-    sink.send(REFUSED_AT_DELIVERY, record.clone())
+    sink.send(REFUSED_AT_DELIVERY, record)
         .await
         .expect("queued");
+    assert!(sink.flush().await.is_err(), "the DLQ holds no copy");
+    assert_eq!(sink.outstanding(), 1, "the refused record was let go");
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let refused = loop {
-        let sent = sink.send(REFUSED_AT_DELIVERY, record.clone()).await;
-        if sent.is_err() || tokio::time::Instant::now() >= deadline {
-            break sent;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    };
+    let topic = test_topic("beside");
+    create_topic(&kf, &topic, &[]).await;
+    sink.send(&topic, Bytes::from_static(br#"{"n":3}"#))
+        .await
+        .expect("queued");
+    let wait = Duration::from_secs(30);
     assert!(
-        refused.is_err_and(|e| e.is_retryable()),
-        "records were still taken while the DLQ refused"
+        crate::common::eventually(wait, || sink.outstanding() == 1).await,
+        "a record behind the refused one was not delivered"
     );
-    assert!(sink.outstanding() > 0, "the refused record was let go");
-    assert!(sink.is_healthy(), "a record's refusal marked the sink down");
+
+    std::fs::remove_file(&service_dir).expect("unblock the DLQ");
+    // The writer never makes a missing directory again: its volume may be unmounted.
+    std::fs::create_dir(&service_dir).expect("restore the DLQ directory");
+    assert!(
+        crate::common::eventually(wait, || sink.outstanding() == 0).await,
+        "the DLQ came back and the record is still waiting"
+    );
+    assert_eq!(dead_letters(refusing.path()), 1);
 }
 
 /// A flush that times out with messages in flight must return `Err`.
@@ -974,9 +981,9 @@ async fn a_record_refused_after_its_answer_is_dead_lettered() {
 /// unroutable address leaves messages in flight -- and this rule has to hold
 /// in the configuration where container tests skip.
 ///
-/// Takes ~30s: `KafkaSink::flush` hardcodes a 30-second librdkafka flush
-/// timeout, and the profile's `message.timeout.ms` is longer than that, so
-/// the records are still queued when the flush gives up.
+/// Takes as long as `KafkaSink::flush` waits: the profile's
+/// `message.timeout.ms` is longer than that, so the records are still queued
+/// when the flush gives up.
 #[tokio::test]
 async fn test_kafka_sink_flush_timeout_is_an_error_not_a_clean_shutdown() {
     use dfe_receiver::config::KafkaConfig;

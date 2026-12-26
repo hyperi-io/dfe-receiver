@@ -2605,8 +2605,13 @@ impl DlqConfig {
         };
 
         let kafka_defaults = KafkaDlqConfig::default();
+        let defaults = scalo::dlq::DlqConfig::default();
         scalo::dlq::DlqConfig {
             enabled: self.enabled,
+            // The file backend holds what Kafka refuses for its size, so nothing is cut for it.
+            max_payload_bytes: defaults
+                .max_payload_bytes
+                .filter(|_| !self.file_enabled || mode == DlqMode::KafkaOnly),
             mode,
             file: FileDlqConfig {
                 enabled: self.file_enabled,
@@ -2627,7 +2632,7 @@ impl DlqConfig {
                     .unwrap_or(kafka_defaults.send_timeout_ms),
                 ..kafka_defaults
             },
-            ..scalo::dlq::DlqConfig::default()
+            ..defaults
         }
     }
 }
