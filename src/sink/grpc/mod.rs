@@ -22,7 +22,7 @@ use scalo::transport::{TransportBase, TransportSender};
 use tracing::{debug, error, info, warn};
 
 use crate::error::{Error, Result};
-use crate::sink::{FailureLatch, SINK_RETRY_AFTER, Sink};
+use crate::sink::{FailureLatch, SINK_RETRY_AFTER, Sink, one_at_a_time};
 
 #[cfg(test)]
 pub(crate) mod test_destination;
@@ -255,16 +255,7 @@ impl Sink for GrpcSink {
                 Err(e) => return vec![Err(e)],
             }
         }
-        let mut answers = Vec::with_capacity(payloads.len());
-        for payload in payloads {
-            let answer = self.send(topic, payload.clone()).await;
-            let stops = answer.is_err();
-            answers.push(answer);
-            if stops {
-                break;
-            }
-        }
-        answers
+        one_at_a_time(self, topic, payloads).await
     }
 
     /// A record over the transport's message size limit, measured as the

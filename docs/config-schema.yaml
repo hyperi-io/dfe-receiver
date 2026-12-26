@@ -1886,8 +1886,8 @@ $defs:
       udp_queue_size:
         description: |-
           Most bytes of UDP datagrams read and not yet through the pipeline, per
-          UDP listener, on top of the pod's other memory. A read that finds the
-          queue full counts as dropped, reason `queue_full`. Must not be 0.
+          UDP listener, on top of the pod's other memory. A read that doesn't fit
+          counts as dropped, reason `queue_full`. Must not be 0.
         type: integer
         format: uint
         minimum: 0
@@ -2724,7 +2724,8 @@ $defs:
       file_max_bytes:
         description: |-
           Rotate the DLQ file before a write that would take it past this many
-          bytes. It rotates each day as well. 0 = by day alone.
+          bytes. It rotates each day as well, and keeps no more of one record
+          than three quarters of this. 0 = by day alone, each record whole.
         type: integer
         format: uint64
         minimum: 0
@@ -2732,7 +2733,7 @@ $defs:
       file_max_files:
         description: |-
           Rotated DLQ files kept, the oldest deleted first. With
-          `file_max_bytes` this bounds the disk the file DLQ takes: 960 MiB by
+          `file_max_bytes` this bounds the disk the file DLQ keeps: 960 MiB by
           default, inside the 1 GiB volume the chart mounts. 0 = no limit but
           the 30 days every rotated file has.
         type: integer

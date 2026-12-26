@@ -17,6 +17,7 @@ use bytes::Bytes;
 use serde_json::json;
 
 use crate::error::{Error, Result, brief};
+use crate::server::rows::exact;
 use crate::server::time_text::{self, Fraction};
 
 use super::pb::event;
@@ -37,8 +38,7 @@ pub fn event_wrapper_to_json(wrapper: &event::EventWrapper) -> Result<Bytes> {
     let json_bytes =
         serde_json::to_vec(&json_value).map_err(|e| Error::Validation(e.to_string()))?;
 
-    // Held at its own size, where the buffer it grew in is up to twice that.
-    Ok(Bytes::from(json_bytes.into_boxed_slice()))
+    Ok(exact(json_bytes))
 }
 
 /// Convert a Log event to JSON.

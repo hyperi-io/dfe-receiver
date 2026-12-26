@@ -15,7 +15,7 @@
 //!
 //! The reads run on their own task, so a slow pipeline does not leave
 //! datagrams to overflow the kernel buffer. They pass over in a queue bounded
-//! by `syslog.udp_queue_size`, and a read that finds it full is counted as dropped.
+//! by `syslog.udp_queue_size`, and a read that doesn't fit counts as dropped.
 
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;

@@ -7,7 +7,7 @@ How dfe-receiver's tests split into tiers, and the containers a run shares.
 | core | locally, every push and PR | `cargo nextest run` |
 | full | nightly (`schedule` in `.github/workflows/ci.yml`) and before every release (`test.full.required_for_release: true`) | `hyperi-ci check --tier full`, or `cargo nextest run --run-ignored all` |
 
-Core is everything nextest runs by default: the unit tests in `src/`, the smoke and orchestrator tests, and `tests/integration/`, the Kafka, OpenBao, TLS and peer-tool tests included. Full adds the `#[ignore]` tests in `tests/e2e/kafka.rs`, which drive a whole HTTP to Kafka pipeline against the broker `kafka_backend` picks.
+Core is everything nextest runs by default: the unit tests in `src/`, the smoke and orchestrator tests, and `tests/integration/`, the Kafka, OpenBao, ClickHouse, TLS and peer-tool tests included. Full adds the `#[ignore]` tests in `tests/e2e/kafka.rs`, which drive a whole HTTP to Kafka pipeline against the broker `kafka_backend` picks.
 
 A test that needs Docker skips without a daemon on a developer's machine and fails with `CI` set, so CI never passes a test it did not run.
 

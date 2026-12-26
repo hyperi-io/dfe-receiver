@@ -23,18 +23,17 @@ use scalo::tls::ServerTlsOptions;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::config::LumberjackConfig;
 use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::reserve::{Growth, SMALL};
 use crate::pipeline::{Acks, PipelineState, Reservation, growing, trim};
-use crate::server::drain::Connections;
-use crate::server::frame_clock::{Clocked, Quiet, keep_alive};
+use crate::server::frame_clock::{Clocked, Quiet};
 use crate::server::http::Accept;
 use crate::server::listen::{Sampled, listen};
-use crate::server::tls::handshake;
+use crate::server::raw_tcp::{RawTcp, Serve};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
 use codec::{CompressedFrames, Frame, encode_ack, read_frame_held};
@@ -45,7 +44,9 @@ const TRANSPORT: &str = "lumberjack";
 static NOT_TAKEN: Sampled = Sampled::new();
 static ACK_FAILED: Sampled = Sampled::new();
 static NO_ROOM: Sampled = Sampled::new();
+static READ_FAILED: Sampled = Sampled::new();
 static BAD_FRAME: Sampled = Sampled::new();
+static BAD_BLOCK: Sampled = Sampled::new();
 
 // ---------------------------------------------------------------------------
 // Per-connection handler
@@ -179,17 +180,11 @@ impl Intake<'_> {
             )
             .await
             .resend_unread();
-        for _ in 0..outcome.accepted {
-            self.metrics.inc_requests_success("lumberjack");
-        }
-        for _ in 0..outcome.rejected {
-            self.metrics.inc_requests_error("lumberjack");
-        }
-        self.metrics.add_records_dropped(
-            "lumberjack",
-            DropReason::Rejected,
-            outcome.rejected as u64,
-        );
+        let (accepted, rejected) = (outcome.accepted as u64, outcome.rejected as u64);
+        self.metrics.add_requests_success(TRANSPORT, accepted);
+        self.metrics.add_requests_error(TRANSPORT, rejected);
+        self.metrics
+            .add_records_dropped(TRANSPORT, DropReason::Rejected, rejected);
         let taken = outcome
             .settled()
             .checked_sub(1)
@@ -200,11 +195,9 @@ impl Intake<'_> {
         let Some(e) = outcome.unavailable else {
             return ack(writer, taken, self.peer_addr).await;
         };
-        NOT_TAKEN.warn(
-            self.peer_addr,
-            format_args!("{e} ({events} events)"),
-            "Lumberjack window not taken",
-        );
+        if let Some(total) = NOT_TAKEN.due() {
+            warn!(peer = %self.peer_addr, error = %e, events, total, "Lumberjack window not taken (1 in 100)");
+        }
         self.metrics.inc_requests_error("lumberjack");
         self.metrics.record_backpressure();
         ack_and_close(writer, taken, self.peer_addr).await;
@@ -220,7 +213,9 @@ async fn ack<W: AsyncWrite + Unpin>(writer: &mut W, sequence: u32, peer_addr: So
     match writer.write_all(&encode_ack(sequence)).await {
         Ok(()) => true,
         Err(e) => {
-            ACK_FAILED.warn(peer_addr, e, "Failed to send ACK");
+            if let Some(total) = ACK_FAILED.due() {
+                warn!(peer = %peer_addr, error = %e, total, "Failed to send a Lumberjack ACK (1 in 100)");
+            }
             false
         }
     }
@@ -322,17 +317,26 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         break;
                     }
                     Err(crate::error::Error::Io(e)) if e.kind() == std::io::ErrorKind::OutOfMemory => {
-                        NO_ROOM.warn(peer_addr, e, "Lumberjack frame does not fit the memory limit, closing connection");
+                        if let Some(total) = NO_ROOM.due() {
+                            warn!(peer = %peer_addr, error = %e, total, "Lumberjack frame does not fit the memory limit, closing connection (1 in 100)");
+                        }
                         intake.metrics.record_backpressure();
                         // Acknowledged first, so the client's resend starts past them.
                         intake.settle(&mut window, &mut held, 0, &mut reader).await;
                         break;
                     }
-                    Err(e) => {
-                        BAD_FRAME.warn(peer_addr, &e, "Lumberjack frame not read, closing connection");
-                        if matches!(e, Error::Validation(_)) {
-                            intake.metrics.inc_parse_failure(TRANSPORT);
+                    Err(Error::Io(e)) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
+                        if let Some(total) = READ_FAILED.due() {
+                            warn!(peer = %peer_addr, error = %e, total, "Lumberjack read error (1 in 100)");
                         }
+                        break;
+                    }
+                    // Unreadable, or cut off by the end of the stream.
+                    Err(e) => {
+                        if let Some(total) = BAD_FRAME.due() {
+                            warn!(peer = %peer_addr, error = %e, total, "Lumberjack frame not read, closing connection (1 in 100)");
+                        }
+                        intake.metrics.inc_parse_failure(TRANSPORT);
                         break;
                     }
                 }
@@ -377,18 +381,13 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             !intake.reserve(&mut held, data.len() + window.held)
                                 || window.held >= MAX_HELD_BYTES
                         }
-                        Ok(Frame::Compressed { .. }) => {
-                            BAD_FRAME.warn(
-                                peer_addr,
-                                "nested compression",
-                                "Lumberjack compressed frame rejected",
-                            );
-                            intake.metrics.inc_parse_failure(TRANSPORT);
-                            break;
-                        }
+                        // `CompressedFrames` reads one inside another as an error.
+                        Ok(Frame::Compressed { .. }) => return,
                         // The events before the bad frame were sent whole, so they are settled first.
                         Err(e) => {
-                            BAD_FRAME.warn(peer_addr, e, "Failed to decompress Lumberjack frame");
+                            if let Some(total) = BAD_BLOCK.due() {
+                                warn!(peer = %peer_addr, error = %e, total, "Lumberjack compressed frame not read, closing connection (1 in 100)");
+                            }
                             intake.metrics.inc_parse_failure(TRANSPORT);
                             let _ = intake
                                 .settle(&mut window, &mut held, data.len(), &mut reader)
@@ -472,98 +471,66 @@ impl ProtocolHandler for LumberjackHandler {
         let listener = listen(addr)
             .map_err(|e| Error::Server(format!("failed to bind Lumberjack listener: {e}")))?;
 
-        // A Lumberjack frame carries no credential, so the IP filter and the
-        // TLS handshake are the whole admission surface on this port.
-        let accept = Accept::new(
-            &self.pipeline.config().server,
-            self.metrics.clone(),
-            TRANSPORT,
-        );
-        let connections = self.pipeline.config().server.connections;
-        let patience = Duration::from_millis(connections.frame_timeout_ms);
+        let server = self.pipeline.config().server;
         let acks = self
             .pipeline
             .acks("lumberjack", self.config.acknowledgements, None);
 
-        let tls = super::tls::load_server_tls(
-            &self.config.tls,
-            &self.pipeline.config().server.connections,
-            ServerTlsOptions::default(),
-        )
-        .await?;
+        let options = ServerTlsOptions::default();
+        let tls =
+            super::tls::load_server_tls(&self.config.tls, &server.connections, options).await?;
         info!(addr = %addr, tls = tls.is_some(), "Lumberjack server listening");
 
         // Published once TLS is ready, so a failed TLS setup never reads as serving.
         let _serving = self.bound.publish(&listener.local_addr());
 
-        let connections = Connections::default();
         let quiet = Quiet::new(self.config.idle_timeout_ms, self.config.tcp_keepalive_secs);
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => {
-                    info!("Lumberjack server stopping");
-                    break;
-                }
-                result = listener.accept() => {
-                    let (stream, peer_addr) = match result {
-                        Ok(conn) => conn,
-                        Err(e) => {
-                            accept.failed(&e).await;
-                            continue;
-                        }
-                    };
-
-                    // Reject before the TLS handshake and before any frame is read.
-                    let Some(open) = accept.admit(peer_addr) else {
-                        drop(stream);
-                        continue;
-                    };
-                    if let Some(idle) = quiet.keepalive
-                        && let Err(e) = keep_alive(&stream, idle)
-                    {
-                        debug!(peer = %peer_addr, error = %e, "keepalive not set");
-                    }
-
-                    let pipeline = self.pipeline.clone();
-                    let metrics = self.metrics.clone();
-                    let acks = acks.clone();
-                    let conn_shutdown = shutdown.clone();
-                    let accept = accept.clone();
-
-                    if let Some(ref tls) = tls {
-                        let tls = tls.clone();
-                        let stopping = shutdown.clone();
-                        connections.spawn(async move {
-                            let _open = open;
-                            if !accept.first_byte(&stream, &stopping).await {
-                                return;
-                            }
-                            let secured = handshake(&tls, stream, peer_addr, &metrics);
-                            let Some(Some(tls_stream)) = stopping.run_until_cancelled(secured).await else {
-                                return;
-                            };
-                            let intake = Intake { pipeline: &pipeline, metrics: &metrics, acks: &acks, peer_addr, patience };
-                            handle_connection(accept.clock(BufReader::new(tls_stream)).closing_idle(quiet.idle), intake, conn_shutdown).await;
-                        });
-                    } else {
-                        let stopping = shutdown.clone();
-                        connections.spawn(async move {
-                            let _open = open;
-                            if !accept.first_byte(&stream, &stopping).await {
-                                return;
-                            }
-                            let intake = Intake { pipeline: &pipeline, metrics: &metrics, acks: &acks, peer_addr, patience };
-                            handle_connection(accept.clock(BufReader::new(stream)).closing_idle(quiet.idle), intake, conn_shutdown).await;
-                        });
-                    }
-                }
-            }
-        }
-
-        drop(listener);
-        connections.drain(TRANSPORT).await;
+        let connection = Connection {
+            pipeline: self.pipeline.clone(),
+            acks,
+            patience: Duration::from_millis(server.connections.frame_timeout_ms),
+            idle: quiet.idle,
+        };
+        let listening = RawTcp {
+            name: "Lumberjack server".into(),
+            // A Lumberjack frame carries no credential, so the IP filter and the
+            // TLS handshake are the whole admission surface on this port.
+            accept: Accept::new(&server, self.metrics.clone(), TRANSPORT),
+            tls,
+            keepalive: quiet.keepalive,
+        };
+        listening.run(listener, connection, shutdown).await;
         info!("Lumberjack server stopped");
         Ok(())
+    }
+}
+
+/// What each connection reads with.
+#[derive(Clone)]
+struct Connection {
+    pipeline: Arc<PipelineState>,
+    acks: Acks,
+    patience: Duration,
+    idle: Option<Duration>,
+}
+
+impl Serve for Connection {
+    async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        self,
+        stream: S,
+        peer: SocketAddr,
+        accept: Accept,
+        shutdown: CancellationToken,
+    ) {
+        let reader = accept.clock(BufReader::new(stream)).closing_idle(self.idle);
+        let intake = Intake {
+            pipeline: &self.pipeline,
+            metrics: &accept.metrics,
+            acks: &self.acks,
+            peer_addr: peer,
+            patience: self.patience,
+        };
+        handle_connection(reader, intake, shutdown).await;
     }
 }
 
@@ -596,13 +563,58 @@ mod tests {
         frame
     }
 
+    /// `frames` in one compressed frame.
+    fn compressed_frame(frames: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(frames).unwrap();
+        let block = encoder.finish().unwrap();
+        let mut frame = vec![codec::PROTOCOL_VERSION, codec::FRAME_COMPRESSED];
+        frame.extend_from_slice(&u32::try_from(block.len()).unwrap().to_be_bytes());
+        frame.extend_from_slice(&block);
+        frame
+    }
+
+    /// An event behind a frame that can't be read is never acknowledged, so its
+    /// sender keeps it.
+    #[tokio::test]
+    async fn no_event_behind_an_unreadable_frame_is_acknowledged() {
+        let pipeline = crate::pipeline::reserve::tests::pipeline(64 << 20, 0).await;
+        let intake = Intake {
+            pipeline: &pipeline,
+            metrics: &Metrics::default(),
+            acks: &Acks::at_enqueue(),
+            peer_addr: "127.0.0.1:5044".parse().unwrap(),
+            patience: Duration::from_secs(30),
+        };
+        let inner = [
+            data_frame(1, 8),
+            compressed_frame(&data_frame(2, 8)),
+            data_frame(3, 8),
+        ]
+        .concat();
+        let sent = [compressed_frame(&inner), data_frame(4, 8)].concat();
+        let (mut client, server) = tokio::io::duplex(1 << 16);
+        client.write_all(&sent).await.unwrap();
+        client.shutdown().await.unwrap();
+        let clocked = Clocked::new(
+            BufReader::new(server),
+            Duration::from_secs(30),
+            Arc::default(),
+            TRANSPORT,
+        );
+        handle_connection(clocked, intake, CancellationToken::new()).await;
+        let mut acks = Vec::new();
+        client.read_to_end(&mut acks).await.unwrap();
+        assert_eq!(acks, encode_ack(1));
+    }
+
     /// A window bigger than [`MAX_HELD_BYTES`] is settled and ACKed in parts,
     /// plain or inside one compressed frame, so a client cannot make a
     /// connection hold more than that unsettled.
     #[tokio::test]
     async fn a_window_past_the_held_byte_limit_is_acked_in_parts() {
-        use std::io::Write as _;
-
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         use crate::config::{Config, SharedConfig};
@@ -622,14 +634,7 @@ mod tests {
             window.extend_from_slice(&4_u32.to_be_bytes());
             let events: Vec<u8> = (1..=4).flat_map(|seq| data_frame(seq, EVENT)).collect();
             let sent = if compressed {
-                let mut encoder =
-                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-                encoder.write_all(&events).unwrap();
-                let block = encoder.finish().unwrap();
-                let mut frame = vec![codec::PROTOCOL_VERSION, codec::FRAME_COMPRESSED];
-                frame.extend_from_slice(&u32::try_from(block.len()).unwrap().to_be_bytes());
-                frame.extend_from_slice(&block);
-                [window, frame].concat()
+                [window, compressed_frame(&events)].concat()
             } else {
                 [window, events].concat()
             };
@@ -677,7 +682,9 @@ mod tests {
         let totals = crate::metrics::testing::CounterTotals::default();
         let _recorder = metrics::set_default_local_recorder(&totals);
         let pipeline = crate::pipeline::reserve::tests::pipeline(64 << 20, 0).await;
-        for (counted, sent) in [&b"2?"[..], b"2C\0\0\0\x04text"].iter().enumerate() {
+        let cut = &data_frame(1, 8)[..12];
+        let frames = [&b"2?"[..], b"2C\0\0\0\x04text", cut];
+        for (counted, sent) in frames.iter().enumerate() {
             let intake = Intake {
                 pipeline: &pipeline,
                 metrics: &Metrics::default(),
@@ -687,6 +694,7 @@ mod tests {
             };
             let (mut client, server) = tokio::io::duplex(1 << 16);
             client.write_all(sent).await.unwrap();
+            client.shutdown().await.unwrap();
             let clocked = Clocked::new(
                 BufReader::new(server),
                 Duration::from_secs(30),

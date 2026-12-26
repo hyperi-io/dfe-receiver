@@ -702,11 +702,12 @@ fn metric_points<'a>(
     mode: OtlpMode,
 ) -> Box<dyn Iterator<Item = PointRecord<'a>> + 'a> {
     match data {
-        pb::metrics::v1::metric::Data::Gauge(g) => {
-            Box::new(convert_gauge_points(metric_name, &g.data_points, mode).map(PointRecord::from))
-        }
+        pb::metrics::v1::metric::Data::Gauge(g) => Box::new(
+            convert_number_points(metric_name, "gauge", &g.data_points, mode)
+                .map(PointRecord::from),
+        ),
         pb::metrics::v1::metric::Data::Sum(s) => Box::new(
-            convert_sum_points(metric_name, &s.data_points, mode).map(move |record| {
+            convert_number_points(metric_name, "sum", &s.data_points, mode).map(move |record| {
                 let monotonic = Some(s.is_monotonic);
                 with_aggregation(record, s.aggregation_temporality, monotonic, mode).into()
             }),
@@ -723,9 +724,10 @@ fn metric_points<'a>(
     }
 }
 
-/// Convert gauge data points.
-fn convert_gauge_points(
+/// Convert the data points of a gauge or a sum, as `metric_type` says.
+fn convert_number_points(
     metric_name: &str,
+    metric_type: &'static str,
     data_points: &[pb::metrics::v1::NumberDataPoint],
     mode: OtlpMode,
 ) -> impl Iterator<Item = serde_json::Value> {
@@ -739,45 +741,13 @@ fn convert_gauge_points(
                 "MetricName": metric_name,
                 "Value": value,
                 "Attributes": attrs,
-                "_otel_metric_type": "gauge",
+                "_otel_metric_type": metric_type,
             }),
             OtlpMode::Generic => serde_json::json!({
                 "_signal": "metric",
                 "_timestamp": nanos_to_rfc3339(dp.time_unix_nano),
                 "metric_name": metric_name,
-                "metric_type": "gauge",
-                "value": value,
-                "attributes": attrs,
-            }),
-        };
-        let record = with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode);
-        with_exemplars(record, &dp.exemplars, mode)
-    })
-}
-
-/// Convert sum data points.
-fn convert_sum_points(
-    metric_name: &str,
-    data_points: &[pb::metrics::v1::NumberDataPoint],
-    mode: OtlpMode,
-) -> impl Iterator<Item = serde_json::Value> {
-    data_points.iter().map(move |dp| {
-        let value = number_data_point_value(dp);
-        let attrs = attributes_to_map(&dp.attributes);
-
-        let record = match mode {
-            OtlpMode::HyperDx => serde_json::json!({
-                "TimeUnix": nanos_to_ch_datetime(dp.time_unix_nano),
-                "MetricName": metric_name,
-                "Value": value,
-                "Attributes": attrs,
-                "_otel_metric_type": "sum",
-            }),
-            OtlpMode::Generic => serde_json::json!({
-                "_signal": "metric",
-                "_timestamp": nanos_to_rfc3339(dp.time_unix_nano),
-                "metric_name": metric_name,
-                "metric_type": "sum",
+                "metric_type": metric_type,
                 "value": value,
                 "attributes": attrs,
             }),

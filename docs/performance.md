@@ -65,6 +65,8 @@ W1 is one HTTP POST body of B = 100 NDJSON records, cycled from 4 Elastic Agent 
 | `route_batch_b100` | The `_org_id` and original-event strips, the rules, the org clamp and the header fields | ndjson, sent | 20,000 | 100 | batch | 4,196,386 | - | 71787d5 | 11377643564894113087 | provisional (#1613) | no | none |
 | `pipeline_batch_b100` | The pipeline's own batch handling and dispatch to the discard destination | ndjson, sent, discard | 20,000 | 100 | batch | 4,303,882 | - | 71787d5 | 11377643564894113087 | provisional (#1613, #1751) | no | none |
 
+The `split_events_batch_b100` row has no counts yet, as no quiet-host `table` run has read it.
+
 The pipeline arm runs the pipeline on a current-thread Tokio runtime, one `block_on` a batch, with `loader.transport: memory`. The receiver maps that to an in-process sink that drops each routed record at dispatch, with no buffer and no scalo transport behind it. That sink has no tap and the pipeline stamps each record with the clock, so the pipeline arms check their count with no digest. The HTTP listener holds its answer, so each batch runs under a timeout on the runtime's timer: the arm is interference-sensitive and every verdict on it stays provisional. Outside every arm: the socket, the HTTP handler's admission check, its request metrics, the gzip decode and the gRPC or Kafka wire framing.
 
 W1 path files: `src/server/http/mod.rs` (the body split), `src/validation/`, `src/routing/`, `src/tenancy.rs`, `src/pipeline/` and `src/metrics/mod.rs`.

@@ -500,8 +500,8 @@ mod tests {
         assert_eq!(config.request_timeout_ms, 30_000);
     }
 
-    /// A request inside the 64 MiB decompressed limit that would take
-    /// gigabytes is refused before the decode, and a real one is admitted.
+    /// A request past the memory cap is refused before the decode, and a real
+    /// one is admitted.
     #[test]
     fn a_write_request_over_its_budget_is_refused() {
         use crate::pipeline::reserve::DEFAULT_CAP;

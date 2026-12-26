@@ -17,8 +17,13 @@
 //! HEC `/raw` and flow records the receiver builds, none of which carry these
 //! keys.
 
+use std::sync::LazyLock;
+
 use bytes::Bytes;
-use scalo::grippo::json::{Edit, KeyError, KeyIndex, Kind, Members, Park, Spliced, Text};
+use memchr::memmem::Finder;
+use scalo::grippo::json::{Edit, KeyError, KeyIndex, Kind, Members, Park, Text};
+
+use super::header::written;
 
 /// The tag a sender sets to keep `event.original` and `log.original`.
 pub const PRESERVE_TAG: &str = "preserve_original_event";
@@ -31,9 +36,8 @@ const KEY: &str = "original";
 /// A record that does not is returned without being parsed. An `original`
 /// spelled with a JSON escape is not found, and its copy stays.
 fn names_original(raw: &[u8]) -> bool {
-    raw.windows(2)
-        .enumerate()
-        .any(|(at, pair)| pair == b"\"o" && raw[at + 1..].starts_with(b"original\""))
+    static QUOTED: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(r#""original""#));
+    QUOTED.find(raw).is_some()
 }
 
 /// Whether the record asks to keep the copy.
@@ -71,11 +75,8 @@ fn without_original(parent: &str) -> Result<Option<String>, KeyError> {
     if fields.count(KEY) == fields.len() {
         return Ok(Some(String::new()));
     }
-    let mut out = Vec::new();
-    Ok(match fields.splice(&[Edit::strip(KEY)], &mut out)? {
-        Spliced::Unchanged(_) => None,
-        Spliced::Written(_) => String::from_utf8(out).ok(),
-    })
+    let left = written(&mut fields, &[Edit::strip(KEY)])?;
+    Ok(left.and_then(|fields| String::from_utf8(fields).ok()))
 }
 
 /// The record without the copies under [`PARENTS`], `None` where it keeps them.
@@ -107,11 +108,7 @@ fn without_copies(payload: &[u8]) -> Result<Option<Vec<u8>>, KeyError> {
             Edit::set(parent, Text::json(fields)?, Park::Never)
         });
     }
-    let mut out = Vec::new();
-    Ok(match record.splice(&edits, &mut out)? {
-        Spliced::Unchanged(_) => None,
-        Spliced::Written(_) => Some(out),
-    })
+    written(&mut record, &edits)
 }
 
 /// Remove `event.original` and `log.original` from a record that also carries

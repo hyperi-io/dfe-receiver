@@ -395,7 +395,7 @@ async fn webhook_handler(
         .add_bytes_received(TRANSPORT, body.len() as u64);
 
     let Some(caller) = state.callers.get(&caller_name) else {
-        debug!(transport = TRANSPORT, caller = %caller_name, "webhook request for an unknown caller");
+        debug!(transport = TRANSPORT, caller = %brief(&caller_name), "webhook request for an unknown caller");
         state.metrics.inc_requests_error(TRANSPORT);
         return Refused {
             status: StatusCode::NOT_FOUND,

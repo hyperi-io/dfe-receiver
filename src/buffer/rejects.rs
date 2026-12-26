@@ -219,8 +219,8 @@ impl Rejects {
     /// Settle a refused record of a held request.
     ///
     /// With a DLQ the piece reports `Rejected` once the DLQ confirmed the
-    /// whole record written; a write it refused leaves the piece unreported, which counts as
-    /// `Errored`, so the sender resends. With no DLQ, or one none of whose
+    /// whole record written. A write it refused leaves the piece unreported,
+    /// which counts as `Errored`, so the sender resends. With no DLQ, or one none of whose
     /// backends can hold the entry, the refusal is the sender's to hear: the
     /// piece reports `Dropped` and the error names the record as refused for
     /// good.
@@ -463,6 +463,8 @@ impl metrics::Recorder for CountedKeys {
 
 #[cfg(test)]
 mod tests {
+    use tokio_util::sync::CancellationToken;
+
     use super::test_dlq::{self, file_dlq, refusing_dlq};
     use super::*;
     use scalo::transport::ack::{TicketOutcome, Tickets};
@@ -587,7 +589,42 @@ mod tests {
         }
     }
 
-    /// The file backend holds a record of any size whole.
+    /// However many dead letters are queued at once and however large each is, no
+    /// file grows past its limit.
+    #[tokio::test]
+    async fn a_burst_of_dead_letters_stays_within_the_file_limits() {
+        const FILE: usize = 64 * 1024;
+        const FILES: u32 = 3;
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::DlqConfig {
+            mode: "file_only".to_string(),
+            file_path: dir.path().display().to_string(),
+            file_max_bytes: FILE as u64,
+            file_max_files: FILES,
+            kafka_enabled: false,
+            ..crate::config::DlqConfig::default()
+        }
+        .to_scalo_config();
+        let dlq = Dlq::spawn(&config, "receiver", None, CancellationToken::new()).unwrap();
+        for bytes in [10 * 1024; 100].into_iter().chain([FILE, 4 * FILE]) {
+            let payload = Bytes::from(vec![b'x'; bytes]);
+            dlq.send(entry("events", &payload, "refused"))
+                .await
+                .unwrap();
+        }
+        dlq.flush().await.unwrap();
+
+        let files: Vec<u64> = std::fs::read_dir(dir.path().join("receiver"))
+            .unwrap()
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .collect();
+        // A record as big as a file has its entry's own fields beside it.
+        let most = FILE as u64 + 1024;
+        assert!(files.iter().all(|&bytes| bytes <= most), "{files:?}");
+        assert!(files.len() <= FILES as usize + 1, "{files:?}");
+    }
+
+    /// The file backend holds a record Kafka's cap would cut whole.
     #[tokio::test]
     async fn a_large_record_lands_whole_in_the_file_dlq() {
         let dir = tempfile::tempdir().unwrap();

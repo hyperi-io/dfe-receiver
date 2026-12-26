@@ -1038,9 +1038,9 @@ async fn an_exports_reservation_ends_with_the_request() {
     accepting.abort();
 }
 
-/// A gzipped gRPC export reserves for what it decodes to: beside 60 MiB of
-/// other requests one of 10 MiB has no room, though it is a few KiB on the
-/// wire, and past the cap it is refused for good.
+/// A gzipped gRPC export reserves for what it decodes to: beside other requests
+/// it is told to retry where that doesn't fit, and past the cap it is refused
+/// for good.
 #[tokio::test]
 async fn a_compressed_export_reserves_its_decoded_size() {
     use pb::collector::logs::v1::logs_service_client::LogsServiceClient;

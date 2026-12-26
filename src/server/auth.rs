@@ -455,7 +455,7 @@ pub const PROBE_PATHS: [&str; 2] = ["/livez", "/readyz"];
 /// credential spray cannot drive the log at the rate it sends.
 pub fn record_auth_failure(
     metrics: &Metrics,
-    transport: &str,
+    transport: &'static str,
     reason: AuthFailureReason,
     source_ip: Option<IpAddr>,
     resource: Option<&str>,
@@ -480,7 +480,7 @@ pub fn record_auth_failure(
 /// nowhere.
 fn record_refusal(
     metrics: &Metrics,
-    transport: &str,
+    transport: &'static str,
     err: &AuthError,
     source_ip: Option<IpAddr>,
     resource: Option<&str>,

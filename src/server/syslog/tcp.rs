@@ -24,7 +24,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
 use tokio_util::codec::{Decoder, FramedRead};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use scalo::tls::ServerTls;
 
@@ -34,13 +34,12 @@ use super::{TRANSPORT, decode_lossy, listener_ingest};
 use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::{Acks, PipelineState, trim};
-use crate::server::drain::Connections;
-use crate::server::frame_clock::{Clocked, ClockedDecoder, Framing, keep_alive, next_frame};
+use crate::server::frame_clock::{Clocked, ClockedDecoder, Framing, next_frame};
 use crate::server::hold::{Held, hold};
 use crate::server::http::{Accept, ConnectionLimits};
 use crate::server::ip_filter::IpFilter;
 use crate::server::listen::{Sampled, listen};
-use crate::server::tls::handshake;
+use crate::server::raw_tcp::{RawTcp, Serve};
 use crate::server::traits::BoundAddr;
 
 static READ_FAILED: Sampled = Sampled::new();
@@ -51,6 +50,7 @@ const NEVER: Duration = Duration::from_hours(24);
 /// How every connection of one listener reads and settles its frames.
 #[derive(Clone)]
 pub(super) struct Connection {
+    pub(super) pipeline: Arc<PipelineState>,
     pub(super) converter: Converter,
     pub(super) max_message_size: usize,
     pub(super) max_frame_size: usize,
@@ -61,7 +61,6 @@ pub(super) struct Connection {
 /// One TCP or TLS listener.
 pub(super) struct TcpListenerTask {
     pub(super) bind_addr: SocketAddr,
-    pub(super) pipeline: Arc<PipelineState>,
     pub(super) metrics: Arc<Metrics>,
     pub(super) tls: Option<ServerTls>,
     pub(super) connection: Connection,
@@ -80,67 +79,39 @@ impl TcpListenerTask {
         info!(addr = %self.bind_addr, tls = self.tls.is_some(), "Syslog {label} listener started");
 
         let accept = Accept {
-            ip_filter: self.ip_filter.clone(),
-            metrics: self.metrics.clone(),
+            ip_filter: self.ip_filter,
+            metrics: self.metrics,
             transport: TRANSPORT,
-            limits: ConnectionLimits::new(&self.pipeline.config().server.connections),
+            limits: ConnectionLimits::new(&self.connection.pipeline.config().server.connections),
         };
-
-        let connections = Connections::default();
-        loop {
-            let (stream, peer_addr) = tokio::select! {
-                () = shutdown.cancelled() => break,
-                result = listener.accept() => match result {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        accept.failed(&e).await;
-                        continue;
-                    }
-                },
-            };
-
-            // Reject before the TLS handshake and before any framing.
-            let Some(open) = accept.admit(peer_addr) else {
-                drop(stream);
-                continue;
-            };
-            if let Some(idle) = self.connection.keepalive
-                && let Err(e) = keep_alive(&stream, idle)
-            {
-                debug!(peer = %peer_addr, error = %e, "Syslog {label}: keepalive not set");
-            }
-
-            let reader = Reader {
-                pipeline: self.pipeline.clone(),
-                metrics: self.metrics.clone(),
-                shutdown: shutdown.clone(),
-                peer_addr,
-                connection: self.connection.clone(),
-            };
-            let accept = accept.clone();
-            let tls = self.tls.clone();
-            let stopping = shutdown.clone();
-            connections.spawn(async move {
-                let _open = open;
-                if !accept.first_byte(&stream, &stopping).await {
-                    return;
-                }
-                let Some(tls) = tls else {
-                    reader.read(accept.clock(stream)).await;
-                    return;
-                };
-                let secured = handshake(&tls, stream, peer_addr, &reader.metrics);
-                let Some(Some(tls_stream)) = stopping.run_until_cancelled(secured).await else {
-                    return;
-                };
-                reader.read(accept.clock(tls_stream)).await;
-            });
-        }
-
-        info!("Syslog {label} listener stopping");
-        drop(listener);
-        connections.drain(TRANSPORT).await;
+        let listening = RawTcp {
+            name: format!("Syslog {label} listener"),
+            accept,
+            tls: self.tls,
+            keepalive: self.connection.keepalive,
+        };
+        listening.run(listener, self.connection, shutdown).await;
         Ok(())
+    }
+}
+
+impl Serve for Connection {
+    async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        self,
+        stream: S,
+        peer: SocketAddr,
+        accept: Accept,
+        shutdown: CancellationToken,
+    ) {
+        let stream = accept.clock(stream);
+        let reader = Reader {
+            pipeline: self.pipeline.clone(),
+            metrics: accept.metrics,
+            shutdown,
+            peer_addr: peer,
+            connection: self,
+        };
+        reader.read(stream).await;
     }
 }
 
@@ -255,7 +226,9 @@ impl Reader {
                     if e.kind() == std::io::ErrorKind::OutOfMemory {
                         self.metrics.record_backpressure();
                     }
-                    READ_FAILED.warn(self.peer_addr, e, "Syslog TCP read error");
+                    if let Some(total) = READ_FAILED.due() {
+                        warn!(peer = %self.peer_addr, error = %e, total, "Syslog TCP read error (1 in 100)");
+                    }
                     self.count_cut(&mut framed);
                     return;
                 }
@@ -321,6 +294,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
+    use crate::server::frame_clock::keep_alive;
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

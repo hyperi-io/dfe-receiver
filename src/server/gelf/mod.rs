@@ -19,11 +19,12 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use scalo::grippo::framing::{StreamConfig, StreamSplit};
 use scalo::logger::log_debounced;
-use scalo::tls::{ServerTls, ServerTlsOptions};
+use scalo::tls::ServerTlsOptions;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Decoder, FramedRead};
 use tokio_util::sync::CancellationToken;
@@ -34,15 +35,13 @@ use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::reserve::REFUSAL_LOG_INTERVAL_MS;
 use crate::pipeline::{Acks, PipelineState, Reservation};
-use crate::server::drain::Connections;
 use crate::server::estimate::{self, UNCOUNTED};
-use crate::server::frame_clock::{Clocked, Framing, Quiet, keep_alive, next_frame};
+use crate::server::frame_clock::{Clocked, Framing, Quiet, next_frame};
 use crate::server::frame_scan::FrameScan;
 use crate::server::hold::{hold_until_settled, reserve_when_free};
-use crate::server::http::{Accept, ConnectionLimits};
-use crate::server::ip_filter::IpFilter;
+use crate::server::http::Accept;
 use crate::server::listen::{Sampled, listen};
-use crate::server::tls::handshake;
+use crate::server::raw_tcp::{RawTcp, Serve};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
 use convert::gelf_to_json;
@@ -205,7 +204,9 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         if e.kind() == io::ErrorKind::OutOfMemory {
                             metrics.record_backpressure();
                         }
-                        READ_FAILED.warn(peer_addr, e, "GELF TCP read error");
+                        if let Some(total) = READ_FAILED.due() {
+                            warn!(peer = %peer_addr, error = %e, total, "GELF TCP read error (1 in 100)");
+                        }
                         break;
                     }
                     None => {
@@ -227,107 +228,26 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     metrics.add_records_dropped(TRANSPORT, DropReason::Incomplete, u64::from(cut));
 }
 
-// ---------------------------------------------------------------------------
-// TCP listener
-// ---------------------------------------------------------------------------
-
-#[allow(clippy::too_many_arguments)]
-async fn run_tcp(
-    bind_addr: SocketAddr,
+/// What each connection reads with.
+#[derive(Clone)]
+struct Connection {
     pipeline: Arc<PipelineState>,
-    metrics: Arc<Metrics>,
-    shutdown: CancellationToken,
-    tls: Option<ServerTls>,
     max_message_size: usize,
-    ip_filter: IpFilter,
-    bound: BoundAddr,
-    quiet: Quiet,
-) -> Result<()> {
-    let listener = listen(bind_addr)
-        .map_err(|e| Error::Server(format!("failed to bind GELF TCP listener: {e}")))?;
-    let _serving = bound.publish(&listener.local_addr());
+    idle: Option<Duration>,
+}
 
-    let tls_enabled = tls.is_some();
-    info!(addr = %bind_addr, tls = tls_enabled, "GELF TCP listener started");
-
-    let accept = Accept {
-        ip_filter,
-        metrics: metrics.clone(),
-        transport: TRANSPORT,
-        limits: ConnectionLimits::new(&pipeline.config().server.connections),
-    };
-
-    let connections = Connections::default();
-    loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => {
-                info!("GELF TCP listener stopping");
-                break;
-            }
-            result = listener.accept() => {
-                let (stream, peer_addr) = match result {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        accept.failed(&e).await;
-                        continue;
-                    }
-                };
-
-                // Reject before the TLS handshake and before any framing.
-                let Some(open) = accept.admit(peer_addr) else {
-                    drop(stream);
-                    continue;
-                };
-                if let Some(idle) = quiet.keepalive
-                    && let Err(e) = keep_alive(&stream, idle)
-                {
-                    debug!(peer = %peer_addr, error = %e, "keepalive not set");
-                }
-
-                let pipeline = pipeline.clone();
-                let metrics = metrics.clone();
-                let conn_shutdown = shutdown.clone();
-                let accept = accept.clone();
-
-                if let Some(ref tls) = tls {
-                    let tls = tls.clone();
-                    let stopping = shutdown.clone();
-                    connections.spawn(async move {
-                        let _open = open;
-                        if !accept.first_byte(&stream, &stopping).await {
-                            return;
-                        }
-                        let secured = handshake(&tls, stream, peer_addr, &metrics);
-                        let Some(Some(tls_stream)) = stopping.run_until_cancelled(secured).await else {
-                            return;
-                        };
-
-                        handle_tcp_connection(
-                            accept.clock(tls_stream).closing_idle(quiet.idle), pipeline, metrics, conn_shutdown, peer_addr,
-                            max_message_size,
-                        ).await;
-                    });
-                } else {
-                    let stopping = shutdown.clone();
-                    connections.spawn(async move {
-                        let _open = open;
-                        if !accept.first_byte(&stream, &stopping).await {
-                            return;
-                        }
-                        handle_tcp_connection(
-                            accept.clock(stream).closing_idle(quiet.idle), pipeline, metrics, conn_shutdown, peer_addr,
-                            max_message_size,
-                        ).await;
-                    });
-                }
-            }
-        }
+impl Serve for Connection {
+    async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        self,
+        stream: S,
+        peer: SocketAddr,
+        accept: Accept,
+        shutdown: CancellationToken,
+    ) {
+        let stream = accept.clock(stream).closing_idle(self.idle);
+        let (metrics, limit) = (accept.metrics, self.max_message_size);
+        handle_tcp_connection(stream, self.pipeline, metrics, shutdown, peer, limit).await;
     }
-
-    drop(listener);
-    connections.drain(TRANSPORT).await;
-
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -380,31 +300,31 @@ impl ProtocolHandler for GelfHandler {
             .parse()
             .map_err(|e| Error::Config(format!("invalid GELF bind address: {e}")))?;
 
-        let max_msg = self.config.max_message_size;
+        let server = self.pipeline.config().server;
+        let options = ServerTlsOptions::default();
+        let tls =
+            super::tls::load_server_tls(&self.config.tls, &server.connections, options).await?;
 
-        let tls = super::tls::load_server_tls(
-            &self.config.tls,
-            &self.pipeline.config().server.connections,
-            ServerTlsOptions::default(),
-        )
-        .await?;
+        let listener = listen(addr)
+            .map_err(|e| Error::Server(format!("failed to bind GELF TCP listener: {e}")))?;
+        let _serving = self.bound.publish(&listener.local_addr());
+        info!(addr = %addr, tls = tls.is_some(), "GELF TCP listener started");
 
-        // GELF carries no credential, so the IP filter and the TLS handshake
-        // are the whole admission surface on this port.
-        let ip_filter = IpFilter::from_config(&self.pipeline.config().server.ip_filter);
-
-        run_tcp(
-            addr,
-            self.pipeline.clone(),
-            self.metrics.clone(),
-            shutdown,
+        let quiet = Quiet::new(self.config.idle_timeout_ms, self.config.tcp_keepalive_secs);
+        let connection = Connection {
+            pipeline: self.pipeline.clone(),
+            max_message_size: self.config.max_message_size,
+            idle: quiet.idle,
+        };
+        let listening = RawTcp {
+            name: "GELF TCP listener".into(),
+            // GELF carries no credential, so the IP filter and the TLS handshake
+            // are the whole admission surface on this port.
+            accept: Accept::new(&server, self.metrics.clone(), TRANSPORT),
             tls,
-            max_msg,
-            ip_filter,
-            self.bound.clone(),
-            Quiet::new(self.config.idle_timeout_ms, self.config.tcp_keepalive_secs),
-        )
-        .await?;
+            keepalive: quiet.keepalive,
+        };
+        listening.run(listener, connection, shutdown).await;
 
         info!("GELF server stopped");
         Ok(())

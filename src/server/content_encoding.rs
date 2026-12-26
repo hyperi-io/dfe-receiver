@@ -59,7 +59,7 @@ impl EncodingError {
 
     /// Count the refusal on `transport`: an unsupported encoding in
     /// `receiver_unsupported_encoding_total`, the rest as parse failures.
-    pub fn count(&self, metrics: &Metrics, transport: &str) {
+    pub fn count(&self, metrics: &Metrics, transport: &'static str) {
         match self {
             Self::Unsupported(_) => metrics.inc_unsupported_encoding(transport),
             Self::Invalid(_) | Self::TooLarge(_) => metrics.inc_parse_failure(transport),

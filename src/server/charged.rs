@@ -85,6 +85,14 @@ tokio::task_local! {
 }
 
 impl Here {
+    /// A request on `listener` that holds nothing yet.
+    fn new(listener: &Arc<Listener>) -> Self {
+        Self {
+            listener: Arc::clone(listener),
+            held: Arc::default(),
+        }
+    }
+
     /// Raise what this request holds to `bytes`.
     fn raise(&self, bytes: usize, growth: Growth) -> Result<()> {
         let mut held = self.held.lock();
@@ -117,7 +125,7 @@ fn answer(e: &Error) -> Status {
 }
 
 /// Count a request `transport` already counted as refused with `e`.
-pub(crate) fn count_refusal(metrics: &Metrics, transport: &str, e: &Error) {
+pub(crate) fn count_refusal(metrics: &Metrics, transport: &'static str, e: &Error) {
     metrics.inc_requests_error(transport);
     if e.is_retryable() {
         metrics.record_backpressure();
@@ -235,11 +243,7 @@ impl ReserveLayer {
     /// Run `read` as a request of its own, for a listener that isn't a tower
     /// service. Returns what it read and what it holds.
     pub(crate) fn run<T>(&self, read: impl FnOnce() -> T) -> (T, Reservation) {
-        let here = Here {
-            listener: Arc::clone(&self.0),
-            held: Arc::default(),
-        };
-        HERE.sync_scope(here, || (read(), take_here(&self.0.pipeline)))
+        HERE.sync_scope(Here::new(&self.0), || (read(), take_here(&self.0.pipeline)))
     }
 
     /// Count a message of `bytes` that waits for room to be read.
@@ -279,10 +283,7 @@ where
     }
 
     fn call(&mut self, request: Request<B>) -> Self::Future {
-        let here = Here {
-            listener: Arc::clone(&self.listener),
-            held: Arc::default(),
-        };
+        let here = Here::new(&self.listener);
         let health_check = matches!(self.listener.reads, Reads::Message(_))
             && request.uri().path() == HEALTH_CHECK;
         let request = request.map(|body| ChargedBody {

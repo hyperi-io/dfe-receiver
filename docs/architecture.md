@@ -128,7 +128,7 @@ Validate and Route and stamp have no page of their own. [internals.md](internals
 | Kafka | The default transport, and the default DLQ | Apache Kafka, AutoMQ, AWS MSK and Redpanda on SASL-SCRAM-SHA-512. Confluent Cloud on SASL/PLAIN or OAUTHBEARER |
 | gRPC destinations | `transport: grpc`, or a `destinations.*` entry | Any scalo Push listener: dfe-loader, the transforms, the archiver |
 | Secrets store | A credential or certificate given as a `provider:path[:key]` reference | `file:`, `vault:` (OpenBao), `aws:` (AWS Secrets Manager), `env:` |
-| A volume | `buffer.spillover.enabled` alone | Any writable path |
+| A volume | The file DLQ, on by default, and `buffer.spillover.enabled` | Any writable path |
 
 The receiver resolves no secret itself. scalo does, through `scalo::secrets::resolve`, and the binary builds its OpenBao and AWS Secrets Manager providers.
 

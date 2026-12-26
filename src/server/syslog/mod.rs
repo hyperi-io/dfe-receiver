@@ -176,6 +176,7 @@ impl ProtocolHandler for SyslogHandler {
         let seconds = |s: u64| (s > 0).then(|| Duration::from_secs(s));
         let millis = |ms: u64| (ms > 0).then(|| Duration::from_millis(ms));
         let connection = Connection {
+            pipeline: self.pipeline.clone(),
             converter: converter.clone(),
             max_message_size: cfg.max_message_size,
             max_frame_size: cfg.max_frame_size,
@@ -189,7 +190,6 @@ impl ProtocolHandler for SyslogHandler {
         let ip_filter = IpFilter::from_config(&self.pipeline.config().server.ip_filter);
         let tcp_listener = |bind_addr, tls, label, bound| TcpListenerTask {
             bind_addr,
-            pipeline: self.pipeline.clone(),
             metrics: self.metrics.clone(),
             tls,
             connection: connection.clone(),

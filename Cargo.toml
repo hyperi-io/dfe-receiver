@@ -78,8 +78,8 @@ scalo = { version = ">=2.14.86, <3", features = [
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
 schemars = { version = ">=1.2.3, <2", default-features = false, features = ["std", "derive", "preserve_order"] }
 
-# The Kafka sink's own producer, because scalo's producer context has no
-# delivery callback. Same range and build as scalo so cargo resolves one librdkafka.
+# The Kafka sink's own producer, because a scalo delivery report doesn't say which
+# record it is for. Same range and build as scalo so cargo resolves one librdkafka.
 rdkafka = { version = ">=0.40.0, <0.41", features = ["dynamic-linking"] }
 
 # Direct, for the labelled counter!/gauge! macros.

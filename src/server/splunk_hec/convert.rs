@@ -12,8 +12,11 @@
 //! JSON payloads. Handles both `/services/collector/event` (structured) and
 //! `/services/collector/raw` (plain text) formats.
 
+use std::fmt;
+
 use bytes::Bytes;
-use serde::de::Error as _;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::config::RawCapture;
@@ -22,6 +25,9 @@ use crate::server::autoparse::{self, Autoparser, Place};
 use crate::server::budget::{MAX_COPIED_BYTES, MAX_RECORDS, json_len};
 use crate::server::raw_capture;
 use crate::server::rows::exact;
+
+/// The members of a JSON object.
+type Members = serde_json::Map<String, serde_json::Value>;
 
 /// A single Splunk HEC event as sent to `/services/collector/event`.
 ///
@@ -53,27 +59,74 @@ pub struct HecEvent {
 
     /// Extra indexed fields (flat key-value map).
     #[serde(default, deserialize_with = "object")]
-    pub fields: Option<serde_json::Map<String, serde_json::Value>>,
+    pub fields: Option<Members>,
 }
 
-/// A number or null. The error for anything else names no part of it.
+/// What a string is called in the error for one, in place of its text.
+const STRING: Unexpected<'static> = Unexpected::Other("string");
+
+/// Reads a number or null, and nothing of any other value.
+struct Number;
+
+impl Visitor<'_> for Number {
+    type Value = Option<f64>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a number")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn visit_i64<E: de::Error>(self, n: i64) -> std::result::Result<Self::Value, E> {
+        Ok(Some(n as f64))
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn visit_u64<E: de::Error>(self, n: u64) -> std::result::Result<Self::Value, E> {
+        Ok(Some(n as f64))
+    }
+
+    fn visit_f64<E: de::Error>(self, n: f64) -> std::result::Result<Self::Value, E> {
+        Ok(Some(n))
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+        Err(E::invalid_type(STRING, &self))
+    }
+}
+
 fn number<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<f64>, D::Error> {
-    match serde_json::Value::deserialize(value)? {
-        serde_json::Value::Null => Ok(None),
-        serde_json::Value::Number(n) => Ok(n.as_f64()),
-        _ => Err(D::Error::custom("time is not a number")),
+    value.deserialize_any(Number)
+}
+
+/// Reads an object or null, as [`Number`] does a number.
+struct Object;
+
+impl<'de> Visitor<'de> for Object {
+    type Value = Option<Members>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+        Members::deserialize(MapAccessDeserializer::new(map)).map(Some)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+        Err(E::invalid_type(STRING, &self))
     }
 }
 
-/// An object or null, read as [`number`] is.
-fn object<'de, D: Deserializer<'de>>(
-    value: D,
-) -> std::result::Result<Option<serde_json::Map<String, serde_json::Value>>, D::Error> {
-    match serde_json::Value::deserialize(value)? {
-        serde_json::Value::Null => Ok(None),
-        serde_json::Value::Object(map) => Ok(Some(map)),
-        _ => Err(D::Error::custom("fields is not an object")),
-    }
+fn object<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<Members>, D::Error> {
+    value.deserialize_any(Object)
 }
 
 /// Parse an HEC request body into individual events.

@@ -76,7 +76,7 @@ pub fn records(
     body: &[u8],
     reader: &Arc<XmlConfig>,
     max_records: usize,
-    transport: &str,
+    transport: &'static str,
     metrics: &Metrics,
 ) -> Result<Vec<Bytes>> {
     let mut stream = XmlRecords::new(Arc::clone(reader));

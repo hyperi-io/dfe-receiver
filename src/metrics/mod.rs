@@ -57,23 +57,23 @@ pub fn count_header_replaced(path: &'static str) {
 
 /// Count a message on `transport` kept after a lossy UTF-8 decode, for a
 /// converter that holds no [`Metrics`].
-pub fn count_lossy_decode(transport: &str) {
+pub fn count_lossy_decode(transport: &'static str) {
     metrics::counter!(
         "receiver_lossy_decodes_total",
-        "transport" => transport.to_string()
+        "transport" => transport
     )
     .increment(1);
 }
 
 /// Count `count` entries on `transport` skipped as malformed while the rest of
 /// their message is kept, for a converter that holds no [`Metrics`].
-pub fn count_parse_failures(transport: &str, count: u64) {
+pub fn count_parse_failures(transport: &'static str, count: u64) {
     if count == 0 {
         return;
     }
     metrics::counter!(
         "receiver_parse_failures_total",
-        "transport" => transport.to_string()
+        "transport" => transport
     )
     .increment(count);
 }
@@ -228,12 +228,7 @@ pub struct Metrics {
 
     // Security counters (atomics for test getter access)
     auth_failures_total: AtomicU64,
-    auth_failures_missing_header: AtomicU64,
-    auth_failures_invalid_token: AtomicU64,
-    auth_failures_invalid_header: AtomicU64,
     validation_failures_total: AtomicU64,
-    validation_failures_invalid_json: AtomicU64,
-    validation_failures_missing_field: AtomicU64,
     /// When each validation failure reason last wrote its security line, by
     /// [`ValidationFailureReason::index`].
     validation_logged: [AtomicU64; ValidationFailureReason::ALL.len()],
@@ -257,7 +252,6 @@ pub struct Metrics {
 
     // Circuit breaker state (0=Closed, 1=Open, 2=HalfOpen)
     circuit_state: AtomicU8,
-    circuit_consecutive_failures: AtomicU64,
 
     // Rate tracking
     rate_window: RateWindow,
@@ -314,12 +308,7 @@ impl Metrics {
             records_taken: AtomicU64::new(0),
             records_refused: AtomicU64::new(0),
             auth_failures_total: AtomicU64::new(0),
-            auth_failures_missing_header: AtomicU64::new(0),
-            auth_failures_invalid_token: AtomicU64::new(0),
-            auth_failures_invalid_header: AtomicU64::new(0),
             validation_failures_total: AtomicU64::new(0),
-            validation_failures_invalid_json: AtomicU64::new(0),
-            validation_failures_missing_field: AtomicU64::new(0),
             validation_logged: [const { AtomicU64::new(0) }; ValidationFailureReason::ALL.len()],
             auth_logged: [const { AtomicU64::new(0) }; AuthFailureReason::ALL.len()],
             request_timeouts_total: AtomicU64::new(0),
@@ -335,7 +324,6 @@ impl Metrics {
             memory_used_bytes: AtomicU64::new(0),
             memory_limit_bytes: AtomicU64::new(0),
             circuit_state: AtomicU8::new(0),
-            circuit_consecutive_failures: AtomicU64::new(0),
             rate_window: RateWindow::new(Duration::from_mins(1)),
             scaling,
             dfe: None,
@@ -379,49 +367,48 @@ impl Metrics {
     /// [`add_records_received`](Self::add_records_received). The rate window
     /// is sampled every 100 requests to reduce write lock contention.
     #[inline]
-    pub fn inc_requests_total(&self, transport: &str) {
+    pub fn inc_requests_total(&self, transport: &'static str) {
         let count = self.requests_total.fetch_add(1, Ordering::Relaxed) + 1;
         if count.is_multiple_of(100) {
             self.rate_window.record(count);
         }
-        metrics::counter!("receiver_requests_total", "transport" => transport.to_string())
-            .increment(1);
+        metrics::counter!("receiver_requests_total", "transport" => transport).increment(1);
     }
 
     /// Increment successful requests counter.
     #[inline]
-    pub fn inc_requests_success(&self, transport: &str) {
+    pub fn inc_requests_success(&self, transport: &'static str) {
         self.add_requests_success(transport, 1);
     }
 
     /// Count `count` successful requests.
-    pub fn add_requests_success(&self, transport: &str, count: u64) {
+    pub fn add_requests_success(&self, transport: &'static str, count: u64) {
         if count == 0 {
             return;
         }
         self.requests_success.fetch_add(count, Ordering::Relaxed);
         metrics::counter!(
             "receiver_requests_success_total",
-            "transport" => transport.to_string()
+            "transport" => transport
         )
         .increment(count);
     }
 
     /// Increment error requests counter.
     #[inline]
-    pub fn inc_requests_error(&self, transport: &str) {
+    pub fn inc_requests_error(&self, transport: &'static str) {
         self.add_requests_error(transport, 1);
     }
 
     /// Count `count` failed requests.
-    pub fn add_requests_error(&self, transport: &str, count: u64) {
+    pub fn add_requests_error(&self, transport: &'static str, count: u64) {
         if count == 0 {
             return;
         }
         self.requests_error.fetch_add(count, Ordering::Relaxed);
         metrics::counter!(
             "receiver_requests_error_total",
-            "transport" => transport.to_string()
+            "transport" => transport
         )
         .increment(count);
     }
@@ -492,10 +479,10 @@ impl Metrics {
     /// "the sink is unhappy". Also feeds the standard `ServiceMetrics`
     /// validation-failure counter (encoding category).
     #[inline]
-    pub fn inc_parse_failure(&self, transport: &str) {
+    pub fn inc_parse_failure(&self, transport: &'static str) {
         metrics::counter!(
             "receiver_parse_failures_total",
-            "transport" => transport.to_string()
+            "transport" => transport
         )
         .increment(1);
         if let Some(ref dfe) = self.dfe {
@@ -506,14 +493,14 @@ impl Metrics {
     /// Count records dropped with no way to tell the sender, by transport and
     /// reason.
     #[inline]
-    pub fn add_records_dropped(&self, transport: &str, reason: DropReason, count: u64) {
+    pub fn add_records_dropped(&self, transport: &'static str, reason: DropReason, count: u64) {
         if count == 0 {
             return;
         }
         self.records_dropped.fetch_add(count, Ordering::Relaxed);
         metrics::counter!(
             "receiver_records_dropped_total",
-            "transport" => transport.to_string(),
+            "transport" => transport,
             "reason" => reason.label()
         )
         .increment(count);
@@ -527,11 +514,11 @@ impl Metrics {
 
     /// Add bytes received.
     #[inline]
-    pub fn add_bytes_received(&self, transport: &str, bytes: u64) {
+    pub fn add_bytes_received(&self, transport: &'static str, bytes: u64) {
         self.bytes_received.fetch_add(bytes, Ordering::Relaxed);
         metrics::counter!(
             "receiver_bytes_received_total",
-            "transport" => transport.to_string()
+            "transport" => transport
         )
         .increment(bytes);
         if let Some(ref app) = self.app_group {
@@ -601,18 +588,18 @@ impl Metrics {
     /// The gauge moves per transport; the atomic behind the scaling score's
     /// `connections` component holds the total across every listener.
     #[inline]
-    pub fn inc_active_connections(&self, transport: &str) {
+    pub fn inc_active_connections(&self, transport: &'static str) {
         self.active_connections.fetch_add(1, Ordering::Relaxed);
         metrics::gauge!(
             "receiver_active_connections",
-            "transport" => transport.to_string()
+            "transport" => transport
         )
         .increment(1.0);
     }
 
     /// Decrement active connections, never below zero.
     #[inline]
-    pub fn dec_active_connections(&self, transport: &str) {
+    pub fn dec_active_connections(&self, transport: &'static str) {
         let _ = self
             .active_connections
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
@@ -620,17 +607,17 @@ impl Metrics {
             });
         metrics::gauge!(
             "receiver_active_connections",
-            "transport" => transport.to_string()
+            "transport" => transport
         )
         .decrement(1.0);
     }
 
     /// Record request duration.
     #[inline]
-    pub fn record_request_duration(&self, transport: &str, duration_secs: f64) {
+    pub fn record_request_duration(&self, transport: &'static str, duration_secs: f64) {
         metrics::histogram!(
             "receiver_request_duration_seconds",
-            "transport" => transport.to_string()
+            "transport" => transport
         )
         .record(duration_secs);
     }
@@ -656,19 +643,8 @@ impl Metrics {
         // scalo typed the ServiceMetrics auth_failure label (RFC 6749 codes);
         // each local reason maps to the closest scalo variant.
         let dfe_reason = match reason {
-            AuthFailureReason::MissingHeader => {
-                self.auth_failures_missing_header
-                    .fetch_add(1, Ordering::Relaxed);
-                RlAuthReason::Unauthorized
-            }
-            AuthFailureReason::InvalidToken => {
-                self.auth_failures_invalid_token
-                    .fetch_add(1, Ordering::Relaxed);
-                RlAuthReason::MalformedToken
-            }
-            AuthFailureReason::InvalidHeader => {
-                self.auth_failures_invalid_header
-                    .fetch_add(1, Ordering::Relaxed);
+            AuthFailureReason::MissingHeader => RlAuthReason::Unauthorized,
+            AuthFailureReason::InvalidToken | AuthFailureReason::InvalidHeader => {
                 RlAuthReason::MalformedToken
             }
             AuthFailureReason::InvalidSignature => RlAuthReason::InvalidSignature,
@@ -694,16 +670,8 @@ impl Metrics {
         // into a JSON value); MissingField maps exactly to FieldMissing;
         // NestingTooDeep is a bound, so OutOfRange.
         let dfe_reason = match reason {
-            ValidationFailureReason::InvalidJson => {
-                self.validation_failures_invalid_json
-                    .fetch_add(1, Ordering::Relaxed);
-                RlValidationReason::EncodingError
-            }
-            ValidationFailureReason::MissingField => {
-                self.validation_failures_missing_field
-                    .fetch_add(1, Ordering::Relaxed);
-                RlValidationReason::FieldMissing
-            }
+            ValidationFailureReason::InvalidJson => RlValidationReason::EncodingError,
+            ValidationFailureReason::MissingField => RlValidationReason::FieldMissing,
             ValidationFailureReason::NestingTooDeep => RlValidationReason::OutOfRange,
             ValidationFailureReason::NotAnObject => RlValidationReason::TypeMismatch,
         };
@@ -735,11 +703,11 @@ impl Metrics {
 
     /// Record a request timed out on `transport` (408).
     #[inline]
-    pub fn inc_request_timeout(&self, transport: &str) {
+    pub fn inc_request_timeout(&self, transport: &'static str) {
         self.request_timeouts_total.fetch_add(1, Ordering::Relaxed);
         metrics::counter!(
             "receiver_request_timeouts_total",
-            "transport" => transport.to_string()
+            "transport" => transport
         )
         .increment(1);
     }
@@ -747,12 +715,12 @@ impl Metrics {
     /// Record a request refused on `transport` for its size: 413 over HTTP,
     /// `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` over gRPC.
     #[inline]
-    pub fn inc_body_size_rejected(&self, transport: &str) {
+    pub fn inc_body_size_rejected(&self, transport: &'static str) {
         self.body_size_rejected_total
             .fetch_add(1, Ordering::Relaxed);
         metrics::counter!(
             "receiver_body_size_rejected_total",
-            "transport" => transport.to_string()
+            "transport" => transport
         )
         .increment(1);
     }
@@ -760,12 +728,12 @@ impl Metrics {
     /// Record a request refused 415 (or gRPC `UNIMPLEMENTED`) on `transport`
     /// for a `Content-Encoding` or media type the receiver does not read.
     #[inline]
-    pub fn inc_unsupported_encoding(&self, transport: &str) {
+    pub fn inc_unsupported_encoding(&self, transport: &'static str) {
         self.unsupported_encoding_total
             .fetch_add(1, Ordering::Relaxed);
         metrics::counter!(
             "receiver_unsupported_encoding_total",
-            "transport" => transport.to_string()
+            "transport" => transport
         )
         .increment(1);
     }
@@ -773,11 +741,11 @@ impl Metrics {
     /// Record a non-empty body on `transport` that decoded to no records and
     /// was answered as accepted.
     #[inline]
-    pub fn inc_empty_decode(&self, transport: &str) {
+    pub fn inc_empty_decode(&self, transport: &'static str) {
         self.empty_decodes_total.fetch_add(1, Ordering::Relaxed);
         metrics::counter!(
             "receiver_empty_decodes_total",
-            "transport" => transport.to_string()
+            "transport" => transport
         )
         .increment(1);
     }
@@ -786,10 +754,10 @@ impl Metrics {
     /// `over_limit`, `no_first_byte`, `frame_timeout`, `write_timeout` or
     /// `idle`.
     #[inline]
-    pub fn inc_connection_closed(&self, transport: &str, reason: &'static str) {
+    pub fn inc_connection_closed(&self, transport: &'static str, reason: &'static str) {
         metrics::counter!(
             "receiver_connections_closed_total",
-            "transport" => transport.to_string(),
+            "transport" => transport,
             "reason" => reason
         )
         .increment(1);
@@ -797,12 +765,12 @@ impl Metrics {
 
     /// Record a connection, or a datagram, the IP filter refused on `transport`.
     #[inline]
-    pub fn inc_ip_filter_rejected(&self, transport: &str) {
+    pub fn inc_ip_filter_rejected(&self, transport: &'static str) {
         self.ip_filter_rejected_total
             .fetch_add(1, Ordering::Relaxed);
         metrics::counter!(
             "receiver_ip_filter_rejected_total",
-            "transport" => transport.to_string()
+            "transport" => transport
         )
         .increment(1);
     }
@@ -810,18 +778,18 @@ impl Metrics {
     /// Record a message on `transport` that was not valid UTF-8, and was kept
     /// with each invalid byte sequence replaced by U+FFFD.
     #[inline]
-    pub fn inc_lossy_decode(&self, transport: &str) {
+    pub fn inc_lossy_decode(&self, transport: &'static str) {
         self.lossy_decodes_total.fetch_add(1, Ordering::Relaxed);
         count_lossy_decode(transport);
     }
 
     /// Record a request the per-IP rate limit refused on `transport` (429).
     #[inline]
-    pub fn inc_rate_limited(&self, transport: &str) {
+    pub fn inc_rate_limited(&self, transport: &'static str) {
         self.rate_limited_total.fetch_add(1, Ordering::Relaxed);
         metrics::counter!(
             "receiver_rate_limited_total",
-            "transport" => transport.to_string()
+            "transport" => transport
         )
         .increment(1);
     }
@@ -943,15 +911,13 @@ impl Metrics {
     /// Called every second with the breaker's current state, so a transition
     /// is counted only when the state differs from the last one reported.
     #[inline]
-    pub fn set_circuit_state(&self, state: crate::buffer::CircuitState, failures: u32) {
+    pub fn set_circuit_state(&self, state: crate::buffer::CircuitState) {
         let (code, state_str) = match state {
             crate::buffer::CircuitState::Closed => (0, "closed"),
             crate::buffer::CircuitState::Open => (1, "open"),
             crate::buffer::CircuitState::HalfOpen => (2, "half_open"),
         };
         let previous = self.circuit_state.swap(code, Ordering::Relaxed);
-        self.circuit_consecutive_failures
-            .store(u64::from(failures), Ordering::Relaxed);
         if let Some(ref cb) = self.cb_group {
             cb.set_state("kafka", code);
             if previous != code {
@@ -1746,7 +1712,7 @@ mod tests {
             );
             // The breaker starts closed: the first Closed is no change.
             for state in [Closed, Closed, Open, Open, Open, HalfOpen, Closed, Closed] {
-                metrics.set_circuit_state(state, 0);
+                metrics.set_circuit_state(state);
             }
         });
 
@@ -1772,7 +1738,7 @@ mod tests {
             (HalfOpen, true),
             (Closed, false),
         ] {
-            metrics.set_circuit_state(state, 0);
+            metrics.set_circuit_state(state);
             metrics.update_scaling();
             assert_eq!(metrics.is_circuit_open(), down, "{state:?}");
             assert_eq!(metrics.scaling.snapshot().circuit_open, down, "{state:?}");

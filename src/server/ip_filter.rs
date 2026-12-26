@@ -131,7 +131,7 @@ impl IpFilter {
     /// refusal counts on `metrics`; the log line naming the listener is
     /// written at most once per `REJECTION_LOG_INTERVAL_MS`.
     #[must_use]
-    pub fn admits(&self, peer: SocketAddr, transport: &str, metrics: &Metrics) -> bool {
+    pub fn admits(&self, peer: SocketAddr, transport: &'static str, metrics: &Metrics) -> bool {
         if self.is_allowed(peer.ip()) {
             return true;
         }

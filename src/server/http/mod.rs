@@ -33,6 +33,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{MissedTickBehavior, timeout};
 use tokio_util::sync::CancellationToken;
 use tower::BoxError;
@@ -552,7 +553,7 @@ pub(crate) struct Accept {
 #[must_use]
 pub(crate) struct Admitted {
     _open: ConnectionGuard,
-    _slot: Slot,
+    _slot: OwnedSemaphorePermit,
 }
 
 impl Accept {
@@ -646,8 +647,7 @@ static ACCEPT_FAILURE_LOGGED: AtomicU64 = AtomicU64::new(0);
 /// The connection limits of one listener, from `server.connections`.
 #[derive(Clone)]
 pub(crate) struct ConnectionLimits {
-    open: Arc<AtomicUsize>,
-    max: usize,
+    places: Arc<Semaphore>,
     pub(crate) first_byte: Duration,
     pub(crate) frame: Duration,
     pub(crate) idle: Duration,
@@ -657,9 +657,12 @@ pub(crate) struct ConnectionLimits {
 
 impl ConnectionLimits {
     pub(crate) fn new(config: &crate::config::ConnectionsConfig) -> Self {
+        let places = match config.max_per_listener {
+            0 => Semaphore::MAX_PERMITS,
+            max => max.min(Semaphore::MAX_PERMITS),
+        };
         Self {
-            open: Arc::default(),
-            max: config.max_per_listener,
+            places: Arc::new(Semaphore::new(places)),
             first_byte: Duration::from_millis(config.first_byte_timeout_ms),
             frame: Duration::from_millis(config.frame_timeout_ms),
             idle: Duration::from_millis(config.idle_timeout_ms),
@@ -668,32 +671,9 @@ impl ConnectionLimits {
         }
     }
 
-    /// A place under the cap, `None` when the listener holds its most.
-    pub(crate) fn slot(&self) -> Option<Slot> {
-        let mut open = self.open.load(Ordering::Relaxed);
-        loop {
-            if self.max > 0 && open >= self.max {
-                return None;
-            }
-            match self.open.compare_exchange_weak(
-                open,
-                open + 1,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some(Slot(Arc::clone(&self.open))),
-                Err(now) => open = now,
-            }
-        }
-    }
-}
-
-/// One connection's place under its listener's cap, given back on drop.
-pub(crate) struct Slot(Arc<AtomicUsize>);
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+    /// A place under the cap until it drops, `None` when the listener holds its most.
+    fn slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.places).try_acquire_owned().ok()
     }
 }
 
@@ -1601,6 +1581,8 @@ mod tests {
 
         let shutdown = CancellationToken::new();
         let serving = ingest_server(&shutdown, AcknowledgementsConfig::new(false), false).await;
+        let places = Arc::clone(&serving.accept.limits.places);
+        let free = places.available_permits();
         let mut client = TcpStream::connect(serving.addr).await.unwrap();
         client
             .write_all(b"POST /ingest HTTP/1.1\r\nhost: x\r\ncontent-length: 7\r\n\r\n{\"a\"")
@@ -1611,11 +1593,7 @@ mod tests {
             .expect("the server is reading the body");
         shutdown.cancel();
         serving.task.await.unwrap().unwrap();
-        assert_eq!(
-            serving.accept.limits.open.load(Ordering::Acquire),
-            0,
-            "a task is left"
-        );
+        assert_eq!(places.available_permits(), free, "a task is left");
 
         // The connection may be gone already, so neither call has to work.
         let _ = client.write_all(b":1}").await;
@@ -1630,8 +1608,10 @@ mod tests {
     async fn a_silent_connection_does_not_delay_the_stop() {
         let shutdown = CancellationToken::new();
         let serving = ingest_server(&shutdown, AcknowledgementsConfig::new(false), false).await;
+        let places = Arc::clone(&serving.accept.limits.places);
+        let free = places.available_permits();
         let _silent = TcpStream::connect(serving.addr).await.unwrap();
-        while serving.accept.limits.open.load(Ordering::Acquire) == 0 {
+        while places.available_permits() == free {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         shutdown.cancel();

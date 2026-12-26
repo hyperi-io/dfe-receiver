@@ -2068,7 +2068,7 @@
           "default": 64
         },
         "udp_queue_size": {
-          "description": "Most bytes of UDP datagrams read and not yet through the pipeline, per\nUDP listener, on top of the pod's other memory. A read that finds the\nqueue full counts as dropped, reason `queue_full`. Must not be 0.",
+          "description": "Most bytes of UDP datagrams read and not yet through the pipeline, per\nUDP listener, on top of the pod's other memory. A read that doesn't fit\ncounts as dropped, reason `queue_full`. Must not be 0.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
@@ -2969,14 +2969,14 @@
           "default": "/var/spool/dfe/dlq"
         },
         "file_max_bytes": {
-          "description": "Rotate the DLQ file before a write that would take it past this many\nbytes. It rotates each day as well. 0 = by day alone.",
+          "description": "Rotate the DLQ file before a write that would take it past this many\nbytes. It rotates each day as well, and keeps no more of one record\nthan three quarters of this. 0 = by day alone, each record whole.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
           "default": 33554432
         },
         "file_max_files": {
-          "description": "Rotated DLQ files kept, the oldest deleted first. With\n`file_max_bytes` this bounds the disk the file DLQ takes: 960 MiB by\ndefault, inside the 1 GiB volume the chart mounts. 0 = no limit but\nthe 30 days every rotated file has.",
+          "description": "Rotated DLQ files kept, the oldest deleted first. With\n`file_max_bytes` this bounds the disk the file DLQ keeps: 960 MiB by\ndefault, inside the 1 GiB volume the chart mounts. 0 = no limit but\nthe 30 days every rotated file has.",
           "type": "integer",
           "format": "uint32",
           "minimum": 0,

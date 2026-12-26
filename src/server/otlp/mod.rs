@@ -523,7 +523,7 @@ async fn run_http_server(
         body: Bytes,
     ) -> Result<axum::response::Response> {
         let export = OtlpExport {
-            principal: principal.map(|Extension(p)| p),
+            principal,
             headers,
             body,
         };
@@ -541,7 +541,7 @@ async fn run_http_server(
         body: Bytes,
     ) -> Result<axum::response::Response> {
         let export = OtlpExport {
-            principal: principal.map(|Extension(p)| p),
+            principal,
             headers,
             body,
         };
@@ -559,7 +559,7 @@ async fn run_http_server(
         body: Bytes,
     ) -> Result<axum::response::Response> {
         let export = OtlpExport {
-            principal: principal.map(|Extension(p)| p),
+            principal,
             headers,
             body,
         };
@@ -643,7 +643,7 @@ async fn run_http_server(
 
 /// One OTLP/HTTP export as it arrived.
 struct OtlpExport {
-    principal: Option<Principal>,
+    principal: Option<axum::Extension<Principal>>,
     headers: axum::http::HeaderMap,
     body: bytes::Bytes,
 }
@@ -674,7 +674,7 @@ where
         .and_then(|request| convert(&request))
         .inspect_err(|e| count_refusal(metrics, TRANSPORT, e))?;
 
-    let ingest = sender(export.principal.as_ref());
+    let ingest = sender(export.principal.as_ref().map(|principal| &principal.0));
     let records = payloads.len();
     let outcome = state
         .pipeline

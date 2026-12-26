@@ -161,7 +161,7 @@ impl From<scalo::yaml::YamlError> for Error {
 
 impl From<serde_json::Error> for Error {
     fn from(err: serde_json::Error) -> Self {
-        Error::Validation(format!("JSON error: {err}"))
+        Error::Validation(format!("JSON error: {}", brief(err)))
     }
 }
 

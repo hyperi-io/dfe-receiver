@@ -20,13 +20,13 @@ The receiver serves Prometheus metrics on its metrics listener (`metrics.address
 | `receiver_lossy_decodes_total` | Counter | `transport` | Syslog messages and Fluent Forward records kept with invalid UTF-8 replaced by U+FFFD |
 | `receiver_validation_failures_total` | Counter | `reason` | Records refused by validation: `invalid_json`, `missing_field`, `nesting_too_deep`, `not_an_object` |
 | `receiver_auth_failures_total` | Counter | `reason` | Refused credentials |
-| `receiver_request_timeouts_total`, `receiver_body_size_rejected_total` | Counter | `transport` | 408s and 413s, the second with gRPC and Fluent Forward messages over their size limit |
+| `receiver_request_timeouts_total`, `receiver_body_size_rejected_total` | Counter | `transport` | 408s and 413s, the second with gRPC messages over their size limit and Fluent Forward messages over a size, entry or memory limit |
 | `receiver_rate_limited_total` | Counter | `transport` | 429s from `server.rate_limit` |
 | `receiver_ip_filter_rejected_total` | Counter | `transport` | Connections and datagrams the IP filter refused |
 | `receiver_unsupported_encoding_total` | Counter | `transport` | 415s for a `Content-Encoding` or media type the receiver does not read |
 | `receiver_tls_handshake_failures_total` | Counter | | Handshakes that failed or timed out |
 | `receiver_header_replaced_total` | Counter | `path` | Records whose `_timestamp_received`, `_source` or `_org_id` a sender wrote and the receiver replaced: `swap` for the byte swap, `parse` for the parse fallback |
-| `receiver_records_dropped_total` | Counter | `transport`, `reason` | Records dropped with no way to tell the sender: `unavailable` (the pipeline couldn't take a UDP record, or a GELF or Fluent Forward message had no room in memory), `rejected`, `shutdown`, `oversize`, `kernel`, `incomplete` (part of a frame in hand when a syslog TCP, GELF or Fluent Forward connection ended), `queue_full` (syslog UDP read while `syslog.udp_queue_size` bytes of datagrams already waited for the pipeline) |
+| `receiver_records_dropped_total` | Counter | `transport`, `reason` | Records dropped with no way to tell the sender: `unavailable` (the pipeline couldn't take a UDP record, or a GELF or Fluent Forward message had no room in memory), `rejected`, `shutdown`, `oversize`, `kernel`, `incomplete` (part of a frame in hand when a syslog TCP, GELF or Fluent Forward connection ended), `queue_full` (a syslog UDP read that didn't fit in `syslog.udp_queue_size`) |
 | `records_received_total` | Counter | | Records, counted once when a listener first offers each to the pipeline |
 | `records_processed_total` / `records_delivered_total` | Counter | | Records the pipeline took |
 | `records_error_total` | Counter | | Records refused for good |

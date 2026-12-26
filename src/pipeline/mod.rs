@@ -1159,26 +1159,15 @@ impl PipelineState {
     /// whole batch.
     pub async fn process_reserved(
         &self,
-        // Declared first, so a cancelled request drops it after the records.
-        mut reserved: Reservation,
+        reserved: Reservation,
         payloads: Vec<Bytes>,
         acks: &Acks,
         sender_deadline: Option<Duration>,
         ingest: &Ingest,
     ) -> BatchOutcome {
-        let outcome = self
-            .run(
-                &payloads,
-                Target::Routed,
-                ingest,
-                Some((acks, sender_deadline)),
-                Offer::First,
-                Some(&mut reserved),
-            )
-            .await;
-        drop(payloads);
-        drop(reserved);
-        outcome
+        let hold = (acks, sender_deadline);
+        self.run_owned(reserved, payloads, Target::Routed, ingest, hold)
+            .await
     }
 
     /// [`process_reserved`](Self::process_reserved) for a stream listener's
@@ -1210,22 +1199,32 @@ impl PipelineState {
     /// a valid record is accepted and dropped.
     pub async fn process_batch_to_topic(
         &self,
-        mut reserved: Reservation,
+        reserved: Reservation,
         payloads: Vec<Bytes>,
         topic: &str,
         source: &str,
         acks: &Acks,
         ingest: &Ingest,
     ) -> BatchOutcome {
+        let target = Target::Topic { topic, source };
+        self.run_owned(reserved, payloads, target, ingest, (acks, None))
+            .await
+    }
+
+    /// [`run`](Self::run) a whole request's records once, freeing them before
+    /// what it reserved.
+    async fn run_owned(
+        &self,
+        // Declared first, so a cancelled request drops it after the records.
+        mut reserved: Reservation,
+        payloads: Vec<Bytes>,
+        target: Target<'_>,
+        ingest: &Ingest,
+        hold: (&Acks, Option<Duration>),
+    ) -> BatchOutcome {
+        let (first, holding) = (Offer::First, Some(&mut reserved));
         let outcome = self
-            .run(
-                &payloads,
-                Target::Topic { topic, source },
-                ingest,
-                Some((acks, None)),
-                Offer::First,
-                Some(&mut reserved),
-            )
+            .run(&payloads, target, ingest, Some(hold), first, holding)
             .await;
         drop(payloads);
         drop(reserved);
@@ -1904,7 +1903,7 @@ impl PipelineState {
                 held += stats.queue_size as u64;
                 spilled += stats.queued_total;
                 drained += stats.drained_total;
-                metrics.set_circuit_state(stats.circuit_state, stats.consecutive_failures);
+                metrics.set_circuit_state(stats.circuit_state);
             }
         }
 

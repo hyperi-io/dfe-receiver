@@ -545,8 +545,9 @@ routing:
     # How long a DLQ flush or shutdown waits for Kafka to ack queued entries, in
     # milliseconds. Unset keeps scalo's default.
     # kafka_send_timeout_ms: 10000
-    # The file DLQ keeps this many rotated files of this many bytes, and one
-    # more it writes to. Keep their total under the volume's size limit.
+    # The file DLQ keeps this many rotated files of this many bytes, one more it
+    # writes to and one it compresses into. Keep the total under the volume's
+    # size limit.
     file_max_bytes: 33554432
     file_max_files: 29
 

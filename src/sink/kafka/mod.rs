@@ -10,21 +10,20 @@
 //!
 //! Batching and compression stay librdkafka's, configured by scalo's
 //! `producer_client_config`, the builder scalo's `KafkaProducer` uses. The
-//! producer is constructed here rather than taken from scalo because the
-//! delivery callback lives on the context handed to librdkafka at creation and
-//! scalo's context has no delivery body (scalo-rs#26). That builder applies no
-//! provider preset and checks only the TLS settings, so the config goes through
+//! producer is constructed here rather than taken from scalo because a delivery
+//! report has to settle the record it is for, and scalo's context sends no
+//! opaque with one to say which that is. That builder applies no provider
+//! preset and checks only the TLS settings, so the config goes through
 //! [`crate::config::checked_client_config`] first, as `KafkaTransport::new`
 //! checks its own.
 //!
-//! Owning the context is what makes a broker-side refusal visible. `send`
-//! returns once the record is QUEUED; whether a broker ever took it arrives
-//! later on the delivery report, which is where
+//! `send` returns once the record is QUEUED. Whether a broker ever took it
+//! arrives later on the delivery report, where
 //! `receiver_kafka_delivery_failures_total` and the sink's health flag come
 //! from. [`KafkaSink::confirm`] carries a confirmation with the record, for a
-//! held request or a spooled record, and the report answers it. A record answered at enqueue that
-//! librdkafka gives up on is queued again, and one the report refuses
-//! otherwise is dead-lettered, since its sender holds no copy.
+//! held request or a spooled record, and the report answers it. A record
+//! answered at enqueue that librdkafka gives up on is queued again, and one the
+//! report refuses otherwise is dead-lettered, since its sender holds no copy.
 //! Enqueue counters and the per-send duration histogram stay on the enqueue.
 
 use crossbeam_utils::CachePadded;

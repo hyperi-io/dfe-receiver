@@ -8,13 +8,11 @@
 
 //! What one protobuf request takes in memory, estimated on the wire.
 //!
-//! A message can cost two bytes on the wire and hundreds once decoded, and a
-//! message the converter copies into every record beneath it, such as an OTLP
-//! resource, multiplies by the record count. So a body within the size limit
-//! can still take gigabytes. The walk here reads the wire along the fields a
-//! [`Shape`] names and adds up what prost will allocate, the JSON values the
-//! converter builds and the text it writes. [`BudgetCodec`] runs it on a gRPC
-//! listener, before prost allocates anything.
+//! A request's size on the wire doesn't bound what it takes decoded, or once
+//! what its records share is copied into each. The walk here reads the wire
+//! along the fields a [`Shape`] names and adds up what prost will allocate, the
+//! JSON values the converter builds and the text it writes. [`BudgetCodec`]
+//! runs it on a gRPC listener, before prost allocates anything.
 
 use std::marker::PhantomData;
 
@@ -26,7 +24,7 @@ use tonic::codec::{BufferSettings, Codec, DecodeBuf, Decoder};
 use tonic_prost::ProstEncoder;
 
 use crate::error::{Error, Result};
-use crate::server::charged;
+use crate::server::{charged, estimate};
 
 /// Most records -- log records, spans, metric data points, samples -- one
 /// request may carry, the same as one batched `/ingest` request.
@@ -505,12 +503,7 @@ pub fn admit(body: &[u8], shape: &Shape, what: &str, cap: usize) -> Result<usize
     let estimate = convert
         .max(send_bytes(rows.text, rows.count))
         .saturating_add(FIXED);
-    if estimate > cap {
-        return Err(refuse(&format!(
-            "would take {estimate} bytes of memory, past the {cap} of {SETTING}"
-        )));
-    }
-    Ok(estimate)
+    estimate::admit(estimate, what, cap)
 }
 
 /// One field on the wire: its tag and what it holds.

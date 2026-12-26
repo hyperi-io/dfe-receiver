@@ -16,9 +16,11 @@
 #![allow(clippy::unwrap_used)]
 #![cfg(feature = "otlp")]
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::http::header::CONTENT_ENCODING;
 use bytes::Bytes;
 use dfe_receiver::config::raw_capture::{OversizePolicy, RawCaptureConfig};
 use dfe_receiver::config::{Config, SharedConfig, autoparse};
@@ -28,15 +30,20 @@ use dfe_receiver::pipeline::PipelineState;
 use dfe_receiver::pipeline::reserve::DEFAULT_CAP;
 use dfe_receiver::server::autoparse::Autoparser;
 use dfe_receiver::server::budget::{self, Budgeted, MAX_RECORDS};
+use dfe_receiver::server::content_encoding;
 use dfe_receiver::server::estimate::{self, Tally};
+use dfe_receiver::server::flow::decoder::FlowDecoder;
+use dfe_receiver::server::flow::dispatch::ProtocolKind;
 use dfe_receiver::server::fluent::convert::fluent_to_json;
 use dfe_receiver::server::gelf::convert::gelf_to_json;
 use dfe_receiver::server::http::{autoparse_lines, split_batch_body};
+use dfe_receiver::server::lumberjack::codec::read_frame;
 use dfe_receiver::server::otlp::convert::{
     OtlpMode, convert_logs, convert_metrics, convert_traces,
 };
 use dfe_receiver::server::prometheus_rw::convert::{PrometheusRwMode, write_request_to_json};
 use dfe_receiver::server::prometheus_rw::{self, proto};
+use dfe_receiver::server::sflow::decoder::SflowDecoder;
 use dfe_receiver::server::splunk_hec::convert::{
     RawMetadata, hec_event_to_json, parse_hec_events, raw_lines, raw_to_json,
 };
@@ -1170,15 +1177,13 @@ fn a_fluent_message_holds_no_more_than_its_estimate() {
     }
 }
 
-/// Read a request with one part of it `LONG`. One that is refused is refused in
-/// a short text, and in no more memory than `copies` of that part.
+/// A request with one part of it `LONG` is refused in a short text, and in no
+/// more memory than `copies` of that part.
 #[allow(clippy::cast_precision_loss)]
 fn refused_briefly(what: &str, copies: f64, read: impl Fn() -> std::result::Result<(), String>) {
     let mut refused = Ok(());
     let info = allocation_counter::measure(|| refused = read());
-    let Err(text) = refused else {
-        return;
-    };
+    let text = refused.expect_err(what);
     let start: String = text.chars().take(80).collect();
     assert!(
         text.len() < 1024,
@@ -1198,30 +1203,64 @@ fn a_refusal_does_not_repeat_the_request() {
     use rmpv::Value;
     let text = "x".repeat(LONG);
 
-    let gelf = serde_json::json!({"version": "1.1", "host": "h", "short_message": "m", "level": 6});
-    let hec = serde_json::json!({
-        "event": "e", "time": 1, "host": "h", "source": "s", "sourcetype": "t", "index": "i",
-        "fields": {"a": "b"},
+    let bare = serde_json::Value::from(text.as_str()).to_string();
+    refused_briefly("gelf", 0.1, || {
+        gelf_to_json(bare.as_bytes())
+            .map(drop)
+            .map_err(|e| e.to_string())
     });
-    for (name, valid) in [("gelf", gelf), ("hec", hec)] {
-        let long = serde_json::Value::from(text.as_str());
-        let mut bodies = vec![long.to_string()];
-        for key in valid.as_object().unwrap().keys() {
-            let mut body = valid.clone();
-            body[key] = long.clone();
-            bodies.push(body.to_string());
-        }
-        for (at, body) in bodies.iter().enumerate() {
-            refused_briefly(&format!("{name} {at}"), 1.5, || match name {
-                "gelf" => gelf_to_json(body.as_bytes())
-                    .map(drop)
-                    .map_err(|e| e.to_string()),
-                _ => parse_hec_events(body.as_bytes())
-                    .map(drop)
-                    .map_err(|e| e.to_string()),
-            });
-        }
+    let list = format!("[1{}]", ",1".repeat(LONG / 2));
+    let mut hec = vec![bare.clone()];
+    for field in ["time", "fields"] {
+        hec.extend([&bare, &list].map(|long| format!(r#"{{"event":"e","{field}":{long}}}"#)));
     }
+    for (at, body) in hec.iter().enumerate() {
+        refused_briefly(&format!("hec {at}"), 0.1, || {
+            parse_hec_events(body.as_bytes())
+                .map(drop)
+                .map_err(|e| e.to_string())
+        });
+    }
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(CONTENT_ENCODING, text.parse().unwrap());
+    refused_briefly("content encoding", 0.1, || {
+        content_encoding::decode(&headers, &[], LONG)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+
+    let unreadable = vec![0xff; LONG];
+    refused_briefly("otlp", 0.1, || {
+        estimate_of::<ExportLogsServiceRequest>(&unreadable).unwrap();
+        ExportLogsServiceRequest::decode(&unreadable[..])
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    refused_briefly("remote write", 0.1, || {
+        prometheus_rw::decompress(&unreadable)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    refused_briefly("lumberjack", 0.1, || {
+        runtime
+            .block_on(read_frame(&mut &unreadable[..]))
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    refused_briefly("sflow", 0.1, || {
+        SflowDecoder::new()
+            .decode(
+                &unreadable,
+                Ipv4Addr::LOCALHOST.into(),
+                ProtocolKind::SflowV5,
+            )
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
 
     let options = |codec: Value| Value::Map(vec![("compressed".into(), codec)]);
     let valid = [
@@ -1236,6 +1275,13 @@ fn a_refusal_does_not_repeat_the_request() {
         Value::Map(vec![(text.as_str().into(), text.as_str().into())]),
     ] {
         for at in 0..=valid.len() {
+            // A long tag, a list of entries, a record and unread options are all taken.
+            if matches!(
+                (at, &long),
+                (0, Value::String(_)) | (1, Value::Array(_) | Value::Map(_)) | (2, _)
+            ) {
+                continue;
+            }
             let mut message = valid.to_vec();
             if let Some(part) = message.get_mut(at) {
                 *part = long.clone();

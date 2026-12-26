@@ -9,13 +9,12 @@
 //! Bind a TCP listener whose connections have a fixed receive buffer, and
 //! sample the failures those connections log.
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::{fmt, io};
 
 use scalo::logger::log_sampled;
 use tokio::net::{TcpListener, TcpSocket};
-use tracing::warn;
 
 /// `SO_RCVBUF` for each connection, fixed because the kernel charges what it
 /// buffers to the pod and the memory guard can't refuse it.
@@ -48,38 +47,30 @@ impl Sampled {
         Self(AtomicU64::new(0))
     }
 
-    /// Count `peer`'s failure, and log `what` it was where the sample has it.
-    pub(crate) fn warn(&self, peer: SocketAddr, error: impl fmt::Display, what: &str) {
-        if log_sampled(&self.0, 100) {
-            let total = self.0.load(Ordering::Relaxed);
-            warn!(peer = %peer, error = %error, total, "{what} (1 in 100)");
-        }
+    /// Count a failure, returning how many there have been where this one is to
+    /// be logged. The caller logs it, so the line has the listener's own target.
+    pub(crate) fn due(&self) -> Option<u64> {
+        log_sampled(&self.0, 100).then(|| self.0.load(Ordering::Relaxed))
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use socket2::SockRef;
-    use tokio::net::TcpStream;
 
     #[test]
     fn a_failure_is_logged_once_and_then_one_in_a_hundred() {
-        let lines = crate::metrics::testing::capture_logs();
         let failures = Sampled::new();
-        for _ in 0..250 {
-            failures.warn(SocketAddr::from(([127, 0, 0, 1], 9)), "cut", "read error");
-        }
-        let log = lines.text();
-        let totals: Vec<&str> = log
-            .lines()
-            .filter_map(|line| line.rsplit(|c: char| !c.is_ascii_digit()).next())
-            .collect();
-        assert_eq!(totals, ["1", "100", "200"], "{log}");
+        let logged: Vec<u64> = (0..250).filter_map(|_| failures.due()).collect();
+        assert_eq!(logged, [1, 100, 200]);
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn an_accepted_connection_inherits_the_receive_buffer() {
+        use socket2::SockRef;
+        use tokio::net::TcpStream;
+
         // The IPv6 wildcard takes IPv4 clients too, as `TcpListener::bind` leaves it.
         for any in ["127.0.0.1:0", "[::]:0"] {
             let listener = listen(any.parse().unwrap()).unwrap();

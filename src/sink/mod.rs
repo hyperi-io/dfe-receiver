@@ -66,16 +66,7 @@ pub trait Sink: Send + Sync {
     /// not sent and the caller decides what follows. The default sends one at
     /// a time.
     async fn send_each(&self, topic: &str, payloads: &[Bytes]) -> Vec<Result<()>> {
-        let mut answers = Vec::with_capacity(payloads.len());
-        for payload in payloads {
-            let answer = self.send(topic, payload.clone()).await;
-            let stops = answer.is_err();
-            answers.push(answer);
-            if stops {
-                break;
-            }
-        }
-        answers
+        one_at_a_time(self, topic, payloads).await
     }
 
     /// Send a message and hand back the sink's later answer on whether it was
@@ -104,6 +95,24 @@ pub trait Sink: Send + Sync {
     /// Whether the sink is up, as reported: down from a failure until the next
     /// success, however long that takes. Admission is the sink's own `admits`.
     fn is_healthy(&self) -> bool;
+}
+
+/// Send `payloads` in turn, with each answer up to the first failure.
+async fn one_at_a_time<S: Sink + ?Sized>(
+    sink: &S,
+    topic: &str,
+    payloads: &[Bytes],
+) -> Vec<Result<()>> {
+    let mut answers = Vec::with_capacity(payloads.len());
+    for payload in payloads {
+        let answer = sink.send(topic, payload.clone()).await;
+        let stops = answer.is_err();
+        answers.push(answer);
+        if stops {
+            break;
+        }
+    }
+    answers
 }
 
 /// A sink's answer, once it has one, on whether a message it took was

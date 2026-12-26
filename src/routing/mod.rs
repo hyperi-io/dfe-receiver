@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
-use scalo::grippo::json::{Edit, KeyError};
+use scalo::grippo::json::Edit;
 use scalo::rules::{
     Batch, Clamp, CompileOptions, FieldPath, FieldSource, JsonPayload, Lookup, Outcome, RuleConfig,
     RuleSet, SetAction, TargetId,
@@ -157,15 +157,8 @@ pub fn strip_org_id(payload: Bytes) -> Result<Bytes> {
     {
         return Ok(payload);
     }
-    let failed = |e: KeyError| {
-        Error::Validation(format!(
-            "record carries an _org_id that cannot be removed: {e}"
-        ))
-    };
-    let stripped = header::splice(&payload, &[Edit::strip(ORG_FIELD)]).map_err(|e| match e {
-        KeyError::NotAnObject(_) => Error::Validation(crate::validation::NOT_AN_OBJECT.into()),
-        e => failed(e),
-    })?;
+    let stripped = header::splice(&payload, &[Edit::strip(ORG_FIELD)])
+        .map_err(|e| header::unspliced("record carries an _org_id that cannot be removed", &e))?;
     // The key was spelled in a value or nested, so nothing was written.
     if stripped.len() == payload.len() {
         return Ok(stripped);

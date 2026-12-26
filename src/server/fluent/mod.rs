@@ -17,6 +17,7 @@
 pub mod convert;
 pub mod scan;
 
+use std::fmt;
 use std::future::poll_fn;
 use std::io;
 use std::mem::MaybeUninit;
@@ -30,7 +31,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use scalo::backoff::Backoff;
 use scalo::logger::log_debounced;
-use scalo::tls::{ServerTls, ServerTlsOptions};
+use scalo::tls::ServerTlsOptions;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -42,14 +43,12 @@ use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::reserve::REFUSAL_LOG_INTERVAL_MS;
 use crate::pipeline::{Acks, PipelineState, Reservation, growing, trim};
 use crate::server::charged::ReserveLayer;
-use crate::server::drain::Connections;
 use crate::server::estimate::{Tally, UNCOUNTED};
-use crate::server::frame_clock::{Clocked, Quiet, keep_alive};
+use crate::server::frame_clock::{Clocked, Quiet};
 use crate::server::hold::hold_until_settled;
-use crate::server::http::{Accept, ConnectionLimits};
-use crate::server::ip_filter::IpFilter;
+use crate::server::http::Accept;
 use crate::server::listen::{Sampled, listen};
-use crate::server::tls::handshake;
+use crate::server::raw_tcp::{RawTcp, Serve};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
 use convert::{Refused, Wire, extract_chunk_id, unsupported_compression};
@@ -60,6 +59,8 @@ const TRANSPORT: &str = "fluent";
 
 static NOT_TAKEN_LOGGED: AtomicU64 = AtomicU64::new(0);
 static READ_FAILED: Sampled = Sampled::new();
+static ACK_FAILED: Sampled = Sampled::new();
+static UNREADABLE: Sampled = Sampled::new();
 static OVERSIZE: Sampled = Sampled::new();
 static UNSUPPORTED: Sampled = Sampled::new();
 static NO_ROOM: Sampled = Sampled::new();
@@ -78,9 +79,27 @@ async fn send_ack<S: AsyncWrite + Unpin>(stream: &mut S, chunk: &str, peer_addr:
     let mut ack_buf = Vec::new();
     if rmpv::encode::write_value(&mut ack_buf, &ack).is_ok()
         && let Err(e) = stream.write_all(&ack_buf).await
+        && let Some(total) = ACK_FAILED.due()
     {
-        debug!(peer = %peer_addr, error = %e, "Failed to send Fluent ACK");
+        warn!(peer = %peer_addr, error = %e, total, "Failed to send Fluent ACK (1 in 100)");
     }
+}
+
+/// Count and log a message of `bytes`, whole or not yet, that is over `limit`.
+fn refuse_oversize(bytes: usize, limit: usize, peer_addr: SocketAddr, metrics: &Metrics) {
+    metrics.inc_body_size_rejected(TRANSPORT);
+    if let Some(total) = OVERSIZE.due() {
+        warn!(peer = %peer_addr, bytes, limit, total, "Fluent Forward message exceeded max size, closing connection (1 in 100)");
+    }
+}
+
+/// Count and log a message that can't be read, for `why`.
+fn refuse_unreadable(why: impl fmt::Display, peer_addr: SocketAddr, metrics: &Metrics) {
+    if let Some(total) = UNREADABLE.due() {
+        warn!(peer = %peer_addr, error = %why, total, "Fluent Forward message can't be read, closing the connection (1 in 100)");
+    }
+    metrics.inc_parse_failure(TRANSPORT);
+    metrics.inc_requests_error(TRANSPORT);
 }
 
 /// What one message off the wire came to.
@@ -215,7 +234,7 @@ async fn read_more<S: AsyncRead + Unpin>(
 /// chunk". So does one past a limit, or that finds no room to decode once
 /// [`Room`] gives up. A message without `chunk` has no ack to withhold, so it is
 /// held, and the socket not read, until there is room for it and the pipeline
-/// takes its records. One that can't be read is dropped, and the next one read.
+/// takes its records. One that isn't Forward is dropped, and the next one read.
 #[allow(clippy::too_many_arguments)]
 async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: Clocked<S>,
@@ -249,7 +268,9 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     }
                     Ok(n) => n,
                     Err(e) => {
-                        READ_FAILED.warn(peer_addr, e, "Fluent Forward read error");
+                        if let Some(total) = READ_FAILED.due() {
+                            warn!(peer = %peer_addr, error = %e, total, "Fluent Forward read error (1 in 100)");
+                        }
                         break;
                     }
                 };
@@ -265,18 +286,15 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         Scan::Complete(len) => len,
                         Scan::Incomplete => break,
                         refused @ (Scan::OverBudget | Scan::Malformed) => {
-                            debug!(peer = %peer_addr, scan = ?refused, "Fluent Forward message refused, closing the connection");
                             metrics.inc_requests_total("fluent");
-                            metrics.inc_parse_failure("fluent");
-                            metrics.inc_requests_error("fluent");
+                            refuse_unreadable(format_args!("{refused:?}"), peer_addr, &metrics);
                             return;
                         }
                     };
                     metrics.inc_requests_total("fluent");
                     if consumed > max_buffer_size {
-                        OVERSIZE.warn(peer_addr, format_args!("{consumed} bytes, over {max_buffer_size}"), "Fluent Forward message exceeded max size, closing connection");
+                        refuse_oversize(consumed, max_buffer_size, peer_addr, &metrics);
                         metrics.inc_requests_error("fluent");
-                        metrics.inc_body_size_rejected("fluent");
                         count_unread(&pending[done..], DropReason::Oversize, &metrics);
                         return;
                     }
@@ -290,14 +308,14 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     let (chunk_id, records) = match read {
                         Read::Message(chunk_id, records) => (chunk_id, records),
                         Read::Undecodable(e) => {
-                            debug!(peer = %peer_addr, error = %e, "Fluent Forward message does not decode, closing the connection");
-                            metrics.inc_parse_failure("fluent");
-                            metrics.inc_requests_error("fluent");
+                            refuse_unreadable(e, peer_addr, &metrics);
                             return;
                         }
                         // Not acknowledged, so the sender keeps the chunk and resends.
                         Read::Unsupported(codec) => {
-                            UNSUPPORTED.warn(peer_addr, format_args!("codec {codec:?}"), "Fluent Forward chunk uses an unsupported compression codec (gzip only), closing the connection without an ack");
+                            if let Some(total) = UNSUPPORTED.due() {
+                                warn!(peer = %peer_addr, codec = ?codec, total, "Fluent Forward chunk uses an unsupported compression codec (gzip only), closing the connection without an ack (1 in 100)");
+                            }
                             metrics.inc_parse_failure("fluent");
                             metrics.inc_requests_error("fluent");
                             return;
@@ -371,13 +389,13 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 pending.drain(..done);
                 // The limit is on what is left: whole messages read with it are gone.
                 if pending.len() > max_buffer_size {
-                    let error = format_args!("{} bytes, over {max_buffer_size}", pending.len());
-                    OVERSIZE.warn(peer_addr, error, "Fluent Forward buffer exceeded max size, closing connection");
+                    refuse_oversize(pending.len(), max_buffer_size, peer_addr, &metrics);
                     break;
                 }
                 if !buffered.resize(growing(pending.len())) {
-                    let error = format_args!("{} bytes", pending.len());
-                    NO_ROOM.warn(peer_addr, error, "Fluent Forward message does not fit the memory limit, closing connection");
+                    if let Some(total) = NO_ROOM.due() {
+                        warn!(peer = %peer_addr, bytes = pending.len(), total, "Fluent Forward message does not fit the memory limit, closing connection (1 in 100)");
+                    }
                     metrics.record_backpressure();
                     break;
                 }
@@ -390,120 +408,36 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     metrics.add_records_dropped(TRANSPORT, DropReason::Incomplete, cut);
 }
 
-// ---------------------------------------------------------------------------
-// TCP listener
-// ---------------------------------------------------------------------------
-
-#[allow(clippy::too_many_arguments)]
-async fn run_tcp(
-    bind_addr: SocketAddr,
+/// What each connection reads with.
+#[derive(Clone)]
+struct Connection {
+    room: Room,
     pipeline: Arc<PipelineState>,
-    metrics: Arc<Metrics>,
     acks: Acks,
-    shutdown: CancellationToken,
-    tls: Option<ServerTls>,
     max_buffer_size: usize,
-    ip_filter: IpFilter,
-    bound: BoundAddr,
-    quiet: Quiet,
-) -> Result<()> {
-    let listener = listen(bind_addr)
-        .map_err(|e| Error::Server(format!("failed to bind Fluent Forward listener: {e}")))?;
-    let _serving = bound.publish(&listener.local_addr());
+    idle: Option<Duration>,
+}
 
-    let tls_enabled = tls.is_some();
-    info!(addr = %bind_addr, tls = tls_enabled, "Fluent Forward listener started");
-
-    let limits = pipeline.config().server.connections;
-    let accept = Accept {
-        ip_filter,
-        metrics: metrics.clone(),
-        transport: TRANSPORT,
-        limits: ConnectionLimits::new(&limits),
-    };
-    let room = Room {
-        reserve: ReserveLayer::new(
-            pipeline.clone(),
-            metrics.clone(),
-            TRANSPORT,
-            max_buffer_size,
-        ),
-        patience: Duration::from_millis(limits.frame_timeout_ms),
-    };
-
-    let connections = Connections::default();
-    loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => {
-                info!("Fluent Forward listener stopping");
-                break;
-            }
-            result = listener.accept() => {
-                let (stream, peer_addr) = match result {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        accept.failed(&e).await;
-                        continue;
-                    }
-                };
-
-                // Reject before the TLS handshake and before any msgpack is read.
-                let Some(open) = accept.admit(peer_addr) else {
-                    drop(stream);
-                    continue;
-                };
-                if let Some(idle) = quiet.keepalive
-                    && let Err(e) = keep_alive(&stream, idle)
-                {
-                    debug!(peer = %peer_addr, error = %e, "keepalive not set");
-                }
-
-                let room = room.clone();
-                let pipeline = pipeline.clone();
-                let metrics = metrics.clone();
-                let acks = acks.clone();
-                let conn_shutdown = shutdown.clone();
-                let accept = accept.clone();
-
-                if let Some(ref tls) = tls {
-                    let tls = tls.clone();
-                    let stopping = shutdown.clone();
-                    connections.spawn(async move {
-                        let _open = open;
-                        if !accept.first_byte(&stream, &stopping).await {
-                            return;
-                        }
-                        let secured = handshake(&tls, stream, peer_addr, &metrics);
-                        let Some(Some(tls_stream)) = stopping.run_until_cancelled(secured).await else {
-                            return;
-                        };
-
-                        handle_tcp_connection(
-                            accept.clock(tls_stream).closing_idle(quiet.idle), room, pipeline, metrics, acks, conn_shutdown, peer_addr,
-                            max_buffer_size,
-                        ).await;
-                    });
-                } else {
-                    let stopping = shutdown.clone();
-                    connections.spawn(async move {
-                        let _open = open;
-                        if !accept.first_byte(&stream, &stopping).await {
-                            return;
-                        }
-                        handle_tcp_connection(
-                            accept.clock(stream).closing_idle(quiet.idle), room, pipeline, metrics, acks, conn_shutdown, peer_addr,
-                            max_buffer_size,
-                        ).await;
-                    });
-                }
-            }
-        }
+impl Serve for Connection {
+    async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        self,
+        stream: S,
+        peer: SocketAddr,
+        accept: Accept,
+        shutdown: CancellationToken,
+    ) {
+        handle_tcp_connection(
+            accept.clock(stream).closing_idle(self.idle),
+            self.room,
+            self.pipeline,
+            accept.metrics,
+            self.acks,
+            shutdown,
+            peer,
+            self.max_buffer_size,
+        )
+        .await;
     }
-
-    drop(listener);
-    connections.drain(TRANSPORT).await;
-
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -556,34 +490,46 @@ impl ProtocolHandler for FluentHandler {
             .parse()
             .map_err(|e| Error::Config(format!("invalid Fluent Forward bind address: {e}")))?;
 
-        let tls = super::tls::load_server_tls(
-            &self.config.tls,
-            &self.pipeline.config().server.connections,
-            ServerTlsOptions::default(),
-        )
-        .await?;
-
-        // Forward carries no credential, so the IP filter and the TLS
-        // handshake are the whole admission surface on this port.
-        let ip_filter = IpFilter::from_config(&self.pipeline.config().server.ip_filter);
+        let server = self.pipeline.config().server;
+        let options = ServerTlsOptions::default();
+        let tls =
+            super::tls::load_server_tls(&self.config.tls, &server.connections, options).await?;
 
         let acks = self
             .pipeline
             .acks("fluent", self.config.acknowledgements, None);
 
-        run_tcp(
-            addr,
-            self.pipeline.clone(),
-            self.metrics.clone(),
+        let listener = listen(addr)
+            .map_err(|e| Error::Server(format!("failed to bind Fluent Forward listener: {e}")))?;
+        let _serving = self.bound.publish(&listener.local_addr());
+        info!(addr = %addr, tls = tls.is_some(), "Fluent Forward listener started");
+
+        let max_buffer_size = self.config.max_message_size;
+        let quiet = Quiet::new(self.config.idle_timeout_ms, self.config.tcp_keepalive_secs);
+        let connection = Connection {
+            room: Room {
+                reserve: ReserveLayer::new(
+                    self.pipeline.clone(),
+                    self.metrics.clone(),
+                    TRANSPORT,
+                    max_buffer_size,
+                ),
+                patience: Duration::from_millis(server.connections.frame_timeout_ms),
+            },
+            pipeline: self.pipeline.clone(),
             acks,
-            shutdown,
+            max_buffer_size,
+            idle: quiet.idle,
+        };
+        let listening = RawTcp {
+            name: "Fluent Forward listener".into(),
+            // Forward carries no credential, so the IP filter and the TLS
+            // handshake are the whole admission surface on this port.
+            accept: Accept::new(&server, self.metrics.clone(), TRANSPORT),
             tls,
-            self.config.max_message_size,
-            ip_filter,
-            self.bound.clone(),
-            Quiet::new(self.config.idle_timeout_ms, self.config.tcp_keepalive_secs),
-        )
-        .await?;
+            keepalive: quiet.keepalive,
+        };
+        listening.run(listener, connection, shutdown).await;
 
         info!("Fluent Forward server stopped");
         Ok(())
@@ -750,6 +696,46 @@ mod tests {
                 (taken, dropped),
                 "{chunk:?}"
             );
+        }
+    }
+
+    /// A message past the size limit counts as oversize before it is whole.
+    #[tokio::test]
+    async fn an_unfinished_message_past_the_size_limit_counts_as_oversize() {
+        let pipeline = Arc::new(pipeline(64 << 20, 0).await);
+        let metrics = Arc::new(Metrics::default());
+        let shutdown = CancellationToken::new();
+        let (mut client, connection) = connect(&pipeline, &metrics, &shutdown);
+        let message = forward(12_000, None);
+        assert!(message.len() > 1 << 20);
+        // The connection may close before it has read all of this.
+        let _ = client.write_all(&message[..message.len() - 1]).await;
+        drop(client);
+        connection.await.unwrap();
+        assert_eq!(metrics.get_body_size_rejected_total(), 1);
+        assert_eq!(metrics.get_records_dropped(), 1);
+    }
+
+    /// A connection that fails is logged for an operator, sampled.
+    #[tokio::test]
+    async fn a_connection_that_fails_is_logged() {
+        let lines = crate::metrics::testing::capture_logs();
+        let pipeline = Arc::new(pipeline(4 << 20, 0).await);
+        let metrics = Arc::new(Metrics::default());
+        let shutdown = CancellationToken::new();
+        let unreadable = vec![0x91, 0xc1];
+        for (sent, logged) in [
+            (unreadable, "Fluent Forward message can't be read"),
+            (forward(1, Some("id")), "Failed to send Fluent ACK"),
+        ] {
+            // One in 100 is logged.
+            for _ in 0..100 {
+                let (mut client, connection) = connect(&pipeline, &metrics, &shutdown);
+                client.write_all(&sent).await.unwrap();
+                drop(client);
+                connection.await.unwrap();
+            }
+            assert!(lines.text().contains(logged), "{logged}");
         }
     }
 

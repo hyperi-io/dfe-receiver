@@ -1900,8 +1900,8 @@ pub struct SyslogConfig {
     pub udp_batch_size: usize,
 
     /// Most bytes of UDP datagrams read and not yet through the pipeline, per
-    /// UDP listener, on top of the pod's other memory. A read that finds the
-    /// queue full counts as dropped, reason `queue_full`. Must not be 0.
+    /// UDP listener, on top of the pod's other memory. A read that doesn't fit
+    /// counts as dropped, reason `queue_full`. Must not be 0.
     pub udp_queue_size: usize,
 
     /// Seconds a TCP or TLS connection may be quiet before keepalive probes
@@ -2561,11 +2561,12 @@ pub struct DlqConfig {
     pub file_path: String,
 
     /// Rotate the DLQ file before a write that would take it past this many
-    /// bytes. It rotates each day as well. 0 = by day alone.
+    /// bytes. It rotates each day as well, and keeps no more of one record
+    /// than three quarters of this. 0 = by day alone, each record whole.
     pub file_max_bytes: u64,
 
     /// Rotated DLQ files kept, the oldest deleted first. With
-    /// `file_max_bytes` this bounds the disk the file DLQ takes: 960 MiB by
+    /// `file_max_bytes` this bounds the disk the file DLQ keeps: 960 MiB by
     /// default, inside the 1 GiB volume the chart mounts. 0 = no limit but
     /// the 30 days every rotated file has.
     pub file_max_files: u32,
@@ -2620,12 +2621,18 @@ impl DlqConfig {
 
         let kafka_defaults = KafkaDlqConfig::default();
         let defaults = scalo::dlq::DlqConfig::default();
+        let to_file = self.file_enabled && mode != DlqMode::KafkaOnly;
+        let file_max_bytes = usize::try_from(self.file_max_bytes).unwrap_or(usize::MAX);
         scalo::dlq::DlqConfig {
             enabled: self.enabled,
-            // The file backend holds what Kafka refuses for its size, so nothing is cut for it.
-            max_payload_bytes: defaults
-                .max_payload_bytes
-                .filter(|_| !self.file_enabled || mode == DlqMode::KafkaOnly),
+            // The file holds what Kafka refuses for its size, up to what base64 makes a file of.
+            max_payload_bytes: if to_file {
+                (file_max_bytes > 0).then_some(file_max_bytes / 4 * 3)
+            } else {
+                defaults.max_payload_bytes
+            },
+            // The file backend writes a batch in one piece, whatever its size.
+            batch_size: if to_file { 1 } else { defaults.batch_size },
             mode,
             file: FileDlqConfig {
                 enabled: self.file_enabled,
