@@ -27,7 +27,7 @@ use tonic::Status;
 
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
-use crate::pipeline::reserve::{DEFAULT_CAP, Growth, SMALL};
+use crate::pipeline::reserve::{DEFAULT_CAP, Growth, SMALL, Waiting};
 use crate::pipeline::{PipelineState, Reservation};
 use crate::server::estimate::{self, UNCOUNTED};
 
@@ -227,6 +227,11 @@ impl ReserveLayer {
             held: Arc::default(),
         };
         HERE.sync_scope(here, || (read(), take_here(&self.0.pipeline)))
+    }
+
+    /// Count a message of `bytes` that waits for room to be read.
+    pub(crate) fn waiting(&self, bytes: usize) -> Waiting {
+        self.0.pipeline.waiting(bytes)
     }
 }
 

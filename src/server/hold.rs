@@ -127,19 +127,26 @@ pub(crate) async fn hold_until_settled(
     }
 }
 
-/// Reserve `bytes` for a message its sender can't be told to send again,
-/// waiting until there is room and holding the socket until then. An error is
-/// for good, and `None` means shutdown came first.
+/// Reserve `bytes` for a message of `held` bytes its sender can't be told to
+/// send again, waiting until there is room and holding the socket until then.
+/// `None` means shutdown came first. An error is for good: retryable where the
+/// message was given up because too many wait beside it.
 pub(crate) async fn reserve_when_free(
     pipeline: &PipelineState,
+    held: usize,
     bytes: usize,
     metrics: &Metrics,
     shutdown: &CancellationToken,
 ) -> Option<Result<Reservation>> {
     let mut failures = 0_u32;
+    let mut waiting = None;
     loop {
         match pipeline.reserve(bytes) {
             Err(e) if e.is_retryable() => {
+                let waiting = waiting.get_or_insert_with(|| pipeline.waiting(held));
+                if waiting.give_up(bytes) {
+                    return Some(Err(e));
+                }
                 failures = failures.saturating_add(1);
                 metrics.record_backpressure();
                 let wait = tokio::time::sleep(Backoff::TRANSIENT.delay(failures));
@@ -355,7 +362,7 @@ mod tests {
         let pipeline = pipeline().await;
         let metrics = Metrics::default();
         let shutdown = CancellationToken::new();
-        let reserve = || reserve_when_free(&pipeline, 400_000, &metrics, &shutdown);
+        let reserve = || reserve_when_free(&pipeline, 1_000, 400_000, &metrics, &shutdown);
 
         pipeline.memory_guard().add_bytes(700_000);
         let waited = tokio::time::timeout(Duration::from_millis(300), reserve()).await;

@@ -113,7 +113,7 @@ async fn room(
         return Some(Ok(pipeline.reservation()));
     }
     match estimate::admit(estimate::gelf(raw), "GELF message", pipeline.request_cap()) {
-        Ok(bytes) => reserve_when_free(pipeline, bytes, metrics, shutdown).await,
+        Ok(bytes) => reserve_when_free(pipeline, raw.len(), bytes, metrics, shutdown).await,
         Err(e) => Some(Err(e)),
     }
 }
@@ -156,8 +156,13 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         let mut reserved = match room(&raw, &pipeline, &metrics, &shutdown).await {
                             Some(Ok(reserved)) => reserved,
                             Some(Err(e)) => {
-                                warn!(peer = %peer_addr, error = %e, "GELF message dropped, too large to read");
-                                metrics.add_records_dropped(TRANSPORT, DropReason::Rejected, 1);
+                                warn!(peer = %peer_addr, error = %e, "GELF message dropped, no room to read it");
+                                let reason = if e.is_retryable() {
+                                    DropReason::Unavailable
+                                } else {
+                                    DropReason::Rejected
+                                };
+                                metrics.add_records_dropped(TRANSPORT, reason, 1);
                                 metrics.inc_requests_error("gelf");
                                 continue;
                             }

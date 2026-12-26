@@ -110,9 +110,10 @@ struct Room {
 
 impl Room {
     /// Read `message` with the memory it takes reserved. One there is no room
-    /// for is tried again, and holds nothing between tries, so two connections
-    /// can't block each other. A message with a `chunk` gives up once the wait
-    /// runs out, because its sender keeps the chunk. `None` at shutdown.
+    /// for is tried again, and reserves nothing between tries, so two
+    /// connections can't block each other. A message with a `chunk` gives up
+    /// once the wait runs out, because its sender keeps the chunk. One without
+    /// gives up only where too many wait beside it. `None` at shutdown.
     async fn read(
         &self,
         message: &[u8],
@@ -122,7 +123,7 @@ impl Room {
     ) -> Option<(Read, Reservation)> {
         let tally = (message.len() > UNCOUNTED).then(|| Tally::of(message));
         let started = Instant::now();
-        let mut sent_again = None;
+        let (mut sent_again, mut waiting) = (None, None);
         let (mut room, mut failures) = (0, 0_u32);
         loop {
             let (read, reserved) = self
@@ -133,7 +134,13 @@ impl Room {
             };
             room = room.max(*bytes);
             let sent_again = *sent_again.get_or_insert_with(|| Wire::of(message).names_chunk());
-            if sent_again && started.elapsed() >= self.patience {
+            let waiting = waiting.get_or_insert_with(|| self.reserve.waiting(message.len()));
+            let gives_up = if sent_again {
+                started.elapsed() >= self.patience
+            } else {
+                waiting.give_up(room)
+            };
+            if gives_up {
                 return Some((read, reserved));
             }
             drop((read, reserved));
@@ -145,9 +152,9 @@ impl Room {
     }
 }
 
-/// Count what `buffered` holds and nobody has, as the connection ends at
-/// shutdown. A message with a `chunk` is its sender's to send again.
-fn count_unread(buffered: &[u8], metrics: &Metrics) {
+/// Count what `buffered` holds and nobody has, as the connection ends for
+/// `reason`. A message with a `chunk` is its sender's to send again.
+fn count_unread(buffered: &[u8], reason: DropReason, metrics: &Metrics) {
     let (mut read, mut records) = (0, 0);
     for message in convert::values(buffered) {
         read += message.len();
@@ -156,7 +163,7 @@ fn count_unread(buffered: &[u8], metrics: &Metrics) {
             records += message.records() as u64;
         }
     }
-    metrics.add_records_dropped(TRANSPORT, DropReason::Shutdown, records);
+    metrics.add_records_dropped(TRANSPORT, reason, records);
     let cut = u64::from(read < buffered.len());
     metrics.add_records_dropped(TRANSPORT, DropReason::Incomplete, cut);
 }
@@ -254,7 +261,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     let Some((read, mut reserved)) = room.read(message, max_buffer_size, &metrics, &shutdown).await else {
                         debug!(peer = %peer_addr, "Fluent Forward connection closing (shutdown before a message had room)");
                         metrics.inc_requests_error("fluent");
-                        count_unread(&pending[done..], &metrics);
+                        count_unread(&pending[done..], DropReason::Shutdown, &metrics);
                         return;
                     };
                     let (chunk_id, records) = match read {
@@ -298,7 +305,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         (Ok(payloads), None) => {
                             if !hold_until_settled(&pipeline, &mut reserved, &payloads, &metrics, "fluent", &shutdown, &acks, &ingest).await {
                                 debug!(peer = %peer_addr, "Fluent Forward connection closing (shutdown during a hold)");
-                                count_unread(&pending[done + consumed..], &metrics);
+                                count_unread(&pending[done + consumed..], DropReason::Shutdown, &metrics);
                                 return;
                             }
                         }
@@ -306,6 +313,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                             warn!(peer = %peer_addr, error = %e, "Fluent Forward message not taken, closing the connection without an ack");
                             metrics.inc_requests_error("fluent");
                             metrics.record_backpressure();
+                            count_unread(&pending[done..], DropReason::Unavailable, &metrics);
                             return;
                         }
                         (Err(Refused::TooBig(reason)), _) => {
