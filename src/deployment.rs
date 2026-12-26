@@ -625,6 +625,13 @@ mod tests {
                 c.writable_paths
             );
             assert!(!mounted[0].persistent);
+
+            // Kubernetes evicts a pod that writes past its volume's limit.
+            assert_eq!(mounted[0].size_limit, "1Gi");
+            let write = dlq.file.write;
+            let files = u64::from(write.max_files.expect("a file count limit")) + 1;
+            let most = files * write.max_bytes.expect("a file size limit");
+            assert!(most < 1 << 30, "{most} bytes of dead letters");
         }
         assert_eq!(
             writing,

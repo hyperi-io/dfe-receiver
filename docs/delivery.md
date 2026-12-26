@@ -239,6 +239,8 @@ Records answered at enqueue have no resend behind them, so beside a held listene
 
 The file DLQ keeps a record whole whatever its size. A Kafka-only DLQ keeps 512 KiB of a payload. So a held record it would cut is rejected for good, and one already answered is kept in part.
 
+The DLQ file rotates each day, and before a write that would take it past `routing.dlq.file_max_bytes` (32 MiB). Rotated files past `routing.dlq.file_max_files` (29) are deleted, the oldest first, and so is any over 30 days old. That is 960 MiB at most, inside the 1 GiB limit of the volume the chart mounts, past which Kubernetes evicts the pod. A busy DLQ reaches that before 30 days, so raise the two together with the volume's limit to keep more. One record larger than `file_max_bytes` still lands whole, in a file of its own.
+
 The sink builds a `ThreadedProducer` instead of using scalo's `KafkaProducer`, because scalo hard-codes a `ProducerContext` with no injection point and a delivery report needs one. Its librdkafka config still comes from scalo's `producer_client_config`, over the `PRODUCER_HIGH_THROUGHPUT` profile, so the precedence is scalo's -- profile defaults, then the sizing surface, then `librdkafka_overrides`, which wins.
 
 ## Buffering is for answers given at enqueue

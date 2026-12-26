@@ -2560,6 +2560,16 @@ pub struct DlqConfig {
     pub file_enabled: bool,
     pub file_path: String,
 
+    /// Rotate the DLQ file before a write that would take it past this many
+    /// bytes. It rotates each day as well. 0 = by day alone.
+    pub file_max_bytes: u64,
+
+    /// Rotated DLQ files kept, the oldest deleted first. With
+    /// `file_max_bytes` this bounds the disk the file DLQ takes: 960 MiB by
+    /// default, inside the 1 GiB volume the chart mounts. 0 = no limit but
+    /// the 30 days every rotated file has.
+    pub file_max_files: u32,
+
     /// Kafka backend settings.
     pub kafka_enabled: bool,
 
@@ -2582,6 +2592,8 @@ impl Default for DlqConfig {
             topic_suffix: ".dlq".to_string(),
             file_enabled: true,
             file_path: DEFAULT_DLQ_FILE_PATH.to_string(),
+            file_max_bytes: 32 << 20,
+            file_max_files: 29,
             kafka_enabled: true,
             kafka_send_timeout_ms: None,
         }
@@ -2591,7 +2603,8 @@ impl Default for DlqConfig {
 impl DlqConfig {
     /// Convert to scalo DlqConfig for the unified DLQ module.
     pub fn to_scalo_config(&self) -> scalo::dlq::DlqConfig {
-        use scalo::dlq::{DlqMode, FileDlqConfig, KafkaDlqConfig};
+        use scalo::dlq::{DlqMode, FileDlqConfig, KafkaDlqConfig, RotationPeriod};
+        use scalo::io::FileWriteOptions;
 
         let mode = match self.mode.as_str() {
             "fan_out" => DlqMode::FanOut,
@@ -2617,6 +2630,13 @@ impl DlqConfig {
             file: FileDlqConfig {
                 enabled: self.file_enabled,
                 path: self.file_path.clone().into(),
+                // The default count of hourly files would keep little over a day.
+                rotation: RotationPeriod::Daily,
+                write: FileWriteOptions {
+                    max_bytes: (self.file_max_bytes > 0).then_some(self.file_max_bytes),
+                    max_files: (self.file_max_files > 0).then_some(self.file_max_files),
+                    ..FileWriteOptions::default()
+                },
                 ..FileDlqConfig::default()
             },
             kafka: KafkaDlqConfig {
@@ -5124,6 +5144,27 @@ webhook:
         .unwrap();
         let rc = config.routing.dlq.to_scalo_config();
         assert_eq!(rc.kafka.send_timeout_ms, 250);
+    }
+
+    #[test]
+    fn the_dlq_file_limits_reach_the_scalo_file_backend() {
+        for (set, max_bytes, max_files) in [
+            ("{}", Some(32 << 20), Some(29)),
+            (
+                r#"{"file_max_bytes":1024,"file_max_files":3}"#,
+                Some(1024),
+                Some(3),
+            ),
+            (r#"{"file_max_bytes":0,"file_max_files":0}"#, None, None),
+        ] {
+            let dlq: DlqConfig = serde_json::from_str(set).unwrap();
+            let write = dlq.to_scalo_config().file.write;
+            assert_eq!(
+                (write.max_bytes, write.max_files),
+                (max_bytes, max_files),
+                "{set}"
+            );
+        }
     }
 
     #[test]

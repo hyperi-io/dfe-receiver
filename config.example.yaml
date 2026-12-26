@@ -545,6 +545,10 @@ routing:
     # How long a DLQ flush or shutdown waits for Kafka to ack queued entries, in
     # milliseconds. Unset keeps scalo's default.
     # kafka_send_timeout_ms: 10000
+    # The file DLQ keeps this many rotated files of this many bytes, and one
+    # more it writes to. Keep their total under the volume's size limit.
+    file_max_bytes: 33554432
+    file_max_files: 29
 
 # Which transport carries records out, the same two values dfe-loader and dfe-archiver read. DFE_RECEIVER_TRANSPORT overrides it.
 #   kafka   the bus, under the topic the record's source resolves to (the default)

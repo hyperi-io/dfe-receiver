@@ -538,6 +538,8 @@
           "topic_suffix": ".dlq",
           "file_enabled": true,
           "file_path": "/var/spool/dfe/dlq",
+          "file_max_bytes": 33554432,
+          "file_max_files": 29,
           "kafka_enabled": true,
           "kafka_send_timeout_ms": null
         }
@@ -2909,6 +2911,8 @@
             "topic_suffix": ".dlq",
             "file_enabled": true,
             "file_path": "/var/spool/dfe/dlq",
+            "file_max_bytes": 33554432,
+            "file_max_files": 29,
             "kafka_enabled": true,
             "kafka_send_timeout_ms": null
           }
@@ -2963,6 +2967,20 @@
         "file_path": {
           "type": "string",
           "default": "/var/spool/dfe/dlq"
+        },
+        "file_max_bytes": {
+          "description": "Rotate the DLQ file before a write that would take it past this many\nbytes. It rotates each day as well. 0 = by day alone.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 33554432
+        },
+        "file_max_files": {
+          "description": "Rotated DLQ files kept, the oldest deleted first. With\n`file_max_bytes` this bounds the disk the file DLQ takes: 960 MiB by\ndefault, inside the 1 GiB volume the chart mounts. 0 = no limit but\nthe 30 days every rotated file has.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "default": 29
         },
         "kafka_enabled": {
           "description": "Kafka backend settings.",
