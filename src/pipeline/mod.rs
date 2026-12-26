@@ -43,6 +43,7 @@ use tracing::{debug, error, info, trace, warn};
 
 pub use acks::Acks;
 pub use reserve::Reservation;
+use reserve::{Growth, SMALL};
 
 use crate::buffer::rejects::{self, DeadLetter, Keep};
 use crate::buffer::{
@@ -53,7 +54,7 @@ use crate::config::{BufferConfig, Config, DestinationsConfig, SharedConfig};
 use crate::error::{Error, Result};
 use crate::metrics::{Metrics, ValidationFailureReason};
 use crate::routing::{self, RouteResult, Routed, Router};
-use crate::server::budget::SEND_COPIES;
+use crate::server::budget;
 use crate::server::traits::BoundAddr;
 use crate::sink::file::FileSink;
 use crate::sink::grpc::GrpcSink;
@@ -111,11 +112,33 @@ pub(crate) struct BufferLease {
     bytes: u64,
 }
 
+/// What a buffer holding `len` bytes of a part frame takes. Past [`SMALL`] it
+/// is copied to a larger one as it grows, and the one it leaves goes back late.
+pub(crate) fn growing(len: usize) -> usize {
+    if len > SMALL { 2 * len } else { len }
+}
+
+/// Bytes a connection's buffer keeps between messages. A lease charges what a
+/// buffer holds and not its capacity, so every open connection has these free.
+pub(crate) const KEPT: usize = 16 * 1024;
+
+/// Give back what `buffer` has spare past twice its contents, down to [`KEPT`].
+pub(crate) fn trim<T>(buffer: &mut Vec<T>) {
+    let kept = KEPT / size_of::<T>();
+    if buffer.capacity() > kept.max(2 * buffer.len()) {
+        buffer.shrink_to(kept);
+    }
+}
+
 impl BufferLease {
     /// Charge `bytes` in all. False, with the charge as it was, when the
     /// growth would pass the limit.
     pub(crate) fn resize(&mut self, bytes: usize) -> bool {
         let bytes = bytes as u64;
+        // Most frames leave a lease as it was, and the guard is shared.
+        if bytes == self.bytes {
+            return true;
+        }
         if bytes > self.bytes {
             let Some(more) = MemoryLease::try_acquire(&self.guard, bytes - self.bytes) else {
                 return false;
@@ -154,9 +177,22 @@ pub struct BatchOutcome {
     /// The failure that stopped the batch. The record it names and every one
     /// after it were not taken.
     pub unavailable: Option<Error>,
+    /// The batch needs more memory than the receiver has, so no record in it
+    /// was read and all of them count as refused.
+    unread: bool,
 }
 
 impl BatchOutcome {
+    /// For a listener that acknowledges a refused record because its protocol
+    /// has no refusal: a batch too big to read is to be sent again, smaller.
+    pub(crate) fn resend_unread(mut self) -> Self {
+        if std::mem::take(&mut self.unread) {
+            self.rejected = 0;
+            self.unavailable = self.first_rejection.take();
+        }
+        self
+    }
+
     /// Count one record's result. `Break` once a retryable failure stops the
     /// batch.
     pub fn record(&mut self, result: Result<()>) -> ControlFlow<()> {
@@ -1081,7 +1117,9 @@ impl PipelineState {
         Ok(())
     }
 
-    /// Process a batch of messages from `ingest`, answered at enqueue.
+    /// Process a batch of datagrams from `ingest`, answered at enqueue. A
+    /// listener whose sender can send a larger request passes what it reserved
+    /// to [`process_reserved`](Self::process_reserved).
     ///
     /// Amortises overhead: single backpressure check, single memory tracking
     /// update, and per-message process_inner() calls. A record refused for
@@ -1092,13 +1130,9 @@ impl PipelineState {
             .await
     }
 
-    /// Process a batch from `ingest` for a listener with the setting `acks`,
-    /// whose sender allows `sender_deadline`.
-    ///
-    /// Holding, the outcome counts every record taken only once every
-    /// destination confirmed it; anything short of that is a resend of the
-    /// whole batch.
-    pub async fn process_batch_acked(
+    /// [`process_reserved`](Self::process_reserved) for a request that holds nothing.
+    #[cfg(test)]
+    pub(crate) async fn process_batch_acked(
         &self,
         payloads: &[Bytes],
         acks: &Acks,
@@ -1116,16 +1150,21 @@ impl PipelineState {
         .await
     }
 
-    /// [`process_batch_acked`](Self::process_batch_acked) for records a
-    /// request reserved its memory for, which the batch holds in place of a
-    /// lease of its own.
+    /// Process one request's records from `ingest`, for a listener with the
+    /// setting `acks` whose sender allows `sender_deadline`. `reserved` is what
+    /// the request holds, and is held until the records are freed.
+    ///
+    /// Holding, the outcome counts every record taken only once every
+    /// destination confirmed it. Anything short of that is a resend of the
+    /// whole batch.
     pub async fn process_reserved(
         &self,
+        // Declared first, so a cancelled request drops it after the records.
+        mut reserved: Reservation,
         payloads: Vec<Bytes>,
         acks: &Acks,
         sender_deadline: Option<Duration>,
         ingest: &Ingest,
-        mut reserved: Option<Reservation>,
     ) -> BatchOutcome {
         let outcome = self
             .run(
@@ -1134,19 +1173,19 @@ impl PipelineState {
                 ingest,
                 Some((acks, sender_deadline)),
                 Offer::First,
-                reserved.as_mut(),
+                Some(&mut reserved),
             )
             .await;
-        // The records go before the memory reserved for them is given back.
         drop(payloads);
         drop(reserved);
         outcome
     }
 
-    /// [`process_batch_acked`](Self::process_batch_acked) with no sender
-    /// deadline, for a listener that may offer the same records again.
-    pub(crate) async fn offer_batch_acked(
+    /// [`process_reserved`](Self::process_reserved) for a stream listener's
+    /// records, which may be offered again.
+    pub(crate) async fn offer_reserved(
         &self,
+        reserved: &mut Reservation,
         payloads: &[Bytes],
         acks: &Acks,
         offer: Offer,
@@ -1158,12 +1197,12 @@ impl PipelineState {
             ingest,
             Some((acks, None)),
             offer,
-            None,
+            Some(reserved),
         )
         .await
     }
 
-    /// [`process_batch_acked`](Self::process_batch_acked) to a Kafka topic
+    /// [`process_reserved`](Self::process_reserved) to a Kafka topic
     /// the listener chose, with no routing: each record is enriched with
     /// `source` and its receive time as a routed record is, and its `_org_id`
     /// is held to `ingest`'s binding. On the test-only memory transport
@@ -1171,21 +1210,26 @@ impl PipelineState {
     /// a valid record is accepted and dropped.
     pub async fn process_batch_to_topic(
         &self,
-        payloads: &[Bytes],
+        mut reserved: Reservation,
+        payloads: Vec<Bytes>,
         topic: &str,
         source: &str,
         acks: &Acks,
         ingest: &Ingest,
     ) -> BatchOutcome {
-        self.run(
-            payloads,
-            Target::Topic { topic, source },
-            ingest,
-            Some((acks, None)),
-            Offer::First,
-            None,
-        )
-        .await
+        let outcome = self
+            .run(
+                &payloads,
+                Target::Topic { topic, source },
+                ingest,
+                Some((acks, None)),
+                Offer::First,
+                Some(&mut reserved),
+            )
+            .await;
+        drop(payloads);
+        drop(reserved);
+        outcome
     }
 
     /// Count a batch's records as received on its first offer, and what the
@@ -1240,21 +1284,36 @@ impl PipelineState {
             return outcome;
         }
         let total_bytes: u64 = payloads.iter().map(|p| p.len() as u64).sum();
-        // One lease for the whole batch, held until its answer. A reservation
-        // was already weighed against the limit, and shrinks to what is left.
-        let _lease = match reserved {
-            Some(reserved) => {
-                let copies = total_bytes.saturating_mul(SEND_COPIES as u64);
-                reserved.keep(usize::try_from(copies).unwrap_or(usize::MAX));
-                None
+        // Held until the answer: what the request's reservation comes to for the
+        // send, or one lease for a batch too small to have made one.
+        let send = budget::send_bytes(
+            usize::try_from(total_bytes).unwrap_or(usize::MAX),
+            payloads.len(),
+        );
+        let lease = match reserved.filter(|own| !own.is_empty() || send > SMALL) {
+            Some(own) => {
+                // A small batch meets the brake however its request arrived.
+                let small = own.bytes().max(send) <= SMALL;
+                own.keep(send);
+                let braked = if small { self.brake() } else { Ok(()) };
+                braked
+                    .and_then(|()| self.raise(own, send, Growth::Ahead))
+                    .map(|()| None)
             }
-            None => match self.lease(total_bytes) {
-                Ok(lease) => Some(lease),
-                Err(e) => {
-                    outcome.unavailable = Some(e);
-                    return outcome;
-                }
-            },
+            None => self.lease(total_bytes).map(Some),
+        };
+        let _lease = match lease {
+            Ok(lease) => lease,
+            Err(e) if e.is_retryable() => {
+                outcome.unavailable = Some(e);
+                return outcome;
+            }
+            Err(e) => {
+                outcome.rejected = payloads.len();
+                outcome.first_rejection = Some(e);
+                outcome.unread = true;
+                return outcome;
+            }
         };
 
         let ticket = match hold.and_then(|(acks, deadline)| acks.admit(total_bytes, deadline)) {
@@ -3385,7 +3444,8 @@ mod tests {
         let record = [Bytes::from(r#"{"a":1}"#)];
         let ingest = http();
         let send = |topic: &'static str| {
-            state.process_batch_to_topic(&record, topic, "source", &acks, &ingest)
+            let (reserved, records) = (state.reservation(), record.to_vec());
+            state.process_batch_to_topic(reserved, records, topic, "source", &acks, &ingest)
         };
 
         let first = tokio::time::timeout(Duration::from_secs(10), send("absent_land"))
@@ -3895,7 +3955,14 @@ mod tests {
             assert!(matches!(err, Error::Validation(_)), "{err}");
             assert!(!err.is_retryable(), "a sender must not retry it");
             let outcome = state
-                .process_batch_to_topic(&[body], "t_land", "t", &holding(&state), &http())
+                .process_batch_to_topic(
+                    state.reservation(),
+                    vec![body],
+                    "t_land",
+                    "t",
+                    &holding(&state),
+                    &http(),
+                )
                 .await;
             assert_eq!(outcome.rejected, 1, "{outcome:?}");
             assert!(outcome.unavailable.is_none(), "{:?}", outcome.unavailable);
@@ -3939,7 +4006,8 @@ mod tests {
             assert!(!err.is_retryable(), "a sender must not retry it");
             let outcome = state
                 .process_batch_to_topic(
-                    std::slice::from_ref(record),
+                    state.reservation(),
+                    vec![record.clone()],
                     "t_land",
                     "t",
                     &holding(&state),
@@ -4275,7 +4343,7 @@ mod tests {
         let reserved = state.reserve(500).expect("an idle receiver has room");
         let record = Bytes::from(r#"{"cancelled":true}"#);
         let mut inflight =
-            Box::pin(state.process_reserved(vec![record], &acks, None, &ingest, Some(reserved)));
+            Box::pin(state.process_reserved(reserved, vec![record], &acks, None, &ingest));
         assert!(inflight.as_mut().poll(&mut cx).is_pending());
         assert!(state.memory_guard().reserved_bytes() > before);
         drop(inflight);
@@ -5107,7 +5175,8 @@ mod tests {
                 );
                 let outcome = state
                     .process_batch_to_topic(
-                        &[nested(depth)],
+                        state.reservation(),
+                        vec![nested(depth)],
                         "deep_land",
                         "deep",
                         &holding(&state),

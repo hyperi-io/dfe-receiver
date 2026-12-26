@@ -177,8 +177,7 @@ impl ValidationFailureReason {
 /// Why a record was dropped with no way to tell its sender.
 #[derive(Debug, Clone, Copy)]
 pub enum DropReason {
-    /// The pipeline could not take it, on a transport with no answer to carry
-    /// a retry (UDP).
+    /// There was no room for it, on a transport with no answer to carry a retry.
     Unavailable,
     /// The pipeline refused it for good, on a transport whose only answer is
     /// an acknowledgement or nothing.
@@ -1133,6 +1132,12 @@ const RECEIVER_SERIES: &[SeriesSpec] = &[
         MetricType::Gauge,
         &["transport"],
         "Currently active inbound connections",
+    ),
+    (
+        "receiver_messages_waiting",
+        MetricType::Gauge,
+        &["transport"],
+        "GELF and Fluent Forward messages read whole that wait for memory",
     ),
     (
         "receiver_auth_failures_total",

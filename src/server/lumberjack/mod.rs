@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use scalo::tls::ServerTlsOptions;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -31,10 +30,12 @@ static LUMBERJACK_ERRORS: AtomicU64 = AtomicU64::new(0);
 use crate::config::LumberjackConfig;
 use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
-use crate::pipeline::{Acks, PipelineState};
+use crate::pipeline::reserve::{Growth, SMALL};
+use crate::pipeline::{Acks, PipelineState, Reservation, growing, trim};
 use crate::server::drain::Connections;
 use crate::server::frame_clock::{Clocked, Quiet, keep_alive};
 use crate::server::http::Accept;
+use crate::server::listen::listen;
 use crate::server::tls::handshake;
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
@@ -47,11 +48,14 @@ const TRANSPORT: &str = "lumberjack";
 // Per-connection handler
 // ---------------------------------------------------------------------------
 
-/// Most event bytes a connection holds unsettled. A window past it is
+/// Most memory a connection's unsettled events take. A window past it is
 /// settled, and ACKed, in parts: a client may announce 100 000 events of up to
-/// 16 MiB each, and only what is held unsettled bypasses the pipeline's
-/// memory guard.
+/// 16 MiB each.
 const MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
+
+/// What an event takes besides its bytes: its place in two lists that double as
+/// they grow, and the smallest allocation.
+const EVENT: usize = 3 * (size_of::<bytes::Bytes>() + size_of::<u32>()) + 32;
 
 /// The events read since the last ACK, with their sequence numbers.
 #[derive(Default)]
@@ -62,7 +66,7 @@ struct Window {
     received: u32,
     sequences: Vec<u32>,
     payloads: Vec<bytes::Bytes>,
-    /// Bytes of the unsettled events.
+    /// Memory the unsettled events take.
     held: usize,
 }
 
@@ -75,7 +79,7 @@ impl Window {
 
     fn push(&mut self, sequence: u32, payload: bytes::Bytes) {
         self.received = self.received.saturating_add(1);
-        self.held += payload.len();
+        self.held += payload.len() + EVENT;
         self.sequences.push(sequence);
         self.payloads.push(payload);
     }
@@ -91,8 +95,14 @@ impl Window {
         self.is_complete() || self.held >= MAX_HELD_BYTES
     }
 
+    /// What the unsettled events take besides their bytes.
+    fn places(&self) -> usize {
+        EVENT * self.sequences.len()
+    }
+
     fn clear(&mut self) {
         self.sequences.clear();
+        trim(&mut self.sequences);
         self.payloads.clear();
         self.held = 0;
     }
@@ -107,13 +117,37 @@ struct Intake<'a> {
 }
 
 impl Intake<'_> {
+    /// Bring the connection's reservation to `bytes`, [`SMALL`] at a time where
+    /// that fits, so a small event takes no lock. False when there is no room.
+    fn reserve(&self, held: &mut Reservation, bytes: usize) -> bool {
+        [bytes.next_multiple_of(SMALL), bytes]
+            .into_iter()
+            .any(|most| self.pipeline.raise(held, most, Growth::Arrived).is_ok())
+    }
+
     /// Offer the window's events to the pipeline and ACK the last one it
-    /// settled. False when the connection must close, after a partial ACK
-    /// for the events before the first it could not take.
+    /// settled, leaving `held` at the `frame` bytes still being read. False
+    /// when the connection must close, after a partial ACK for the events
+    /// before the first it could not take.
     ///
     /// An event refused for good counts as settled: Lumberjack has no refusal,
-    /// and a resend would be refused again.
-    async fn settle<W: AsyncWrite + Unpin>(&self, window: &mut Window, writer: &mut W) -> bool {
+    /// and a resend would be refused again. A window too big for the receiver's
+    /// memory does not: Beats sends a smaller one after a failure.
+    async fn settle<W: AsyncWrite + Unpin>(
+        &self,
+        window: &mut Window,
+        held: &mut Reservation,
+        frame: usize,
+        writer: &mut W,
+    ) -> bool {
+        // The send's own reservation counts the events' bytes.
+        held.keep(frame + window.places());
+        let open = self.offer(window, writer).await;
+        held.keep(frame);
+        open
+    }
+
+    async fn offer<W: AsyncWrite + Unpin>(&self, window: &mut Window, writer: &mut W) -> bool {
         if window.payloads.is_empty() {
             return true;
         }
@@ -126,13 +160,15 @@ impl Intake<'_> {
         // A Beats frame carries no credential, and its events are the sender's own JSON.
         let outcome = self
             .pipeline
-            .process_batch_acked(
-                &window.payloads,
+            .process_reserved(
+                self.pipeline.reservation(),
+                std::mem::take(&mut window.payloads),
                 self.acks,
                 None,
                 &Ingest::sent(Principal::Listener(TRANSPORT)),
             )
-            .await;
+            .await
+            .resend_unread();
         for _ in 0..outcome.accepted {
             self.metrics.inc_requests_success("lumberjack");
         }
@@ -148,7 +184,7 @@ impl Intake<'_> {
             .settled()
             .checked_sub(1)
             .map_or(0, |last| window.sequences[last]);
-        let events = window.payloads.len();
+        let events = window.sequences.len();
         window.clear();
 
         let Some(e) = outcome.unavailable else {
@@ -215,7 +251,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let clock = reader.clock();
     let mut window = Window::default();
     // The unsettled events and the frame arriving, charged against the memory guard.
-    let mut held = intake.pipeline.buffer_lease();
+    let mut held = intake.pipeline.reservation();
 
     loop {
         let unsettled = window.held;
@@ -224,7 +260,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 debug!(peer = %peer_addr, "Lumberjack connection closing (shutdown)");
                 break;
             }
-            result = read_frame_held(&mut reader, |arrived| held.resize(unsettled + arrived)) => {
+            result = read_frame_held(&mut reader, |arrived| intake.reserve(&mut held, unsettled + growing(arrived))) => {
                 match result {
                     Ok(Some(frame)) => {
                         clock.frame_ended();
@@ -238,8 +274,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         warn!(peer = %peer_addr, "Lumberjack frame does not fit the memory limit, closing connection");
                         intake.metrics.record_backpressure();
                         // Acknowledged first, so the client's resend starts past them.
-                        held.resize(0);
-                        intake.settle(&mut window, &mut reader).await;
+                        intake.settle(&mut window, &mut held, 0, &mut reader).await;
                         break;
                     }
                     Err(e) => {
@@ -253,8 +288,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         match frame {
             Frame::Window { size } => {
                 // Events of a window the client left short are settled before the next.
-                held.resize(0);
-                if !intake.settle(&mut window, &mut reader).await {
+                if !intake.settle(&mut window, &mut held, 0, &mut reader).await {
                     return;
                 }
                 window.open(size);
@@ -263,11 +297,11 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
             Frame::JsonData { sequence, payload } => {
                 window.push(sequence, payload);
-                if !held.resize(window.held) || window.is_due() {
-                    held.resize(0);
-                    if !intake.settle(&mut window, &mut reader).await {
-                        return;
-                    }
+                let fits = intake.reserve(&mut held, window.held);
+                if (!fits || window.is_due())
+                    && !intake.settle(&mut window, &mut held, 0, &mut reader).await
+                {
+                    return;
                 }
             }
 
@@ -275,8 +309,10 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 for inner in CompressedFrames::new(&data) {
                     let due = match inner {
                         Ok(Frame::Window { size }) => {
-                            held.resize(data.len());
-                            if !intake.settle(&mut window, &mut reader).await {
+                            if !intake
+                                .settle(&mut window, &mut held, data.len(), &mut reader)
+                                .await
+                            {
                                 return;
                             }
                             window.open(size);
@@ -284,7 +320,8 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                         Ok(Frame::JsonData { sequence, payload }) => {
                             window.push(sequence, payload);
-                            !held.resize(data.len() + window.held) || window.held >= MAX_HELD_BYTES
+                            !intake.reserve(&mut held, data.len() + window.held)
+                                || window.held >= MAX_HELD_BYTES
                         }
                         Ok(Frame::Compressed { .. }) => {
                             warn!(peer = %peer_addr, "Nested compressed frame rejected");
@@ -293,21 +330,24 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         // The events before the bad frame were sent whole, so they are settled first.
                         Err(e) => {
                             warn!(peer = %peer_addr, error = %e, "Failed to decompress Lumberjack frame");
-                            let _ = intake.settle(&mut window, &mut reader).await;
+                            let _ = intake
+                                .settle(&mut window, &mut held, data.len(), &mut reader)
+                                .await;
                             return;
                         }
                     };
-                    if due {
-                        held.resize(data.len());
-                        if !intake.settle(&mut window, &mut reader).await {
-                            return;
-                        }
+                    if due
+                        && !intake
+                            .settle(&mut window, &mut held, data.len(), &mut reader)
+                            .await
+                    {
+                        return;
                     }
                 }
 
                 // ACK after processing all events in compressed batch
-                held.resize(0);
-                if !intake.settle(&mut window, &mut reader).await {
+                drop(data);
+                if !intake.settle(&mut window, &mut held, 0, &mut reader).await {
                     return;
                 }
             }
@@ -369,8 +409,7 @@ impl ProtocolHandler for LumberjackHandler {
             .parse()
             .map_err(|e| Error::Config(format!("invalid Lumberjack bind address: {e}")))?;
 
-        let listener = TcpListener::bind(addr)
-            .await
+        let listener = listen(addr)
             .map_err(|e| Error::Server(format!("failed to bind Lumberjack listener: {e}")))?;
 
         // A Lumberjack frame carries no credential, so the IP filter and the
@@ -569,5 +608,52 @@ mod tests {
             );
             assert_eq!(acked, [3, 4], "compressed: {compressed}");
         }
+    }
+
+    /// Events waiting for the rest of their window are charged for their places
+    /// as well as their bytes, and a part frame for its buffer's copies.
+    #[tokio::test]
+    async fn a_connection_is_charged_for_the_memory_it_holds() {
+        const EVENTS: u32 = 1000;
+        const PART: usize = 512 * 1024;
+        let pipeline = crate::pipeline::reserve::tests::pipeline(64 << 20, 0).await;
+        let (metrics, acks) = (Metrics::default(), Acks::at_enqueue());
+        let intake = Intake {
+            pipeline: &pipeline,
+            metrics: &metrics,
+            acks: &acks,
+            peer_addr: "127.0.0.1:5044".parse().unwrap(),
+        };
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let clocked = Clocked::new(
+            BufReader::new(server),
+            Duration::from_secs(30),
+            Arc::default(),
+            TRANSPORT,
+        );
+        let shutdown = CancellationToken::new();
+        let reserves = async |bytes: usize| {
+            while pipeline.memory_guard().reserved_bytes() < bytes as u64 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let sender = async {
+            let mut window = vec![codec::PROTOCOL_VERSION, codec::FRAME_WINDOW];
+            window.extend_from_slice(&(EVENTS + 1).to_be_bytes());
+            window.extend((1..=EVENTS).flat_map(|seq| data_frame(seq, 2)));
+            client.write_all(&window).await.unwrap();
+            let held = 1000 * EVENT;
+            reserves(held).await;
+
+            let part = data_frame(EVENTS + 1, 2 * PART);
+            client.write_all(&part[..PART]).await.unwrap();
+            reserves(held + 3 * PART / 2).await;
+            shutdown.cancel();
+        };
+        let both =
+            async { tokio::join!(sender, handle_connection(clocked, intake, shutdown.clone())) };
+        let done = tokio::time::timeout(Duration::from_secs(10), both).await;
+        assert!(done.is_ok(), "charged for less than it holds");
+        assert_eq!(pipeline.memory_guard().reserved_bytes(), 0);
     }
 }

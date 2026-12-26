@@ -714,8 +714,9 @@ async fn only_the_record_over_the_broker_limit_is_refused() {
         Some(Duration::from_secs(30)),
     );
     let outcome = state
-        .process_batch_acked(
-            &[Bytes::from_static(br#"{"n":1}"#), oversized()],
+        .process_reserved(
+            state.reservation(),
+            vec![Bytes::from_static(br#"{"n":1}"#), oversized()],
             &acks,
             None,
             &crate::common::http_ingest(),
@@ -888,7 +889,7 @@ async fn a_record_refused_for_good_counts_no_usage() {
                 Some(Duration::from_secs(30)),
             );
             state
-                .process_batch_acked(records, &acks, None, &ingest)
+                .process_reserved(state.reservation(), records.to_vec(), &acks, None, &ingest)
                 .await
         } else {
             state.process_batch(records, &ingest).await

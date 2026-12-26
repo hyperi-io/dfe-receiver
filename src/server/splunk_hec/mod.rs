@@ -17,7 +17,6 @@
 
 pub mod convert;
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -32,7 +31,6 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use scalo::tls::ServerTlsOptions;
 use serde::Serialize;
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -42,8 +40,11 @@ use crate::metrics::Metrics;
 use crate::pipeline::{Acks, BatchOutcome, PipelineState};
 use crate::server::auth::{TokenAuth, principal_or_listener};
 use crate::server::autoparse::Autoparser;
-use crate::server::content_encoding::{self, EncodingError};
+use crate::server::charged::{count_refusal, hold_parsed, take_here};
+use crate::server::content_encoding::{self, EncodingError, Unread};
+use crate::server::estimate;
 use crate::server::http::{Accept, create_auth_state};
+use crate::server::listen::listen;
 use crate::server::tls::{Handshake, load_server_tls};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
@@ -337,7 +338,7 @@ async fn run_hec_server(
         .route("/services/collector/health", get(health_handler))
         .route("/services/collector/health/1.0", get(health_handler))
         .layer(axum::middleware::from_fn_with_state(
-            (pipeline, metrics.clone(), TRANSPORT),
+            (Arc::clone(&pipeline), metrics.clone(), TRANSPORT),
             crate::server::http::shed_under_pressure,
         ))
         // Auth middleware -- validates Splunk/Bearer tokens via existing auth system
@@ -349,6 +350,7 @@ async fn run_hec_server(
 
     let app = crate::server::http::apply_request_limits(
         app,
+        pipeline,
         max_body_size,
         request_timeout,
         metrics.clone(),
@@ -361,9 +363,7 @@ async fn run_hec_server(
         .parse()
         .map_err(|e| Error::Config(format!("invalid HEC bind address: {e}")))?;
 
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|e| Error::Server(format!("HEC failed to bind: {e}")))?;
+    let listener = listen(addr).map_err(|e| Error::Server(format!("HEC failed to bind: {e}")))?;
 
     let tls = load_server_tls(
         &config.tls,
@@ -432,7 +432,8 @@ async fn event_handler(
         return Err(HecError::no_data());
     }
 
-    let body = decode_body(&state, &headers, &body)?;
+    let body = decode_body(&state, &headers, body)?;
+    hold_parsed(&body, "HEC request", estimate::hec_events).map_err(|e| no_room(&state, &e))?;
 
     let events = parse_hec_events(&body).map_err(|e| {
         state.metrics.inc_parse_failure("splunk_hec");
@@ -465,11 +466,14 @@ async fn event_handler(
         })?;
         payloads.push(json);
     }
+    // The events own their text, so the body isn't held through the send.
+    drop(body);
 
     let start = std::time::Instant::now();
+    let reserved = take_here(&state.pipeline);
     let outcome = state
         .pipeline
-        .process_batch_acked(&payloads, &state.acks, None, &ingest)
+        .process_reserved(reserved, payloads, &state.acks, None, &ingest)
         .await;
     debug!(
         transport = "splunk_hec",
@@ -511,7 +515,7 @@ async fn raw_handler(
         return Err(HecError::no_data());
     }
 
-    let body = decode_body(&state, &headers, &body)?;
+    let body = decode_body(&state, &headers, body)?;
 
     // Extract metadata from query parameters, falling back to headers
     let metadata = RawMetadata {
@@ -532,6 +536,16 @@ async fn raw_handler(
             .cloned()
             .or_else(|| header_str(&headers, "x-splunk-request-index")),
     };
+
+    let estimate = |body: &[u8]| {
+        estimate::hec_lines(
+            body,
+            metadata.copied_bytes(),
+            state.raw_capture.enabled,
+            state.autoparse.is_some(),
+        )
+    };
+    hold_parsed(&body, "HEC raw request", estimate).map_err(|e| no_room(&state, &e))?;
 
     let lines = raw_lines(&body, &metadata).map_err(|e| {
         state.metrics.inc_parse_failure("splunk_hec");
@@ -555,11 +569,13 @@ async fn raw_handler(
         payloads.push(json);
     }
     let line_count = payloads.len();
+    drop(body);
 
     let start = std::time::Instant::now();
+    let reserved = take_here(&state.pipeline);
     let outcome = state
         .pipeline
-        .process_batch_acked(&payloads, &state.acks, None, &ingest)
+        .process_reserved(reserved, payloads, &state.acks, None, &ingest)
         .await;
     debug!(
         transport = "splunk_hec_raw",
@@ -571,19 +587,34 @@ async fn raw_handler(
     batch_answer(&state, "splunk_hec_raw", line_count, outcome)
 }
 
+/// The answer to a request there is no memory for, counted.
+fn no_room(state: &HecState, e: &Error) -> HecError {
+    debug!(transport = TRANSPORT, error = %e, "HEC request refused");
+    count_refusal(&state.metrics, TRANSPORT, e);
+    if e.is_retryable() {
+        HecError::server_busy()
+    } else {
+        HecError::invalid_data(&e.public_message())
+    }
+}
+
 /// Undo the request's `Content-Encoding` (gzip is what the OTel Collector's
 /// splunkhec exporter and Splunk's forwarders send), refusing any other so the
 /// compressed bytes are never read as events.
-fn decode_body<'a>(
+fn decode_body(
     state: &HecState,
     headers: &HeaderMap,
-    body: &'a [u8],
-) -> std::result::Result<Cow<'a, [u8]>, HecError> {
-    let decoded = content_encoding::decode(headers, body, state.max_body_size).map_err(|e| {
-        e.count(&state.metrics, TRANSPORT);
-        state.metrics.inc_requests_error(TRANSPORT);
-        HecError::encoding(&e)
-    })?;
+    body: Bytes,
+) -> std::result::Result<Bytes, HecError> {
+    let decoded =
+        content_encoding::decode_here(headers, body, state.max_body_size).map_err(|e| match e {
+            Unread::Encoding(e) => {
+                e.count(&state.metrics, TRANSPORT);
+                state.metrics.inc_requests_error(TRANSPORT);
+                HecError::encoding(&e)
+            }
+            Unread::NoRoom(e) => no_room(state, &e),
+        })?;
     if decoded.is_empty() {
         state.metrics.inc_requests_error(TRANSPORT);
         return Err(HecError::no_data());

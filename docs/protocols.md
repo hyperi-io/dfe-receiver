@@ -20,7 +20,7 @@ Off by default. With a transport's `autoparse.enabled` on, the receiver runs gri
 | `splunk_hec.autoparse` | each `/services/collector/raw` line | `[syslog, cef, leef, xml]` | the request's `host`, `source`, `sourcetype` and `index`, the line's fields under its format, and no `message` |
 | `server.autoparse` | each line of an `/ingest` body that does not open JSON | `[syslog, cef, leef, xml]` | one record a line, the line's fields at the top level |
 
-A syslog line on HEC `/raw` or `/ingest` is taken as `syslog`, and its body is detected in turn, so a CEF body lands under `cef`. A record no format takes is sent as it is with autoparse off: an `/ingest` line is then refused as not JSON. A Windows event whose `EventData` repeats `Data` is taken as `xml`, the repeated element written as a list. Each record counts on `receiver_autoparse_hits_total{transport,format}` or `receiver_autoparse_misses_total{transport}`.
+A syslog line on HEC `/raw` or `/ingest` is taken as `syslog`, and its body is detected in turn, so a CEF body lands under `cef`. A record no format takes is sent as it is with autoparse off: an `/ingest` line is then rejected as not JSON. A record whose fields would take more than 32 MiB to parse isn't parsed. A Windows event whose `EventData` repeats `Data` is taken as `xml`, the repeated element written as a list. Each record counts on `receiver_autoparse_hits_total{transport,format}` or `receiver_autoparse_misses_total{transport}`.
 
 `candidates` names grippo formats in the order they are tried. An empty list or a format this build doesn't detect fails the config load. The block is read when the listener starts, so a change takes a restart.
 

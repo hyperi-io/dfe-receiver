@@ -21,8 +21,9 @@ use scalo::backoff::Backoff;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
+use crate::error::Result;
 use crate::metrics::{DropReason, Metrics};
-use crate::pipeline::{Acks, Offer, PipelineState};
+use crate::pipeline::{Acks, Offer, PipelineState, Reservation};
 use crate::tenancy::Ingest;
 
 /// How a hold ended.
@@ -38,11 +39,15 @@ pub(crate) enum Held {
 /// -- taken, or refused for good -- holding the caller, and the socket it
 /// reads, until then.
 ///
+/// `reserved` is what the records hold already, and shrinks as they settle.
+///
 /// Counts every record dropped. The pipeline counts each record as received on
 /// the first offer alone. The caller counts the request, and on
 /// [`Held::Shutdown`] must stop reading.
+#[expect(clippy::too_many_arguments, reason = "one value from each listener")]
 pub(crate) async fn hold(
     pipeline: &PipelineState,
+    reserved: &mut Reservation,
     payloads: &[Bytes],
     metrics: &Metrics,
     transport: &str,
@@ -56,7 +61,7 @@ pub(crate) async fn hold(
     let mut offer = Offer::First;
     loop {
         let outcome = pipeline
-            .offer_batch_acked(pending, acks, offer, ingest)
+            .offer_reserved(reserved, pending, acks, offer, ingest)
             .await;
         offer = Offer::Again;
         rejected += outcome.rejected;
@@ -91,8 +96,10 @@ pub(crate) async fn hold(
 
 /// [`hold`], counting the whole batch as one request. Returns false when
 /// shutdown came first, and the caller must stop reading.
+#[expect(clippy::too_many_arguments, reason = "one value from each listener")]
 pub(crate) async fn hold_until_settled(
     pipeline: &PipelineState,
+    reserved: &mut Reservation,
     payloads: &[Bytes],
     metrics: &Metrics,
     transport: &str,
@@ -101,7 +108,7 @@ pub(crate) async fn hold_until_settled(
     ingest: &Ingest,
 ) -> bool {
     match hold(
-        pipeline, payloads, metrics, transport, shutdown, acks, ingest,
+        pipeline, reserved, payloads, metrics, transport, shutdown, acks, ingest,
     )
     .await
     {
@@ -116,6 +123,37 @@ pub(crate) async fn hold_until_settled(
         Held::Shutdown => {
             metrics.inc_requests_error(transport);
             false
+        }
+    }
+}
+
+/// Reserve `bytes` for a message of `held` bytes its sender can't be told to
+/// send again, waiting until there is room and holding the socket until then.
+/// `None` means shutdown came first. An error is for good: retryable where the
+/// message was given up because it couldn't fit with every request ended.
+pub(crate) async fn reserve_when_free(
+    pipeline: &PipelineState,
+    held: usize,
+    bytes: usize,
+    metrics: &Metrics,
+    transport: &'static str,
+    shutdown: &CancellationToken,
+) -> Option<Result<Reservation>> {
+    let mut failures = 0_u32;
+    let mut waiting = None;
+    loop {
+        match pipeline.reserve(bytes) {
+            Err(e) if e.is_retryable() => {
+                let waiting = waiting.get_or_insert_with(|| pipeline.waiting(held, transport));
+                if waiting.give_up(bytes) {
+                    return Some(Err(e));
+                }
+                failures = failures.saturating_add(1);
+                metrics.record_backpressure();
+                let wait = tokio::time::sleep(Backoff::TRANSIENT.delay(failures));
+                shutdown.run_until_cancelled(wait).await?;
+            }
+            settled => return Some(settled),
         }
     }
 }
@@ -222,6 +260,7 @@ mod tests {
             async move {
                 hold_until_settled(
                     &pipeline,
+                    &mut pipeline.reservation(),
                     &[Bytes::from_static(br#"{"held":true}"#)],
                     &metrics,
                     "test",
@@ -264,6 +303,7 @@ mod tests {
             async move {
                 hold_until_settled(
                     &pipeline,
+                    &mut pipeline.reservation(),
                     &[Bytes::from_static(br#"{"held":true}"#)],
                     &metrics,
                     "test",
@@ -301,6 +341,7 @@ mod tests {
 
         let kept_reading = hold_until_settled(
             &pipeline,
+            &mut pipeline.reservation(),
             &[Bytes::from_static(br#"{"held":true}"#)],
             &metrics,
             "test",
@@ -313,6 +354,28 @@ mod tests {
         assert!(!kept_reading);
         assert_eq!(metrics.get_records_dropped(), 1);
         assert_eq!(metrics.get_requests_success(), 0);
+    }
+
+    /// A message waits for the memory it takes until others give it back or the
+    /// listener stops, and one that could never have it isn't waited for.
+    #[tokio::test]
+    async fn a_message_waits_for_room_until_shutdown() {
+        let pipeline = pipeline().await;
+        let metrics = Metrics::default();
+        let shutdown = CancellationToken::new();
+        let reserve = || reserve_when_free(&pipeline, 1_000, 400_000, &metrics, "gelf", &shutdown);
+
+        pipeline.memory_guard().add_bytes(700_000);
+        let waited = tokio::time::timeout(Duration::from_millis(300), reserve()).await;
+        assert!(waited.is_err(), "took room there is none of");
+        pipeline.memory_guard().release(700_000);
+        let reserved = reserve().await.unwrap().unwrap();
+        assert_eq!(reserved.bytes(), 400_000);
+        drop(reserved);
+
+        pipeline.memory_guard().add_bytes(700_000);
+        shutdown.cancel();
+        assert!(reserve().await.is_none(), "waited past shutdown");
     }
 
     /// A stream reads on at once with no pressure, waits while there is some,
@@ -354,6 +417,7 @@ mod tests {
             Duration::from_secs(1),
             hold_until_settled(
                 &pipeline,
+                &mut pipeline.reservation(),
                 &[Bytes::from_static(b"not json")],
                 &metrics,
                 "test",
@@ -385,6 +449,7 @@ mod tests {
             Duration::from_secs(5),
             hold_until_settled(
                 &pipeline,
+                &mut pipeline.reservation(),
                 &[Bytes::from_static(br#"{"held":true}"#)],
                 &metrics,
                 "test",
