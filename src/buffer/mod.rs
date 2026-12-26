@@ -313,8 +313,10 @@ mod tests {
 
     async fn spooling(
         primary: Arc<Outage>,
-        config: scalo::tiered_sink::TieredSinkConfig,
+        mut config: scalo::tiered_sink::TieredSinkConfig,
     ) -> SinkBackend<Outage> {
+        // The default is longer than a test waits for the drain.
+        config.circuit_reset_timeout_ms = 200;
         let adapter = adapter::ScaloSinkAdapter::new(primary, Rejects::default());
         let tiered = scalo::tiered_sink::TieredSink::new(adapter, config)
             .await
@@ -344,7 +346,6 @@ mod tests {
                     scalo::tiered_sink::TieredSinkConfig::new(dir.path().join("spool"))
                         .max_spool_bytes(4096);
                 config.compression = scalo::compression::Compression::NONE;
-                config.circuit_reset_timeout_ms = 200;
                 spooling(Arc::clone(&primary), config).await
             } else {
                 let config = crate::config::BufferConfig {
