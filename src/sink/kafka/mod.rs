@@ -65,8 +65,10 @@ enum Settling {
 /// The opaque as librdkafka carries it.
 type Settlement = Box<Settling>;
 
-/// How long the shutdown flush gives librdkafka to drain.
-const FLUSH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the shutdown flush gives librdkafka to drain. The process exits
+/// 35 s after its signal, and the pre-stop delay (5 s on Kubernetes) and the
+/// listeners' drain (3 s) come first.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Sampled counter for failures to build the one-record producer.
 static NO_ALONE_PRODUCER: AtomicU64 = AtomicU64::new(0);
@@ -168,31 +170,23 @@ struct DeliveryState {
     /// cleared by the next accepted enqueue.
     refusing: FailureLatch,
 
-    /// Records answered at enqueue that librdkafka gave up on, as
-    /// `(topic, payload)`, waiting to be queued again. Their senders hold no
-    /// copy, so nothing else would send them.
-    given_up: Mutex<VecDeque<(Box<str>, Bytes)>>,
-
-    /// Woken when `given_up` gains a record.
-    resend_wake: Notify,
+    /// Records answered at enqueue that librdkafka gave up on, waiting to be
+    /// queued again. Their senders hold no copy, so nothing else would send
+    /// them.
+    given_up: Waiting<()>,
 
     /// Whether tasks resend `given_up` and dead-letter `condemned`. Without
     /// them a record librdkafka gives up on is lost, as it was counted.
     resends: AtomicBool,
 
-    /// Records of a batch the broker refused for its size, waiting to be
-    /// produced one to a request.
-    oversize: Mutex<VecDeque<Oversize>>,
+    /// Records of a batch the broker refused for its size, each with what its
+    /// report settles, waiting to be produced one to a request.
+    oversize: Waiting<Settlement>,
 
-    /// Woken when `oversize` gains a record.
-    oversize_wake: Notify,
-
-    /// Records answered at enqueue that no resend can deliver, waiting for
-    /// the DLQ. Each stays listed until it is settled.
-    condemned: Mutex<VecDeque<Condemned>>,
-
-    /// Woken when `condemned` gains a record.
-    condemned_wake: Notify,
+    /// Records answered at enqueue that no resend can deliver, each with the
+    /// broker's reason, waiting for the DLQ. Each stays listed until it is
+    /// settled.
+    condemned: Waiting<Box<str>>,
 
     /// Set while the DLQ refuses the record at the front of `condemned`.
     dlq_refusing: AtomicBool,
@@ -201,23 +195,81 @@ struct DeliveryState {
     rejects: OnceLock<Rejects>,
 }
 
-/// A record from a size-refused batch and what its report settles.
-struct Oversize {
-    topic: Box<str>,
-    payload: Bytes,
-    settlement: Settlement,
-}
-
-/// A record the broker refused after its sender was answered.
+/// A record waiting on one of the sink's tasks, with what that task needs.
 #[derive(Clone)]
-struct Condemned {
+struct Waiter<X> {
     topic: Box<str>,
     payload: Bytes,
-    reason: Box<str>,
+    with: X,
 }
 
-/// How many records may wait for the DLQ before new ones are refused.
-const CONDEMNED_MAX: usize = 1000;
+/// How many records may wait in a list before new ones are refused.
+const WAITING_MAX: usize = 1000;
+
+/// How many payload bytes may wait in a list before new records are refused.
+/// The records the producer already holds can still join it.
+const WAITING_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Records waiting on one of the sink's tasks, oldest first.
+struct Waiting<X> {
+    records: Mutex<VecDeque<Waiter<X>>>,
+
+    /// The records and payload bytes in `records`, written under its lock and
+    /// read without it, since every send checks them.
+    len: AtomicUsize,
+    bytes: AtomicUsize,
+
+    /// Woken when a record joins.
+    wake: Notify,
+}
+
+impl<X> Waiting<X> {
+    fn new() -> Self {
+        Self {
+            records: Mutex::new(VecDeque::new()),
+            len: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            wake: Notify::new(),
+        }
+    }
+
+    fn push(&self, record: Waiter<X>) {
+        let mut records = self.records.lock();
+        self.bytes
+            .fetch_add(record.payload.len(), Ordering::Relaxed);
+        records.push_back(record);
+        self.len.store(records.len(), Ordering::Relaxed);
+        drop(records);
+        self.wake.notify_one();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len.load(Ordering::Relaxed) == 0
+    }
+
+    /// Whether new records must wait for this list to shorten.
+    fn is_full(&self) -> bool {
+        self.len.load(Ordering::Relaxed) >= WAITING_MAX
+            || self.bytes.load(Ordering::Relaxed) >= WAITING_MAX_BYTES
+    }
+
+    /// Hand the oldest record to `take`, which gives it back to keep it at the
+    /// front: `None` when the list is empty, else whether it left. The list
+    /// stays locked, so [`DeliveryState::outstanding`] counts the record
+    /// throughout.
+    fn move_oldest(&self, take: impl FnOnce(Waiter<X>) -> Option<Waiter<X>>) -> Option<bool> {
+        let mut records = self.records.lock();
+        let oldest = records.pop_front()?;
+        let bytes = oldest.payload.len();
+        if let Some(kept) = take(oldest) {
+            records.push_front(kept);
+            return Some(false);
+        }
+        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        self.len.store(records.len(), Ordering::Relaxed);
+        Some(true)
+    }
+}
 
 impl DeliveryState {
     fn new() -> Self {
@@ -227,13 +279,10 @@ impl DeliveryState {
             logged: RwLock::new(FxHashSet::default()),
             awaiting_report: CachePadded::new(AtomicU64::new(0)),
             refusing: FailureLatch::default(),
-            given_up: Mutex::new(VecDeque::new()),
-            resend_wake: Notify::new(),
+            given_up: Waiting::new(),
             resends: AtomicBool::new(false),
-            oversize: Mutex::new(VecDeque::new()),
-            oversize_wake: Notify::new(),
-            condemned: Mutex::new(VecDeque::new()),
-            condemned_wake: Notify::new(),
+            oversize: Waiting::new(),
+            condemned: Waiting::new(),
             dlq_refusing: AtomicBool::new(false),
             rejects: OnceLock::new(),
         }
@@ -246,26 +295,21 @@ impl DeliveryState {
     /// its list's lock, so both are locked, in this order, before the reports
     /// are read.
     fn outstanding(&self) -> u64 {
-        let given_up = self.given_up.lock();
-        let oversize = self.oversize.lock();
+        let given_up = self.given_up.records.lock();
+        let oversize = self.oversize.records.lock();
         // A report lists its record before it counts itself done.
         let awaiting = self.awaiting_report.load(Ordering::Acquire);
-        let listed = given_up.len() + oversize.len() + self.condemned.lock().len();
+        let listed = given_up.len() + oversize.len() + self.condemned.records.lock().len();
         awaiting + listed as u64
     }
 
-    /// Whether new records must wait for the DLQ to catch up.
-    fn dlq_behind(&self) -> bool {
-        self.dlq_refusing.load(Ordering::Relaxed) || self.condemned.lock().len() >= CONDEMNED_MAX
-    }
-
-    /// Records waiting to be queued again.
-    fn given_up_len(&self) -> usize {
-        self.given_up.lock().len()
-    }
-
-    fn oversize_len(&self) -> usize {
-        self.oversize.lock().len()
+    /// Whether all that is outstanding is records the DLQ is refusing, which
+    /// no broker will take.
+    fn waits_on_the_dlq_alone(&self) -> bool {
+        self.dlq_refusing.load(Ordering::Relaxed)
+            && self.given_up.is_empty()
+            && self.oversize.is_empty()
+            && self.awaiting_report.load(Ordering::Acquire) == 0
     }
 
     /// Whether this is the first delivery failure seen on `topic`.
@@ -352,12 +396,11 @@ impl ProducerContext for DeliveryObserver {
                 self.failed(msg.topic(), err);
                 // The refusal fails the whole batch, so it names no record yet.
                 if !self.alone && size_refused(err) && self.state.resends.load(Ordering::Relaxed) {
-                    self.state.oversize.lock().push_back(Oversize {
+                    self.state.oversize.push(Waiter {
                         topic: Box::from(msg.topic()),
                         payload: Bytes::copy_from_slice(msg.payload().unwrap_or_default()),
-                        settlement,
+                        with: settlement,
                     });
-                    self.state.oversize_wake.notify_one();
                     self.state.awaiting_report.fetch_sub(1, Ordering::Release);
                     return;
                 }
@@ -403,16 +446,18 @@ impl DeliveryObserver {
             || topic_missing(err)
             || authorization_failed(err);
         if resend {
-            self.state.given_up.lock().push_back((topic, payload));
             metrics::counter!("receiver_kafka_resends_total").increment(1);
-            self.state.resend_wake.notify_one();
-        } else {
-            self.state.condemned.lock().push_back(Condemned {
+            self.state.given_up.push(Waiter {
                 topic,
                 payload,
-                reason: format!("kafka refused the record: {err}").into(),
+                with: (),
             });
-            self.state.condemned_wake.notify_one();
+        } else {
+            self.state.condemned.push(Waiter {
+                topic,
+                payload,
+                with: format!("kafka refused the record: {err}").into(),
+            });
         }
     }
 }
@@ -624,7 +669,7 @@ async fn resend_given_up(
     delivery: Arc<DeliveryState>,
 ) {
     loop {
-        delivery.resend_wake.notified().await;
+        delivery.given_up.wake.notified().await;
         while let Some(taken) = send_oldest_given_up(&producer, &delivery) {
             if !taken {
                 tokio::time::sleep(RESEND_BACKOFF).await;
@@ -634,33 +679,26 @@ async fn resend_given_up(
 }
 
 /// Queue the oldest record in `given_up`: `None` when there is none, `false`
-/// when librdkafka takes none now. The list stays locked so the record is
-/// counted throughout.
+/// when librdkafka takes none now.
 fn send_oldest_given_up(
     producer: &ThreadedProducer<DeliveryObserver>,
     delivery: &DeliveryState,
 ) -> Option<bool> {
-    let mut given_up = delivery.given_up.lock();
-    let (topic, payload) = given_up.pop_front()?;
-    match enqueue(
-        producer,
-        delivery,
-        &topic,
-        &payload,
-        Box::new(Settling::Answered),
-    ) {
-        Ok(()) => Some(true),
-        // Bytes the queue took once cannot be over its ceiling, so this is unreachable in practice.
-        Err((Error::Rejected(reason), _)) => {
-            error!(topic = %topic, reason, "A record queued again was refused for good and dropped");
-            Some(true)
+    delivery.given_up.move_oldest(|record| {
+        let answered = Box::new(Settling::Answered);
+        match enqueue(producer, delivery, &record.topic, &record.payload, answered) {
+            Ok(()) => None,
+            // Bytes the queue took once cannot be over its ceiling, so this is unreachable in practice.
+            Err((Error::Rejected(reason), _)) => {
+                error!(topic = %record.topic, reason, "A record queued again was refused for good and dropped");
+                None
+            }
+            Err((e, _)) => {
+                debug!(error = %e, "Kafka refused a record queued again; retrying");
+                Some(record)
+            }
         }
-        Err((e, _)) => {
-            given_up.push_front((topic, payload));
-            debug!(error = %e, "Kafka refused a record queued again; retrying");
-            Some(false)
-        }
-    }
+    })
 }
 
 /// The librdkafka key bounding how many records share one batch.
@@ -672,8 +710,8 @@ async fn produce_alone(mut config: ClientConfig, delivery: Arc<DeliveryState>) {
     config.set(BATCH_MESSAGES_KEY, "1");
     let mut producer: Option<ThreadedProducer<DeliveryObserver>> = None;
     loop {
-        delivery.oversize_wake.notified().await;
-        while delivery.oversize_len() > 0 {
+        delivery.oversize.wake.notified().await;
+        while !delivery.oversize.is_empty() {
             if producer.is_none() {
                 let observer = DeliveryObserver {
                     state: Arc::clone(&delivery),
@@ -700,31 +738,26 @@ async fn produce_alone(mut config: ClientConfig, delivery: Arc<DeliveryState>) {
 }
 
 /// Queue the oldest record in `oversize`, or `false` when librdkafka takes
-/// none now. The list stays locked so the record is counted throughout.
+/// none now.
 fn send_oldest_alone(
     producer: &ThreadedProducer<DeliveryObserver>,
     delivery: &DeliveryState,
 ) -> bool {
-    let mut oversize = delivery.oversize.lock();
-    let Some(record) = oversize.pop_front() else {
-        return true;
-    };
-    let Err((e, settlement)) = enqueue(
-        producer,
-        delivery,
-        &record.topic,
-        &record.payload,
-        record.settlement,
-    ) else {
-        return true;
-    };
-    debug!(error = %e, "Kafka refused a record sent alone; retrying");
-    oversize.push_front(Oversize {
-        topic: record.topic,
-        payload: record.payload,
-        settlement,
+    let left = delivery.oversize.move_oldest(|record| {
+        let Waiter {
+            topic,
+            payload,
+            with,
+        } = record;
+        let (e, with) = enqueue(producer, delivery, &topic, &payload, with).err()?;
+        debug!(error = %e, "Kafka refused a record sent alone; retrying");
+        Some(Waiter {
+            topic,
+            payload,
+            with,
+        })
     });
-    false
+    left.unwrap_or(true)
 }
 
 /// How long the dead-letter task waits after the DLQ refuses a record.
@@ -734,18 +767,18 @@ const DLQ_BACKOFF: Duration = Duration::from_secs(1);
 /// dropped. A record the DLQ refuses stays listed and is offered again.
 async fn dead_letter_condemned(delivery: Arc<DeliveryState>) {
     loop {
-        delivery.condemned_wake.notified().await;
+        delivery.condemned.wake.notified().await;
         loop {
-            let Some(record) = delivery.condemned.lock().front().cloned() else {
+            let Some(record) = delivery.condemned.records.lock().front().cloned() else {
                 break;
             };
             let rejects = delivery.rejects.get_or_init(Rejects::default);
             match rejects
-                .dispose(&record.topic, &record.payload, &record.reason)
+                .dispose(&record.topic, &record.payload, &record.with)
                 .await
             {
                 Disposal::DeadLettered | Disposal::Dropped => {
-                    delivery.condemned.lock().pop_front();
+                    delivery.condemned.move_oldest(|_| None);
                     delivery.dlq_refusing.store(false, Ordering::Relaxed);
                 }
                 Disposal::Refused => {
@@ -876,10 +909,8 @@ impl KafkaSink {
     }
 
     /// Refuse new records while as many as may wait are to be sent alone.
-    /// Records the producer already holds can still join them, no more than its
-    /// own queue holds.
     fn room_to_send_alone(&self) -> Result<()> {
-        if self.delivery.oversize_len() >= CONDEMNED_MAX {
+        if self.delivery.oversize.is_full() {
             return Err(Error::Transport(
                 "kafka is sending a size-refused batch one record at a time".into(),
             ));
@@ -956,7 +987,10 @@ impl KafkaSink {
         .map_err(|e| Error::Transport(format!("kafka flush task failed: {e}")))?;
         // The reports the flush delivered may have listed records to send alone
         // or for the DLQ.
-        while self.outstanding() > 0 && tokio::time::Instant::now() < deadline {
+        while self.outstanding() > 0
+            && !self.delivery.waits_on_the_dlq_alone()
+            && tokio::time::Instant::now() < deadline
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let remaining = self.outstanding();
@@ -985,14 +1019,14 @@ impl Sink for KafkaSink {
     ///
     /// [`Error::Transport`] while records librdkafka gave up on wait to be
     /// queued again, so the buffer in front holds new ones and the two cannot
-    /// outgrow librdkafka's queue together, and while the DLQ is behind. The
-    /// enqueue error otherwise.
+    /// outgrow librdkafka's queue together, and while as many as may wait are
+    /// waiting to be sent alone or for the DLQ. The enqueue error otherwise.
     async fn send(&self, topic: &str, payload: Bytes) -> Result<()> {
-        if self.delivery.given_up_len() > 0 {
+        if !self.delivery.given_up.is_empty() {
             return Err(queuing_again());
         }
         self.room_to_send_alone()?;
-        if self.delivery.dlq_behind() {
+        if self.delivery.condemned.is_full() {
             return Err(dead_lettering());
         }
         enqueue(
@@ -1013,7 +1047,7 @@ impl Sink for KafkaSink {
     ///
     /// As [`send`](Self::send).
     async fn send_confirmed(&self, topic: &str, payload: &Bytes) -> Result<Confirmation> {
-        if self.delivery.given_up_len() > 0 {
+        if !self.delivery.given_up.is_empty() {
             return Err(queuing_again());
         }
         self.confirm(topic, payload)
@@ -1069,59 +1103,97 @@ mod tests {
         KafkaError::MessageProduction(RDKafkaErrorCode::MessageTimedOut)
     }
 
+    fn waiter<X>(payload: &'static [u8], with: X) -> Waiter<X> {
+        Waiter {
+            topic: Box::from("events"),
+            payload: Bytes::from_static(payload),
+            with,
+        }
+    }
+
+    fn waiting_alone() -> Waiter<Settlement> {
+        waiter(b"{}", Box::new(Settling::Answered))
+    }
+
+    /// Move the one record `list` holds as the producer's queue takes it, with
+    /// a count under way, and return the count.
+    fn counted_mid_move<X>(state: &Arc<DeliveryState>, list: &Waiting<X>) -> u64 {
+        let mut counting = None;
+        list.move_oldest(|_| {
+            let state_seen = Arc::clone(state);
+            let (started, starts) = std::sync::mpsc::channel();
+            counting = Some(std::thread::spawn(move || {
+                let _ = started.send(());
+                state_seen.outstanding()
+            }));
+            starts.recv().unwrap();
+            // Long enough for the count to reach the lock.
+            std::thread::sleep(Duration::from_millis(200));
+            state.awaiting_report.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        counting.unwrap().join().unwrap()
+    }
+
     /// A record on its way from a list to the producer is still counted: a
     /// count taken mid-move waits for the list and then sees its report.
     #[test]
     fn a_record_moving_to_the_producer_is_counted() {
-        for list in ["given_up", "oversize"] {
-            let state = Arc::new(DeliveryState::new());
-            let given_up = (list == "given_up").then(|| state.given_up.lock());
-            let oversize = (list == "oversize").then(|| state.oversize.lock());
-            let counter = std::thread::spawn({
-                let state = Arc::clone(&state);
-                move || state.outstanding()
-            });
-            // Long enough for the count to reach the lock.
-            std::thread::sleep(Duration::from_millis(200));
-            state.awaiting_report.fetch_add(1, Ordering::Relaxed);
-            drop((given_up, oversize));
+        let state = Arc::new(DeliveryState::new());
+        state.given_up.push(waiter(b"{}", ()));
+        assert_eq!(counted_mid_move(&state, &state.given_up), 1);
 
-            assert_eq!(counter.join().unwrap(), 1, "{list}");
-        }
+        let state = Arc::new(DeliveryState::new());
+        state.oversize.push(waiting_alone());
+        assert_eq!(counted_mid_move(&state, &state.oversize), 1);
     }
 
-    fn waiting_alone() -> Oversize {
-        Oversize {
-            topic: Box::from("events"),
-            payload: Bytes::from_static(b"{}"),
-            settlement: Box::new(Settling::Answered),
+    /// Records waiting to be sent alone, or for the DLQ, turn new ones away at
+    /// a count or a size, and take them again once one has left. A held record
+    /// never waits for the DLQ here, so that list leaves it alone.
+    #[tokio::test]
+    async fn a_full_list_refuses_new_records_until_one_leaves() {
+        static LARGE: [u8; WAITING_MAX_BYTES / 4] = [b'x'; WAITING_MAX_BYTES / 4];
+        let small = Bytes::from_static(b"{}");
+        for (payload, fills) in [(&b"{}"[..], WAITING_MAX), (&LARGE[..], 4)] {
+            for alone in [true, false] {
+                // One worker, so no task takes a record between two awaits
+                // that never yield.
+                let sink = KafkaSink::new(&brokered(), None).unwrap();
+                let push = || {
+                    if alone {
+                        let answered = Box::new(Settling::Answered);
+                        sink.delivery.oversize.push(waiter(payload, answered));
+                    } else {
+                        let reason = Box::from("refused");
+                        sink.delivery.condemned.push(waiter(payload, reason));
+                    }
+                };
+                let case = format!("alone {alone}, {fills} of {} bytes", payload.len());
+
+                (1..fills).for_each(|_| push());
+                assert!(sink.send("events", small.clone()).await.is_ok(), "{case}");
+
+                push();
+                let refused = sink.send("events", small.clone()).await;
+                assert!(matches!(refused, Err(Error::Transport(_))), "{case}");
+                assert_eq!(sink.confirm("events", &small).is_err(), alone, "{case}");
+
+                if alone {
+                    sink.delivery.oversize.move_oldest(|_| None);
+                } else {
+                    sink.delivery.condemned.move_oldest(|_| None);
+                }
+                assert!(sink.send("events", small.clone()).await.is_ok(), "{case}");
+            }
         }
-    }
-
-    /// Held and spooled records are refused too while the records to send alone
-    /// are at their limit.
-    #[test]
-    fn a_full_list_of_records_to_send_alone_refuses_a_confirmation() {
-        let sink = KafkaSink::new(&brokered(), None).unwrap();
-        let payload = Bytes::from_static(b"{}");
-        assert!(sink.confirm("events", &payload).is_ok());
-
-        sink.delivery
-            .oversize
-            .lock()
-            .extend(std::iter::repeat_with(waiting_alone).take(CONDEMNED_MAX));
-
-        assert!(matches!(
-            sink.confirm("events", &payload),
-            Err(Error::Transport(_))
-        ));
     }
 
     /// While the one-record producer does not build, the sink reads unhealthy.
     #[tokio::test]
     async fn a_one_record_producer_that_does_not_build_reads_unhealthy() {
         let delivery = Arc::new(DeliveryState::new());
-        delivery.oversize.lock().push_back(waiting_alone());
+        delivery.oversize.push(waiting_alone());
         assert!(delivery.failures.admits(SINK_RETRY_AFTER));
         let mut unbuildable = ClientConfig::new();
         unbuildable.set("security.protocol", "no-such-protocol");
@@ -1130,7 +1202,6 @@ mod tests {
             unbuildable,
             Arc::clone(&delivery),
         )));
-        delivery.oversize_wake.notify_one();
 
         tokio::time::timeout(Duration::from_secs(5), async {
             while delivery.failures.admits(SINK_RETRY_AFTER) {
@@ -1139,7 +1210,7 @@ mod tests {
         })
         .await
         .expect("the sink still reads healthy");
-        assert_eq!(delivery.oversize_len(), 1, "the record is kept");
+        assert!(!delivery.oversize.is_empty(), "the record is kept");
         drop(task);
     }
 
@@ -1373,11 +1444,6 @@ mod tests {
         sink.send("stranded", Bytes::from_static(b"{}"))
             .await
             .unwrap();
-        let held = |sink: &KafkaSink| {
-            sink.delivery.awaiting_report.load(Ordering::Relaxed)
-                + sink.delivery.given_up_len() as u64
-        };
-
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !sink.delivery.failures.is_tripped() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1388,14 +1454,16 @@ mod tests {
         );
         // Past several message timeouts.
         tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(held(&sink), 1, "the sink no longer holds the record");
+        // A report lists its record before it counts itself done, so one
+        // landing now reads as two.
+        assert!(
+            sink.outstanding() > 0,
+            "the sink no longer holds the record"
+        );
 
         // A new record is refused while one waits to go back in. One worker, so
         // the resend task cannot take this one before the send runs.
-        sink.delivery
-            .given_up
-            .lock()
-            .push_back((Box::from("stranded"), Bytes::from_static(b"{}")));
+        sink.delivery.given_up.push(waiter(b"{}", ()));
         let refused = sink.send("stranded", Bytes::from_static(b"{}")).await;
         assert!(
             matches!(refused, Err(Error::Transport(_))),
