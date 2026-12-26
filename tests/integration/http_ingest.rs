@@ -170,9 +170,11 @@ fn gzip(data: &[u8]) -> Vec<u8> {
 #[tokio::test]
 async fn ingest_reads_gzip_and_refuses_other_encodings() {
     let array = br#"[{"event_category":"a"},{"event_category":"b"}]"#;
+    let events = [br#"{"events":"#.as_slice(), array, b"}"].concat();
     // (Content-Encoding, body, status, records stored)
     let cases = vec![
         (Some("gzip"), gzip(array), 202, 2),
+        (Some("gzip"), gzip(&events), 202, 2),
         (None, array.to_vec(), 202, 2),
         (Some("zstd"), gzip(array), 415, 0),
         (Some("br"), array.to_vec(), 415, 0),

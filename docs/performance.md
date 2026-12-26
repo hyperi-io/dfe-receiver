@@ -59,6 +59,7 @@ W1 is one HTTP POST body of B = 100 NDJSON records, cycled from 4 Elastic Agent 
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `control_copy_batch_b100` | A copy of each record, the drift check no receiver change touches | control | 20,000 | 100 | batch | 26,224 | - | 71787d5 | 11377643564894113087 | provisional (#1613) | no | none |
 | `split_batch_b100` | The NDJSON split, one payload a record | ndjson | 20,000 | 100 | batch | 463,520 | - | 71787d5 | 11377643564894113087 | provisional (#1613) | no | none |
+| `split_events_batch_b100` | The split of the same records in an object of `events` | events | 20,000 | 100 | batch | - | - | - | - | none | no | none |
 | `depth_batch_b100` | The nesting-depth check | ndjson | 20,000 | 100 | batch | 558,669 | - | 71787d5 | 11377643564894113087 | provisional (#1613) | no | none |
 | `validate_batch_b100` | Validation as a JSON object | ndjson | 20,000 | 100 | batch | 1,084,785 | - | 71787d5 | 11377643564894113087 | provisional (#1613) | no | none |
 | `route_batch_b100` | The `_org_id` and original-event strips, the rules, the org clamp and the header fields | ndjson, sent | 20,000 | 100 | batch | 4,196,386 | - | 71787d5 | 11377643564894113087 | provisional (#1613) | no | none |

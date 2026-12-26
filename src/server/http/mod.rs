@@ -1158,7 +1158,7 @@ async fn ingest_handler(
     let estimate = |body: &[u8]| match autoparser {
         _ if is_xml => estimate::xml_records(body, &state.xml),
         Some(_) => estimate::parsed_lines(body),
-        None => estimate::json_rows(body),
+        None => estimate::batch_rows(body),
     };
     hold_parsed(&body, "batch", estimate)
         .inspect_err(|e| count_refusal(&state.metrics, TRANSPORT, e))?;
@@ -1238,14 +1238,44 @@ async fn ingest_records(
 
 /// Split a batched ingest body into one payload per event.
 ///
-/// Covers the two shapes a single POST can carry more than one event in: a
-/// top-level JSON array, and newline-delimited JSON. Returns None for a body
-/// that is one event, which takes the unsplit path.
+/// Covers the three shapes a single POST can carry more than one event in: a
+/// top-level JSON array, an object of `events` alone, and newline-delimited
+/// JSON. Returns None for a body that is one event, which takes the unsplit
+/// path.
 ///
 /// Bytes reach sonic-rs only as a `&str`, because from a byte slice it reads
 /// keys and string values without checking they are UTF-8.
 pub fn split_batch_body(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
-    split_json_array(body).or_else(|| split_ndjson(body))
+    split_json_array(body)
+        .or_else(|| split_events_object(body))
+        .or_else(|| split_ndjson(body))
+}
+
+/// Split `{"events":[{...},{...}]}` as the array it holds. `None` for an
+/// object with another key, or with an element that is not an object.
+fn split_events_object(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
+    let array = body.slice_ref(events_array(body)?);
+    split_array(&array, |element| element.starts_with('{'))
+}
+
+/// What `events` holds where it opens as an array and `body` could be an
+/// object of it alone. Anything after that array is in here too, so only a
+/// parse says which.
+pub(crate) fn events_array(body: &[u8]) -> Option<&[u8]> {
+    let key = trim_json(body).strip_prefix(b"{")?.strip_suffix(b"}")?;
+    let colon = trim_json(key).strip_prefix(br#""events""#)?;
+    let array = trim_json(trim_json(colon).strip_prefix(b":")?);
+    array.starts_with(b"[").then_some(array)
+}
+
+/// `text` without the whitespace JSON allows around a value.
+fn trim_json(mut text: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t' | b'\n' | b'\r', rest @ ..]
+    | [rest @ .., b' ' | b'\t' | b'\n' | b'\r'] = text
+    {
+        text = rest;
+    }
+    text
 }
 
 /// One payload per non-blank line of a text body: the line's fields as JSON
@@ -1327,6 +1357,11 @@ fn split_ndjson(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
 /// `Some(Err(..))` is an array that exceeded `MAX_BATCH_EVENTS` and must be
 /// rejected rather than forwarded whole.
 pub fn split_json_array(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
+    split_array(body, |_| true)
+}
+
+/// [`split_json_array`], with `None` for an element `takes` turns down.
+fn split_array(body: &Bytes, takes: impl Fn(&str) -> bool) -> Option<Result<Vec<Bytes>>> {
     if *body.iter().find(|b| !b.is_ascii_whitespace())? != b'[' {
         return None;
     }
@@ -1342,12 +1377,16 @@ pub fn split_json_array(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
     // slice_ref needs. A &Bytes input would copy it into a FastStr first.
     let mut payloads = Vec::new();
     for element in sonic_rs::to_array_iter(text) {
+        let element = element.ok()?;
+        if !takes(element.as_raw_str()) {
+            return None;
+        }
         if payloads.len() == MAX_BATCH_EVENTS {
             return Some(Err(Error::Validation(format!(
                 "batch exceeds {MAX_BATCH_EVENTS} events"
             ))));
         }
-        payloads.push(body.slice_ref(element.ok()?.as_raw_str().as_bytes()));
+        payloads.push(body.slice_ref(element.as_raw_str().as_bytes()));
     }
     Some(Ok(payloads))
 }
@@ -1715,6 +1754,86 @@ mod tests {
         assert_eq!(payloads.len(), 3);
         assert_eq!(payloads[0], Bytes::from(r#"{"a":1}"#));
         assert_eq!(payloads[2], Bytes::from(r#"{"a":3}"#));
+    }
+
+    /// An object of `events` alone splits as the array it holds, each member as
+    /// sent, and any other object stays one event. Each row: the body and the
+    /// events it holds.
+    #[test]
+    fn an_object_of_events_alone_splits_as_its_array() {
+        let rows: [(&str, Option<&[&str]>); 21] = [
+            (
+                r#"{"events":[{"a":1},{"a":2}]}"#,
+                Some(&[r#"{"a":1}"#, r#"{"a":2}"#]),
+            ),
+            (
+                " {\n \"events\" :\t[ { \"a\": 1.0 } , {\"b\":[{}]} ]\r\n}\n",
+                Some(&["{ \"a\": 1.0 }", r#"{"b":[{}]}"#]),
+            ),
+            (
+                r#"{"events":[{"id":123456789012345678901234,"a":1,"a":2}]}"#,
+                Some(&[r#"{"id":123456789012345678901234,"a":1,"a":2}"#]),
+            ),
+            (
+                r#"{"events":[{"events":[{"a":1}]}]}"#,
+                Some(&[r#"{"events":[{"a":1}]}"#]),
+            ),
+            (r#"{"events":[]}"#, Some(&[])),
+            // Another key, on either side.
+            (r#"{"events":[{"a":1}],"host":"x"}"#, None),
+            (r#"{"host":"x","events":[{"a":1}]}"#, None),
+            (r#"{"events":[{"a":1}],"events":[{"a":2}]}"#, None),
+            (r#"{"event":[{"a":1}]}"#, None),
+            (r#"{"Events":[{"a":1}]}"#, None),
+            // Not an array.
+            (r#"{"events":{"a":[1]}}"#, None),
+            (r#"{"events":null}"#, None),
+            (r#"{"events":"[]"}"#, None),
+            // A member that is not an object.
+            (r#"{"events":[{"a":1},2]}"#, None),
+            (r#"{"events":[[{"a":1}]]}"#, None),
+            (r#"{"events":["{}"]}"#, None),
+            // Not JSON.
+            (r#"{"events":[{"a":1},]}"#, None),
+            (r#"{"events":[{"a":1}]"#, None),
+            (r#"{"events":[{"a":1}]}}"#, None),
+            ("\u{c}{\"events\":[{\"a\":1}]}", None),
+            // Each line is an event.
+            (
+                "{\"events\":[{\"a\":1}]}\n{\"b\":2}",
+                Some(&[r#"{"events":[{"a":1}]}"#, r#"{"b":2}"#]),
+            ),
+        ];
+        for (body, events) in rows {
+            let body = Bytes::from(body);
+            let split = split_batch_body(&body).map(|split| split.expect("within the batch cap"));
+            assert_shares_body(&body, split.as_deref().unwrap_or_default());
+            let events: Option<Vec<Bytes>> =
+                events.map(|events| events.iter().map(|e| Bytes::from(*e)).collect());
+            assert_eq!(split, events, "{body:?}");
+        }
+    }
+
+    /// The array's own limits hold inside `events`: the count, and the nesting
+    /// each member may have.
+    #[test]
+    fn an_object_of_events_is_held_to_the_limits_of_an_array() {
+        let count = |events| {
+            Bytes::from(format!(
+                r#"{{"events":[{}]}}"#,
+                vec!["{}"; events].join(",")
+            ))
+        };
+        assert_eq!(batch_ok(&count(MAX_BATCH_EVENTS)).len(), MAX_BATCH_EVENTS);
+        let over = split_batch_body(&count(MAX_BATCH_EVENTS + 1)).expect("still a batch");
+        assert!(matches!(over, Err(Error::Validation(_))), "{over:?}");
+
+        let nested = |depth| {
+            let member = format!("{}{}", "{\"a\":".repeat(depth - 1) + "{", "}".repeat(depth));
+            Bytes::from(format!(r#"{{"events":[{member}]}}"#))
+        };
+        assert_eq!(batch_ok(&nested(MAX_PARSE_DEPTH)).len(), 1);
+        assert!(split_batch_body(&nested(MAX_PARSE_DEPTH + 1)).is_none());
     }
 
     #[test]

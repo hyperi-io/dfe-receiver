@@ -40,6 +40,17 @@ On TCP and TLS a frame is octet-counted (RFC 6587) when it opens with a count, o
 
 Syslog UDP reads every datagram ready on a wake, up to `syslog.udp_batch_size` (default 64), in batched receive calls, and hands them to the pipeline as one batch. Up to `syslog.udp_queue_size` bytes of datagrams (default 16 MiB) wait for the pipeline, per UDP listener, on top of the pod's other memory, and a read that finds the queue full is counted as dropped, reason `queue_full`. Its socket asks for a `syslog.udp_recv_buffer_size` receive buffer (default 8 MiB), and logs a warning when `net.core.rmem_max` grants less. Datagrams the kernel drops for a full buffer are read from `/proc/net/udp` every 10 seconds and counted as dropped, reason `kernel`. Syslog TCP settles every frame one read brought in with a single hold on the pipeline.
 
+## HTTP bodies
+
+`/ingest` takes these bodies, gzipped or not, and splits a batch without rewriting its records:
+
+- A JSON object is one record.
+- A JSON array is one record an element.
+- An object whose only key is `events`, holding an array of objects, is one record a member. hyperi-agent sends this by default. With another key beside `events`, or a member that isn't an object, the body is one record.
+- NDJSON is one record a line.
+
+A batch over 100,000 records is rejected with a 400. An XML body is split as below, and lines of text need [autoparse](#autoparse).
+
 ## XML bodies
 
 `/ingest` reads a body as XML when its `Content-Type` is `application/xml`, `text/xml` or any `+xml` type, and by nothing else. XML sent as `application/json` is refused as invalid JSON.

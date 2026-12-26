@@ -1023,6 +1023,9 @@ fn a_json_batch_holds_no_more_than_its_estimate() {
         let body = if maker.one_in(2) {
             let mut body = String::new();
             maker.write_all(['[', ']'], &mut body, |m, out| m.write_object(0, out));
+            if maker.one_in(2) {
+                body = format!(r#"{{"events":{body}}}"#);
+            }
             body.into()
         } else {
             maker.lines("\n", |m| {
@@ -1032,7 +1035,7 @@ fn a_json_batch_holds_no_more_than_its_estimate() {
             })
         };
         let body = Bytes::from(body);
-        share_of(&body, estimate::json_rows(&body), split_batch_body)
+        share_of(&body, estimate::batch_rows(&body), split_batch_body)
     });
 }
 

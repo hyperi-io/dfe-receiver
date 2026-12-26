@@ -11,6 +11,7 @@
 //!
 //! - `control_copy_batch_b100`: a copy of each record, which no receiver change touches. A copied record.
 //! - `split_batch_b100`: the NDJSON split of the body, one payload a record. A split payload.
+//! - `split_events_batch_b100`: the same records split out of an object of `events`. A split payload.
 //! - `depth_batch_b100`: the nesting-depth check on each record. An admitted payload.
 //! - `validate_batch_b100`: validation of each record as a JSON object. A valid payload.
 //! - `route_batch_b100`: the `_org_id` and original-event strips, the rules, the org clamp and the header fields. A routed record.
@@ -65,7 +66,7 @@ impl Expect {
 
 /// Each arm's name, path, step, check and digest, the control first. The digest is the bytes one
 /// step makes (none where the count alone is checked), and a unit test holds it to the fixtures.
-const ARMS: [(&str, &str, Step, Expect, u64); 6] = [
+const ARMS: [(&str, &str, Step, Expect, u64); 7] = [
     (
         "control_copy_batch_b100",
         "control",
@@ -77,6 +78,13 @@ const ARMS: [(&str, &str, Step, Expect, u64); 6] = [
         "split_batch_b100",
         "ndjson",
         split_step,
+        Expect::Sent,
+        73_450,
+    ),
+    (
+        "split_events_batch_b100",
+        "events",
+        split_events_step,
         Expect::Sent,
         73_450,
     ),
@@ -128,6 +136,8 @@ pub fn arms() -> Vec<Arm> {
 pub struct Http {
     pub step: Step,
     pub body: Bytes,
+    /// The same records as an object of `events`.
+    pub events: Bytes,
     pub lines: Vec<Bytes>,
     pub stages: Stages,
     pub ingest: Ingest,
@@ -156,6 +166,7 @@ pub fn build(events: &str, name: &str, step: Step, expect: Expect) -> BatchItera
     let mut http = Http {
         step,
         body: Bytes::from(body),
+        events: Bytes::from([br#"{"events":["#.as_slice(), &records.join(&b','), b"]}"].concat()),
         lines: records.into_iter().map(Bytes::from).collect(),
         stages,
         ingest: Ingest::sent(Principal::Listener(TRANSPORT)),
@@ -191,6 +202,11 @@ pub fn copy_step(http: &mut Http) -> (u64, u64) {
 
 pub fn split_step(http: &mut Http) -> (u64, u64) {
     http.out = split_body(&http.body);
+    sinks::made(&http.out)
+}
+
+fn split_events_step(http: &mut Http) -> (u64, u64) {
+    http.out = split_body(&http.events);
     sinks::made(&http.out)
 }
 

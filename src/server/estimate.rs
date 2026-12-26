@@ -21,6 +21,7 @@ use crate::server::budget::{
     ENTRY, FIXED, LONG_FLOAT, MAX_RECORDS, ROW, SETTING, VALUE, json_len, send_bytes,
 };
 use crate::server::fluent::scan::head;
+use crate::server::http::events_array;
 use crate::server::splunk_hec::convert::HecEvent;
 use crate::server::xml::FEED_BYTES;
 
@@ -91,7 +92,14 @@ fn converted(parsed: usize, text: usize, rows: usize) -> usize {
         .saturating_add(FIXED)
 }
 
-/// A batched `/ingest` body, whose records are slices of it.
+/// A batched `/ingest` body, an object of `events` among them.
+#[must_use]
+pub fn batch_rows(body: &[u8]) -> usize {
+    // It may turn out to be lines, the first of them such an object.
+    json_rows(body).max(events_array(body).map_or(0, json_rows))
+}
+
+/// A JSON array or lines of JSON, whose records are slices of `body`.
 #[must_use]
 pub fn json_rows(body: &[u8]) -> usize {
     let array = body.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[');
