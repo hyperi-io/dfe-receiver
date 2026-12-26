@@ -50,14 +50,14 @@ pub struct Scanner {
 }
 
 /// One element's header: its bytes, its payload's bytes and its children.
-struct Head {
-    len: usize,
-    payload: usize,
-    children: u64,
+pub(crate) struct Head {
+    pub(crate) len: usize,
+    pub(crate) payload: usize,
+    pub(crate) children: u64,
 }
 
 /// The header of the element `buf` opens with, `None` while it is cut short.
-fn head(buf: &[u8]) -> Option<std::result::Result<Head, ()>> {
+pub(crate) fn head(buf: &[u8]) -> Option<std::result::Result<Head, ()>> {
     let first = *buf.first()?;
     let number = |width: usize| -> Option<u64> {
         let bytes = buf.get(1..=width)?;

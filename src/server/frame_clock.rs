@@ -19,7 +19,8 @@
 //! listener that buffers bytes above it says where its frames end, through
 //! [`FrameClock`] or through [`ClockedDecoder`] around its framing codec.
 
-use crate::pipeline::BufferLease;
+use crate::pipeline::{BufferLease, KEPT, growing};
+use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -32,7 +33,8 @@ use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, Sleep};
-use tokio_util::codec::Decoder;
+use tokio_stream::Stream;
+use tokio_util::codec::{Decoder, FramedRead};
 
 use crate::metrics::Metrics;
 
@@ -153,6 +155,7 @@ impl<S> Clocked<S> {
             inner: codec,
             clock: self.clock(),
             lease: None,
+            grown: 0,
         }
     }
 
@@ -280,9 +283,23 @@ pub(crate) struct ClockedDecoder<D> {
     inner: D,
     clock: FrameClock,
     lease: Option<BufferLease>,
+    /// Most bytes the current buffer has held.
+    grown: usize,
 }
 
 impl<D> ClockedDecoder<D> {
+    /// Move what is left in `src` to a new buffer once the old one has held
+    /// more than [`KEPT`]. An emptied `BytesMut` keeps its whole allocation,
+    /// and its `capacity` does not say so.
+    fn renew(&mut self, src: &mut BytesMut) {
+        if self.grown > KEPT && src.len() < self.grown {
+            let mut fresh = BytesMut::with_capacity(KEPT.max(src.len()));
+            fresh.extend_from_slice(src);
+            *src = fresh;
+            self.grown = src.len();
+        }
+    }
+
     /// Charge the bytes waiting for the rest of a frame to `lease`: the
     /// decode fails as out of memory once they do not fit.
     pub(crate) fn charging(mut self, lease: BufferLease) -> Self {
@@ -301,6 +318,27 @@ impl<D> ClockedDecoder<D> {
     }
 }
 
+/// The next frame of `framed`. While the socket has nothing to read, the read
+/// buffer gives back what it grew by.
+pub(crate) async fn next_frame<S, D>(
+    framed: &mut FramedRead<S, ClockedDecoder<D>>,
+) -> Option<Result<D::Item, D::Error>>
+where
+    S: AsyncRead + Unpin,
+    D: Framing,
+{
+    poll_fn(|cx| {
+        let next = Pin::new(&mut *framed).poll_next(cx);
+        if next.is_pending() {
+            let mut buffer = std::mem::take(framed.read_buffer_mut());
+            framed.decoder_mut().renew(&mut buffer);
+            *framed.read_buffer_mut() = buffer;
+        }
+        next
+    })
+    .await
+}
+
 /// A codec that may be inside a frame whose bytes it has already consumed,
 /// such as one it is discarding, so an empty buffer does not stop the clock.
 pub(crate) trait Framing: Decoder {
@@ -315,14 +353,23 @@ impl<D: Framing> Decoder for ClockedDecoder<D> {
     type Error = D::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        self.grown = self.grown.max(src.len());
         let frame = self.inner.decode(src)?;
         if frame.is_some() {
             self.clock.frame_ended();
+            // Its listener charges it, and must not find a request beside it here.
+            if let Some(lease) = &mut self.lease {
+                lease.resize(0);
+            }
+            // The frame alone keeps the buffer it grew.
+            if self.grown > KEPT && src.len() <= KEPT {
+                self.renew(src);
+            }
         } else {
             self.clock
                 .holding(!src.is_empty() || self.inner.mid_frame());
             if let Some(lease) = &mut self.lease
-                && !lease.resize(src.len())
+                && !lease.resize(growing(src.len()))
             {
                 return Err(io::Error::from(io::ErrorKind::OutOfMemory).into());
             }
@@ -338,11 +385,8 @@ impl<D: Framing> Decoder for ClockedDecoder<D> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use tokio::io::AsyncWriteExt;
-    use tokio_stream::StreamExt;
-    use tokio_util::codec::FramedRead;
-
     use bytes::Bytes;
+    use tokio::io::AsyncWriteExt;
 
     use super::*;
     use crate::server::gelf::GelfFrameDecoder;
@@ -386,7 +430,7 @@ mod tests {
             }
         });
         let listen = async {
-            while let Some(frame) = framed.next().await {
+            while let Some(frame) = next_frame(&mut framed).await {
                 let Ok(frame) = frame else {
                     read.timed_out = true;
                     return;
@@ -522,6 +566,40 @@ mod tests {
             }
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// A connection keeps neither the buffer a frame grew nor the charge for it
+    /// once the frame is whole, whatever was read behind it.
+    #[tokio::test]
+    async fn a_whole_frame_takes_its_buffer_with_it() {
+        for (len, charged, behind) in [
+            (12_000, 12_000, 4),
+            (100_000, 200_000, 4),
+            (100_000, 200_000, 20_000),
+        ] {
+            let pipeline = crate::pipeline::reserve::tests::pipeline(1 << 30, 0).await;
+            let reserved = || pipeline.memory_guard().reserved_bytes();
+            let (_client, server) = tokio::io::duplex(8);
+            let mut decoder = Clocked::new(server, LIMIT, Arc::new(Metrics::default()), "test")
+                .decoder(GelfFrameDecoder::new(1 << 20))
+                .charging(pipeline.buffer_lease());
+
+            let mut src = BytesMut::from(&vec![b'x'; len][..]);
+            assert!(decoder.decode(&mut src).unwrap().is_none());
+            assert_eq!(reserved(), charged);
+            src.extend_from_slice(b"\0");
+            src.extend_from_slice(&vec![b'y'; behind]);
+            let frame = decoder.decode(&mut src).unwrap().unwrap();
+
+            assert_eq!(frame.len(), len);
+            assert_eq!(reserved(), 0, "{len} bytes with {behind} behind them");
+            assert_eq!(src.len(), behind);
+            assert!(
+                behind > KEPT || src.capacity() <= KEPT,
+                "{} kept",
+                src.capacity()
+            );
+        }
     }
 
     /// A peer that stops reading gets the write deadline, not the task.

@@ -21,9 +21,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
 use tokio::time::Instant;
-use tokio_stream::StreamExt;
 use tokio_util::codec::{Decoder, FramedRead};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -35,12 +33,13 @@ use super::framing::SyslogFrameDecoder;
 use super::{TRANSPORT, decode_lossy, listener_ingest};
 use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
-use crate::pipeline::{Acks, PipelineState};
+use crate::pipeline::{Acks, PipelineState, trim};
 use crate::server::drain::Connections;
-use crate::server::frame_clock::{Clocked, ClockedDecoder, Framing, keep_alive};
+use crate::server::frame_clock::{Clocked, ClockedDecoder, Framing, keep_alive, next_frame};
 use crate::server::hold::{Held, hold};
 use crate::server::http::{Accept, ConnectionLimits};
 use crate::server::ip_filter::IpFilter;
+use crate::server::listen::listen;
 use crate::server::tls::handshake;
 use crate::server::traits::BoundAddr;
 
@@ -73,8 +72,7 @@ impl TcpListenerTask {
     /// Accept connections until `shutdown`.
     pub(super) async fn run(self, shutdown: CancellationToken) -> Result<()> {
         let label = self.label;
-        let listener = TcpListener::bind(self.bind_addr)
-            .await
+        let listener = listen(self.bind_addr)
             .map_err(|e| Error::Server(format!("failed to bind syslog {label} listener: {e}")))?;
         let _serving = self.bound.publish(&listener.local_addr());
         info!(addr = %self.bind_addr, tls = self.tls.is_some(), "Syslog {label} listener started");
@@ -201,7 +199,7 @@ impl Reader {
                     idle.as_mut().reset(Instant::now() + idle_for);
                     continue;
                 }
-                next = framed.next() => next,
+                next = next_frame(&mut framed) => next,
             };
 
             let end = match first {
@@ -219,6 +217,7 @@ impl Reader {
             if !payloads.is_empty() {
                 let held = hold(
                     &self.pipeline,
+                    &mut self.pipeline.reservation(),
                     &payloads,
                     &self.metrics,
                     TRANSPORT,
@@ -239,6 +238,7 @@ impl Reader {
                     self.metrics.inc_requests_error(TRANSPORT);
                 }
                 payloads.clear();
+                trim(&mut payloads);
                 if held == Held::Shutdown {
                     debug!(peer = %self.peer_addr, "Syslog TCP connection closing (shutdown during a hold)");
                     return;
@@ -318,7 +318,7 @@ impl Reader {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use socket2::SockRef;
-    use tokio::net::TcpStream;
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
 

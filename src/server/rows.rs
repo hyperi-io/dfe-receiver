@@ -10,6 +10,11 @@
 
 use bytes::Bytes;
 
+/// A record's text, without the room its buffer grew past it.
+pub(crate) fn exact(record: Vec<u8>) -> Bytes {
+    Bytes::from(record.into_boxed_slice())
+}
+
 /// Converted records, each written as it is made and held at its own size. The
 /// buffer they are written in is shared, so only the largest grows it.
 #[derive(Default)]

@@ -22,10 +22,11 @@ use scalo::grippo::xml::{XmlConfig, XmlError, XmlRecords, is_xml_media_type};
 
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
+use crate::server::rows::exact;
 
 /// Bytes handed to the reader at a time, so a body of empty elements stops at
 /// the record cap and is never expanded whole.
-const FEED_BYTES: usize = 16 * 1024;
+pub(crate) const FEED_BYTES: usize = 16 * 1024;
 
 /// Whether the request's `Content-Type` is `application/xml`, `text/xml` or
 /// any `+xml` type.
@@ -103,7 +104,7 @@ pub fn records(
             }
         }
     }
-    Ok(out.into_iter().map(Bytes::from).collect())
+    Ok(out.into_iter().map(exact).collect())
 }
 
 #[cfg(test)]

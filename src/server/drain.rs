@@ -173,11 +173,16 @@ mod tests {
 
     /// A Forward message asking for an ack.
     fn fluent_chunk() -> Vec<u8> {
+        fluent_message(1.into())
+    }
+
+    /// A Forward message whose record holds `value`, asking for an ack.
+    fn fluent_message(value: rmpv::Value) -> Vec<u8> {
         use rmpv::Value;
         let message = Value::Array(vec![
             Value::from("tag"),
             Value::from(1_700_000_000),
-            Value::Map(vec![(Value::from("a"), Value::from(1))]),
+            Value::Map(vec![(Value::from("a"), value)]),
             Value::Map(vec![(Value::from("chunk"), Value::from("c1"))]),
         ]);
         let mut frame = Vec::new();
@@ -530,6 +535,85 @@ mod tests {
             }
         }
         assert_eq!(wrong, [], "kept, or answered wrongly");
+    }
+
+    /// A Lumberjack window of `events` events of `len` bytes each.
+    fn lumberjack_events(events: u32, len: usize) -> Vec<u8> {
+        let event = format!(r#"{{"a":"{}"}}"#, "x".repeat(len));
+        let mut sent = [b"2W".as_slice(), &events.to_be_bytes()].concat();
+        for sequence in 1..=events {
+            sent.extend_from_slice(b"2J");
+            sent.extend_from_slice(&sequence.to_be_bytes());
+            sent.extend_from_slice(&u32::try_from(event.len()).unwrap().to_be_bytes());
+            sent.extend_from_slice(event.as_bytes());
+        }
+        sent
+    }
+
+    /// A connection waiting for its next message holds little, whatever the
+    /// messages before it took.
+    #[test]
+    fn a_quiet_connection_holds_little() {
+        /// Two buffers at the size they are kept at, and what the runtime takes.
+        const MOST: i64 = 40 * 1024;
+        let gelf = |len| {
+            let text = "x".repeat(len);
+            format!("{{\"version\":\"1.1\",\"host\":\"h\",\"short_message\":\"{text}\"}}\0")
+                .into_bytes()
+        };
+        let syslog = |len| format!("<14>{}\n", "x".repeat(len)).into_bytes();
+        let cases = [
+            (
+                "fluent",
+                "long",
+                fluent_message("x".repeat(8 << 20).into()),
+                1,
+            ),
+            ("gelf", "long", gelf(900 << 10), 1),
+            ("syslog", "long", syslog(60 << 10), 1),
+            (
+                "syslog",
+                "long, then many",
+                [syslog(60 << 10), syslog(1).repeat(50_000)].concat(),
+                50_001,
+            ),
+            ("lumberjack", "long", lumberjack_events(1, 8 << 20), 1),
+            ("lumberjack", "many", lumberjack_events(50_000, 1), 50_000),
+        ];
+        let mut held = Vec::new();
+        for (name, state, next, records) in cases {
+            let first = match name {
+                "fluent" => fluent_chunk(),
+                "gelf" => gelf(1),
+                "syslog" => syslog(1),
+                _ => lumberjack_window(),
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let (mut client, metrics, _shutdown) = runtime.block_on(serving(name, 1 << 30));
+            let mut send = |sent: &[u8], taken: u64| {
+                runtime.block_on(async {
+                    client.write_all(sent).await.unwrap();
+                    let all = async {
+                        while metrics.get_requests_success() < taken {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    };
+                    tokio::time::timeout(Duration::from_secs(30), all)
+                        .await
+                        .unwrap_or_else(|_| panic!("{name}, {state}: not taken"));
+                    // For the connection to get back to its wait.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                });
+            };
+            send(&first, 1);
+            let took = allocation_counter::measure(|| send(&next, 1 + records));
+            held.push((name, state, took.bytes_current));
+        }
+        held.retain(|(_, _, bytes)| *bytes > MOST);
+        assert_eq!(held, [], "bytes kept by a connection with nothing to do");
     }
 
     /// A connection with nothing more to say is closed after its idle limit.

@@ -14,11 +14,16 @@
 use std::borrow::Cow;
 
 use bytes::Bytes;
+use rmp::Marker;
 use rmpv::Value;
 
 use crate::error::{Error, Result};
 use crate::server::budget::{MAX_COPIED_BYTES, MAX_RECORDS, json_len};
-use crate::server::fluent::scan::{Scan, Scanner};
+use crate::server::charged::{cap_here, hold_here};
+use crate::server::content_encoding::gunzip_held;
+use crate::server::estimate::{self, Tally, UNCOUNTED};
+use crate::server::fluent::scan::{Scan, Scanner, head};
+use crate::server::rows::exact;
 
 /// The `_source` this listener stamps on a record that carries none.
 pub const SOURCE: &str = "fluent";
@@ -63,6 +68,22 @@ pub enum Refused {
     /// the chunk is acknowledged.
     #[error(transparent)]
     Malformed(#[from] Error),
+    /// No room yet for the `bytes` of memory it takes.
+    #[error("no room for the {0} bytes of memory the message takes")]
+    NoRoom(usize),
+}
+
+/// Hold `bytes` for the message being read.
+pub(super) fn hold(bytes: usize) -> std::result::Result<(), Refused> {
+    let too_big = |e: Error| Refused::TooBig(e.public_message());
+    let bytes = estimate::admit(bytes, "Fluent Forward message", cap_here()).map_err(too_big)?;
+    hold_here(bytes).map_err(|e| {
+        if e.is_retryable() {
+            Refused::NoRoom(bytes)
+        } else {
+            too_big(e)
+        }
+    })
 }
 
 /// A msgpack string as text. Bytes that are not UTF-8 become U+FFFD and set `lossy`.
@@ -180,7 +201,7 @@ fn entry_to_json(tag: &str, timestamp: f64, record: &Value) -> Result<Bytes> {
     }
 
     serde_json::to_vec(&obj)
-        .map(Bytes::from)
+        .map(exact)
         .map_err(|e| Error::Validation(format!("Fluent JSON serialisation failed: {e}")))
 }
 
@@ -228,9 +249,10 @@ pub fn unsupported_compression(msg: &Value) -> Option<String> {
 }
 
 /// Inflate a gzip PackedForward blob, which may hold several concatenated
-/// gzip members, refusing one that inflates past `limit` bytes.
-fn inflate(blob: &[u8], limit: usize) -> std::result::Result<Vec<u8>, Refused> {
-    crate::server::content_encoding::gunzip(blob, limit).map_err(|e| {
+/// gzip members, refusing one that inflates past `limit` bytes. `decoded` is
+/// what its message already takes.
+fn inflate(blob: &[u8], decoded: usize, limit: usize) -> std::result::Result<Vec<u8>, Refused> {
+    gunzip_held(blob, limit, |inflated| hold(decoded + inflated))?.map_err(|e| {
         if e.kind() == std::io::ErrorKind::FileTooLarge {
             Refused::TooBig(format!(
                 "Fluent PackedForward entries are past {limit} bytes once decompressed"
@@ -271,6 +293,18 @@ pub fn fluent_to_json(
     msg: &Value,
     max_decompressed: usize,
 ) -> std::result::Result<Vec<Bytes>, Refused> {
+    records(msg, None, max_decompressed)
+}
+
+/// [`fluent_to_json`], holding the memory the records take before it makes
+/// them. `tally` is of the message on the wire, `None` for one too small to
+/// count.
+pub(super) fn records(
+    msg: &Value,
+    tally: Option<&Tally>,
+    max_decompressed: usize,
+) -> std::result::Result<Vec<Bytes>, Refused> {
+    let decoded = tally.map_or(0, |tally| tally.decoded);
     let arr = msg
         .as_array()
         .ok_or_else(|| Error::Validation("Fluent Forward message is not an array".into()))?;
@@ -297,6 +331,9 @@ pub fn fluent_to_json(
         // Message-mode time is never an array, so a bad first entry is still Forward.
         Value::Array(entries) => {
             within_budget(tag, entries.len())?;
+            if let Some(tally) = tally {
+                hold(tally.forward(tag.as_bytes(), entries.len()))?;
+            }
             let mut payloads = Vec::with_capacity(entries.len());
             let mut skipped = 0;
             for entry in entries {
@@ -314,7 +351,7 @@ pub fn fluent_to_json(
             let blob = blob_bytes(blob);
             let packed = match compression(arr) {
                 Compression::None => Cow::Borrowed(blob),
-                Compression::Gzip => Cow::Owned(inflate(blob, max_decompressed)?),
+                Compression::Gzip => Cow::Owned(inflate(blob, decoded, max_decompressed)?),
                 Compression::Other(codec) => {
                     return Err(Error::Validation(format!(
                         "Fluent PackedForward compressed with {codec:?} is not supported"
@@ -322,7 +359,11 @@ pub fn fluent_to_json(
                     .into());
                 }
             };
-            within_budget(tag, packed_entries(&packed)?)?;
+            let entries = packed_entries(&packed)?;
+            within_budget(tag, entries)?;
+            if tally.is_some() || packed.len() > UNCOUNTED {
+                hold(Tally::packed(decoded, &packed, tag.as_bytes(), entries))?;
+            }
             let mut payloads = Vec::new();
             let mut skipped = 0;
             let mut cursor = &packed[..];
@@ -346,6 +387,9 @@ pub fn fluent_to_json(
                     "Fluent Message mode requires at least 3 elements".into(),
                 )
                 .into());
+            }
+            if let Some(tally) = tally {
+                hold(tally.message(tag.as_bytes()))?;
             }
             let ts = extract_timestamp(&arr[1]);
             let payload = entry_to_json(tag, ts, &arr[2])?;
@@ -412,6 +456,116 @@ pub fn extract_chunk_id(msg: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// A whole message as it stands on the wire, for one there is no room to decode.
+pub(super) struct Wire<'a> {
+    /// Its entries, empty for a Message-mode one.
+    entries: &'a [u8],
+    /// Its options map, empty for a message with none.
+    options: &'a [u8],
+}
+
+impl<'a> Wire<'a> {
+    pub(super) fn of(message: &'a [u8]) -> Self {
+        let mut elements = children(message);
+        let second = elements.nth(1).unwrap_or_default();
+        let holds_entries = marker(second).is_some_and(|second| {
+            is_text(second)
+                || matches!(
+                    second,
+                    Marker::FixArray(_)
+                        | Marker::Array16
+                        | Marker::Array32
+                        | Marker::Bin8
+                        | Marker::Bin16
+                        | Marker::Bin32
+                )
+        });
+        let (entries, options) = if holds_entries {
+            (second, elements.next())
+        } else {
+            (&[][..], elements.nth(1))
+        };
+        Self {
+            entries,
+            options: options.unwrap_or_default(),
+        }
+    }
+
+    /// Whether [`extract_chunk_id`] finds one.
+    pub(super) fn names_chunk(&self) -> bool {
+        self.option("chunk").and_then(wire_text).is_some()
+    }
+
+    /// The records in it, one for a message that doesn't show how many.
+    pub(super) fn records(&self) -> usize {
+        let Some(Ok(entries)) = head(self.entries) else {
+            return 1;
+        };
+        if entries.children > 0 {
+            return usize::try_from(entries.children).unwrap_or(usize::MAX);
+        }
+        let packed = &self.entries[entries.len..];
+        let plain = matches!(
+            self.option("compressed").map(wire_text),
+            None | Some(Some("text"))
+        );
+        plain
+            .then(|| Scanner::count(packed).ok())
+            .flatten()
+            .unwrap_or(1)
+    }
+
+    fn option(&self, name: &str) -> Option<&'a [u8]> {
+        let mut pairs = children(self.options);
+        while let Some(key) = pairs.next() {
+            let value = pairs.next()?;
+            if wire_text(key) == Some(name) {
+                return Some(value);
+            }
+        }
+        None
+    }
+}
+
+fn marker(value: &[u8]) -> Option<Marker> {
+    value.first().map(|&first| Marker::from_u8(first))
+}
+
+fn is_text(marker: Marker) -> bool {
+    matches!(
+        marker,
+        Marker::FixStr(_) | Marker::Str8 | Marker::Str16 | Marker::Str32
+    )
+}
+
+/// Each whole value `buf` holds, in turn.
+pub(super) fn values(mut buf: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let Scan::Complete(end) = Scanner::default().scan(buf) else {
+            return None;
+        };
+        let (value, rest) = buf.split_at(end);
+        buf = rest;
+        Some(value)
+    })
+}
+
+/// The values in the array or map `value`, none for anything else.
+fn children(value: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let inside = match head(value) {
+        Some(Ok(head)) if head.children > 0 => &value[head.len..],
+        _ => &[],
+    };
+    values(inside)
+}
+
+/// `value` as text, where it is a string of UTF-8.
+fn wire_text(value: &[u8]) -> Option<&str> {
+    marker(value).filter(|&marker| is_text(marker))?;
+    let head = head(value)?.ok()?;
+    std::str::from_utf8(&value[head.len..]).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -1051,7 +1205,8 @@ mod tests {
     }
 
     /// The chunk is read from the options slot of each mode, never from a
-    /// Message-mode record that happens to carry a `chunk` key.
+    /// Message-mode record that happens to carry a `chunk` key, and is found
+    /// the same way before the message is decoded.
     #[test]
     fn the_chunk_is_read_from_the_options_slot_of_each_mode() {
         let tag = || Value::String("tag".into());
@@ -1096,8 +1251,46 @@ mod tests {
             ),
         ];
         for (case, msg, want) in cases {
-            let got = extract_chunk_id(&Value::Array(msg));
-            assert_eq!(got.as_deref(), want, "{case}");
+            let msg = Value::Array(msg);
+            assert_eq!(extract_chunk_id(&msg).as_deref(), want, "{case}");
+            let wire = wire(&msg);
+            assert_eq!(Wire::of(&wire).names_chunk(), want.is_some(), "{case}");
+        }
+    }
+
+    fn wire(msg: &Value) -> Vec<u8> {
+        let mut wire = Vec::new();
+        rmpv::encode::write_value(&mut wire, msg).unwrap();
+        wire
+    }
+
+    /// The records of a message are counted from the wire where it shows them.
+    #[test]
+    fn a_messages_records_are_counted_before_it_is_decoded() {
+        let entry = || Value::Array(vec![0.into(), make_record("k", "v")]);
+        let packed = wire(&entry()).repeat(3);
+        let event_time = Value::Ext(0, vec![0; 8]);
+        let cases = [
+            ("message", vec![event_time, make_record("k", "v")], 1),
+            ("forward", vec![Value::Array(vec![entry(); 2])], 2),
+            ("packed", vec![Value::Binary(packed.clone())], 3),
+            (
+                "packed as text",
+                vec![Value::Binary(packed), make_record("compressed", "text")],
+                3,
+            ),
+            (
+                "compressed",
+                vec![
+                    Value::Binary(vec![0x1f; 9]),
+                    make_record("compressed", "gzip"),
+                ],
+                1,
+            ),
+        ];
+        for (case, rest, want) in cases {
+            let msg = Value::Array([vec!["tag".into()], rest].concat());
+            assert_eq!(Wire::of(&wire(&msg)).records(), want, "{case}");
         }
     }
 

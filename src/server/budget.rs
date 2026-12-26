@@ -26,7 +26,7 @@ use tonic::codec::{BufferSettings, Codec, DecodeBuf, Decoder};
 use tonic_prost::ProstEncoder;
 
 use crate::error::{Error, Result};
-use crate::pipeline::reserve;
+use crate::server::charged;
 
 /// Most records -- log records, spans, metric data points, samples -- one
 /// request may carry, the same as one batched `/ingest` request.
@@ -41,30 +41,36 @@ pub const MAX_MESSAGES: usize = 10 * MAX_RECORDS;
 pub const MAX_COPIED_BYTES: usize = 64 * 1024 * 1024;
 
 /// The setting a refusal names.
-const SETTING: &str = "server.max_request_memory";
+pub(crate) const SETTING: &str = "server.max_request_memory";
 
 /// Copies of a request's records the send holds at once: the converted
 /// records, the stamped ones and the encoded batch.
-pub(crate) const SEND_COPIES: usize = 3;
+const SEND_COPIES: usize = 3;
 
 /// What a record takes in the send besides its text: its stamped fields, and
 /// its place in each list that holds it.
-const SEND_ROW: usize = 512;
+const SEND_ROW: usize = 768;
+
+/// What the send of `rows` records of `text` bytes in all takes.
+pub(crate) fn send_bytes(text: usize, rows: usize) -> usize {
+    text.saturating_mul(SEND_COPIES)
+        .saturating_add(SEND_ROW.saturating_mul(rows))
+}
 
 /// What a converted record takes besides its text: its place in the list,
 /// which doubles as it grows.
-const ROW: usize = 3 * size_of::<bytes::Bytes>();
+pub(crate) const ROW: usize = 3 * size_of::<bytes::Bytes>();
 
 /// Taken by any request, however small.
-const FIXED: usize = 16 * 1024;
+pub(crate) const FIXED: usize = 16 * 1024;
 
 /// One JSON value in a list that doubles as it grows.
-const VALUE: usize = 3 * size_of::<serde_json::Value>();
+pub(crate) const VALUE: usize = 3 * size_of::<serde_json::Value>();
 
 /// One member of a JSON object besides the text of its key and value: its
 /// entry and its place in the index, both doubling as they grow, and the
 /// smallest allocation for each string.
-const ENTRY: usize = VALUE + 3 * size_of::<(usize, String)>() + 64;
+pub(crate) const ENTRY: usize = VALUE + 3 * size_of::<(usize, String)>() + 64;
 
 /// What one JSON member takes besides its text: `"":"",`.
 const MEMBER: usize = 6;
@@ -76,7 +82,7 @@ const TEXT_QUOTES: usize = 4;
 const NUMBER: usize = 25;
 
 /// The longest text of any float written without an exponent.
-const LONG_FLOAT: usize = 327;
+pub(crate) const LONG_FLOAT: usize = 327;
 
 /// Most buckets one side of a remote-write histogram expands to.
 const MAX_GAP: usize = crate::server::prometheus_rw::convert::MAX_HISTOGRAM_BUCKETS;
@@ -485,11 +491,9 @@ pub fn admit(body: &[u8], shape: &Shape, what: &str, cap: usize) -> Result<usize
     // The body is let go once it is decoded, and the decoded request once it
     // is converted.
     let convert = decode.saturating_add(convert.max(body.len().saturating_mul(2)));
-    let send = rows
-        .text
-        .saturating_mul(SEND_COPIES)
-        .saturating_add(SEND_ROW.saturating_mul(rows.count));
-    let estimate = convert.max(send).saturating_add(FIXED);
+    let estimate = convert
+        .max(send_bytes(rows.text, rows.count))
+        .saturating_add(FIXED);
     if estimate > cap {
         return Err(refuse(&format!(
             "would take {estimate} bytes of memory, past the {cap} of {SETTING}"
@@ -792,9 +796,9 @@ impl<U: Message + Default + Budgeted> Decoder for BudgetDecoder<U> {
 
     fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> std::result::Result<Option<U>, Status> {
         let message = buf.copy_to_bytes(buf.remaining());
-        let estimate = admit(&message, U::shape(), U::WHAT, reserve::cap_here())
+        let estimate = admit(&message, U::shape(), U::WHAT, charged::cap_here())
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        reserve::hold_here(estimate)?;
+        charged::hold_decoding(estimate)?;
         U::decode(message)
             .map(Some)
             .map_err(|e| Status::internal(e.to_string()))

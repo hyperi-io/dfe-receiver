@@ -15,10 +15,13 @@ use std::io;
 use std::sync::LazyLock;
 
 use axum::http::{HeaderMap, StatusCode, header::CONTENT_ENCODING};
+use bytes::Bytes;
 use scalo::compression::{Codec, Compression, CompressionError, CompressorPool};
 
 use crate::error::Error;
 use crate::metrics::Metrics;
+use crate::server::charged::{GZIP_RATIO, hold_here};
+use crate::server::rows::exact;
 
 /// Why a request body could not be decoded.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -35,6 +38,15 @@ pub enum EncodingError {
 }
 
 impl EncodingError {
+    /// Why [`gunzip`] failed within `limit`.
+    fn of_gzip(e: &io::Error, limit: usize) -> Self {
+        if e.kind() == io::ErrorKind::FileTooLarge {
+            Self::TooLarge(limit)
+        } else {
+            Self::Invalid(e.to_string())
+        }
+    }
+
     /// The HTTP status the refusal is answered with.
     #[must_use]
     pub fn status(&self) -> StatusCode {
@@ -78,21 +90,82 @@ pub fn decode<'a>(
     body: &'a [u8],
     limit: usize,
 ) -> Result<Cow<'a, [u8]>, EncodingError> {
-    let encoding = headers
-        .get(CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .map_or("identity", str::trim);
+    let encoding = encoding(headers);
     if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
         return Ok(Cow::Borrowed(body));
     }
     if !encoding.eq_ignore_ascii_case("gzip") {
         return Err(EncodingError::Unsupported(encoding.to_string()));
     }
-    match gunzip(body, limit) {
-        Ok(decoded) => Ok(Cow::Owned(decoded)),
-        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => Err(EncodingError::TooLarge(limit)),
-        Err(e) => Err(EncodingError::Invalid(e.to_string())),
+    gunzip(body, limit)
+        .map(Cow::Owned)
+        .map_err(|e| EncodingError::of_gzip(&e, limit))
+}
+
+/// Why a request body was not read.
+#[derive(Debug)]
+pub(crate) enum Unread {
+    /// The body is at fault.
+    Encoding(EncodingError),
+    /// There is no room for what it inflates to.
+    NoRoom(Error),
+}
+
+/// [`decode`] for the request on this task, which holds the memory `body`
+/// inflates to before it does.
+///
+/// # Errors
+///
+/// [`Unread::Encoding`] as [`decode`], and [`Unread::NoRoom`].
+pub(crate) fn decode_here(headers: &HeaderMap, body: Bytes, limit: usize) -> Result<Bytes, Unread> {
+    if !encoding(headers).eq_ignore_ascii_case("gzip") {
+        // Taken as it is, or refused.
+        decode(headers, &body, limit).map_err(Unread::Encoding)?;
+        return Ok(body);
     }
+    let hold = |inflated| hold_here(body.len() + inflated).map_err(Unread::NoRoom);
+    gunzip_held(&body, limit, hold)?
+        .map(exact)
+        .map_err(|e| Unread::Encoding(EncodingError::of_gzip(&e, limit)))
+}
+
+/// The encoding a request names, `identity` where it names none.
+fn encoding(headers: &HeaderMap) -> &str {
+    headers
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map_or("identity", str::trim)
+}
+
+/// [`gunzip`], with `hold` asked for the memory it takes before it does: for
+/// the length `body` claims, then for `limit` where it holds more.
+///
+/// # Errors
+///
+/// What `hold` refuses with.
+pub(crate) fn gunzip_held<E>(
+    body: &[u8],
+    limit: usize,
+    hold: impl Fn(usize) -> Result<(), E>,
+) -> Result<io::Result<Vec<u8>>, E> {
+    // The buffer doubles as it grows.
+    let hold = |length: usize| hold(2 * length.min(body.len().saturating_mul(GZIP_RATIO)));
+    if let Some(claimed) = claimed_length(body).filter(|&claimed| claimed < limit) {
+        hold(claimed)?;
+        let inflated = gunzip(body, claimed);
+        if !matches!(&inflated, Err(e) if e.kind() == io::ErrorKind::FileTooLarge) {
+            return Ok(inflated);
+        }
+    }
+    hold(limit)?;
+    Ok(gunzip(body, limit))
+}
+
+/// The inflated length a gzip `body` ends with, which is a hint: `limit` still
+/// bounds what it inflates to.
+fn claimed_length(body: &[u8]) -> Option<usize> {
+    let length = body.last_chunk().copied().map(u32::from_le_bytes)?;
+    usize::try_from(length).ok()
 }
 
 /// The gzip decoders request bodies share.
