@@ -47,7 +47,7 @@ use crate::server::listen::listen;
 use crate::server::tls::handshake;
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
-use convert::{Refused, extract_chunk_id, unsupported_compression};
+use convert::{Refused, Wire, extract_chunk_id, unsupported_compression};
 use scan::{Scan, Scanner};
 
 /// The transport label the Fluent Forward listener counts under.
@@ -103,14 +103,16 @@ fn read_message(message: &[u8], tally: Option<&Tally>, room: usize, limit: usize
 #[derive(Clone)]
 struct Room {
     reserve: ReserveLayer,
-    /// How long a message waits for it: `server.connections.frame_timeout_ms`.
+    /// How long a message with a `chunk` waits for it:
+    /// `server.connections.frame_timeout_ms`.
     patience: Duration,
 }
 
 impl Room {
     /// Read `message` with the memory it takes reserved. One there is no room
-    /// for is tried again until the wait runs out, and holds nothing between
-    /// tries, so two connections can't block each other. `None` at shutdown.
+    /// for is tried again, and holds nothing between tries, so two connections
+    /// can't block each other. A message with a `chunk` gives up once the wait
+    /// runs out, because its sender keeps the chunk. `None` at shutdown.
     async fn read(
         &self,
         message: &[u8],
@@ -119,17 +121,20 @@ impl Room {
         shutdown: &CancellationToken,
     ) -> Option<(Read, Reservation)> {
         let tally = (message.len() > UNCOUNTED).then(|| Tally::of(message));
-        let give_up = Instant::now() + self.patience;
+        let started = Instant::now();
+        let mut sent_again = None;
         let (mut room, mut failures) = (0, 0_u32);
         loop {
             let (read, reserved) = self
                 .reserve
                 .run(|| read_message(message, tally.as_ref(), room, limit));
-            match &read {
-                Read::Message(_, Err(Refused::NoRoom(bytes))) if Instant::now() < give_up => {
-                    room = room.max(*bytes);
-                }
-                _ => return Some((read, reserved)),
+            let Read::Message(_, Err(Refused::NoRoom(bytes))) = &read else {
+                return Some((read, reserved));
+            };
+            room = room.max(*bytes);
+            let sent_again = *sent_again.get_or_insert_with(|| Wire::of(message).names_chunk());
+            if sent_again && started.elapsed() >= self.patience {
+                return Some((read, reserved));
             }
             drop((read, reserved));
             failures = failures.saturating_add(1);
@@ -138,6 +143,22 @@ impl Room {
             shutdown.run_until_cancelled(wait).await?;
         }
     }
+}
+
+/// Count what `buffered` holds and nobody has, as the connection ends at
+/// shutdown. A message with a `chunk` is its sender's to send again.
+fn count_unread(buffered: &[u8], metrics: &Metrics) {
+    let (mut read, mut records) = (0, 0);
+    for message in convert::values(buffered) {
+        read += message.len();
+        let message = Wire::of(message);
+        if !message.names_chunk() {
+            records += message.records() as u64;
+        }
+    }
+    metrics.add_records_dropped(TRANSPORT, DropReason::Shutdown, records);
+    let cut = u64::from(read < buffered.len());
+    metrics.add_records_dropped(TRANSPORT, DropReason::Incomplete, cut);
 }
 
 /// Read more of `stream` into `buf`. While it has nothing, `pending` gives back
@@ -167,9 +188,9 @@ async fn read_more<S: AsyncRead + Unpin>(
 /// pipeline has settled every record in it, and, with `acks` holding, every
 /// destination confirmed them. One it could not take gets no ack and the
 /// connection closes, which the Forward protocol's senders read as "resend the
-/// chunk". A message without `chunk` has no ack to withhold, so its records are
-/// held, and the socket not read, until the pipeline takes them. Either kind
-/// that finds no room to decode closes the connection once [`Room`] gives up.
+/// chunk". So does one that finds no room to decode once [`Room`] gives up. A
+/// message without `chunk` has no ack to withhold, so it is held, and the socket
+/// not read, until there is room for it and the pipeline takes its records.
 #[allow(clippy::too_many_arguments)]
 async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: Clocked<S>,
@@ -233,7 +254,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     let Some((read, mut reserved)) = room.read(message, max_buffer_size, &metrics, &shutdown).await else {
                         debug!(peer = %peer_addr, "Fluent Forward connection closing (shutdown before a message had room)");
                         metrics.inc_requests_error("fluent");
-                        metrics.add_records_dropped(TRANSPORT, DropReason::Shutdown, 1);
+                        count_unread(&pending[done..], &metrics);
                         return;
                     };
                     let (chunk_id, records) = match read {
@@ -255,7 +276,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
 
                     match (records, chunk_id.as_deref()) {
                         (Ok(payloads), Some(chunk)) => {
-                            let outcome = pipeline.process_reserved(reserved, payloads, &acks, None, &ingest).await;
+                            let outcome = pipeline.process_reserved(reserved, payloads, &acks, None, &ingest).await.resend_unread();
                             if let Some(e) = outcome.unavailable {
                                 // No ack is the Forward protocol's retry signal; closing makes the
                                 // sender see it now rather than at its ack timeout.
@@ -277,6 +298,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         (Ok(payloads), None) => {
                             if !hold_until_settled(&pipeline, &mut reserved, &payloads, &metrics, "fluent", &shutdown, &acks, &ingest).await {
                                 debug!(peer = %peer_addr, "Fluent Forward connection closing (shutdown during a hold)");
+                                count_unread(&pending[done + consumed..], &metrics);
                                 return;
                             }
                         }
@@ -364,7 +386,12 @@ async fn run_tcp(
         limits: ConnectionLimits::new(&limits),
     };
     let room = Room {
-        reserve: ReserveLayer::new(pipeline.clone(), metrics.clone(), TRANSPORT),
+        reserve: ReserveLayer::new(
+            pipeline.clone(),
+            metrics.clone(),
+            TRANSPORT,
+            max_buffer_size,
+        ),
         patience: Duration::from_millis(limits.frame_timeout_ms),
     };
 
@@ -546,14 +573,15 @@ mod tests {
         assert!(!config.tls.enabled);
     }
 
-    /// `[tag, [[time, {"m": text}], ...]]` on the wire.
-    fn forward(entries: usize) -> Vec<u8> {
+    /// `[tag, [[time, {"m": text}], ...], {"chunk": chunk}?]` on the wire.
+    fn forward(entries: usize, chunk: Option<&str>) -> Vec<u8> {
         use rmpv::Value;
         let record = Value::Map(vec![("m".into(), "x".repeat(100).into())]);
         let entry = Value::Array(vec![1_700_000_000.into(), record]);
-        let message = Value::Array(vec!["tag".into(), Value::Array(vec![entry; entries])]);
+        let mut message = vec!["tag".into(), Value::Array(vec![entry; entries])];
+        message.extend(chunk.map(|chunk| Value::Map(vec![("chunk".into(), chunk.into())])));
         let mut wire = Vec::new();
-        rmpv::encode::write_value(&mut wire, &message).unwrap();
+        rmpv::encode::write_value(&mut wire, &Value::Array(message)).unwrap();
         wire
     }
 
@@ -562,8 +590,8 @@ mod tests {
     #[tokio::test]
     async fn a_message_is_held_at_its_decoded_size_before_the_decode() {
         let pipeline = Arc::new(pipeline(4 << 20, 0).await);
-        let reserve = ReserveLayer::new(Arc::clone(&pipeline), Arc::default(), TRANSPORT);
-        let message = forward(1000);
+        let reserve = ReserveLayer::new(Arc::clone(&pipeline), Arc::default(), TRANSPORT, 1 << 20);
+        let message = forward(1000, None);
         let tally = Tally::of(&message);
         let _other = pipeline.reserve((4 << 20) - tally.decoded + 1).unwrap();
         let (read, _) = reserve.run(|| read_message(&message, Some(&tally), 0, 1 << 20));
@@ -574,29 +602,36 @@ mod tests {
     }
 
     /// Two messages with no room wait for it holding nothing, so either could
-    /// be read. Each is read once there is room, holding what it takes, and one
-    /// that never gets it gives up.
+    /// be read. Each is read once there is room, holding what it takes. One
+    /// that never gets it gives up where its sender keeps it, and waits on
+    /// where nobody does.
     #[tokio::test(start_paused = true)]
     async fn a_message_with_no_room_waits_and_holds_nothing() {
         let pipeline = Arc::new(pipeline(4 << 20, 0).await);
         let guard = Arc::clone(pipeline.memory_guard());
         let metrics = Arc::new(Metrics::default());
         let room = Room {
-            reserve: ReserveLayer::new(Arc::clone(&pipeline), Arc::clone(&metrics), TRANSPORT),
+            reserve: ReserveLayer::new(
+                Arc::clone(&pipeline),
+                Arc::clone(&metrics),
+                TRANSPORT,
+                1 << 20,
+            ),
             patience: Duration::from_secs(30),
         };
-        let (message, shutdown) = (forward(500), CancellationToken::new());
-        let read = || room.read(&message, 1 << 20, &metrics, &shutdown);
+        let shutdown = CancellationToken::new();
+        let (message, sent_again) = (forward(500, None), forward(500, Some("id")));
+        let read = |message| room.read(message, 1 << 20, &metrics, &shutdown);
         let records = |read: Option<(Read, Reservation)>| match read {
             Some((Read::Message(None, Ok(records)), held)) => (records.len(), !held.is_empty()),
             _ => (0, false),
         };
 
         let other = pipeline.reserve(3 << 20).unwrap();
-        let mut waiting = (Box::pin(read()), Box::pin(read()));
+        let mut waiting = (Box::pin(read(&message)), Box::pin(read(&message)));
         for wait in [&mut waiting.0, &mut waiting.1] {
             assert!(
-                tokio::time::timeout(Duration::from_secs(5), wait)
+                tokio::time::timeout(Duration::from_secs(60), wait)
                     .await
                     .is_err(),
                 "read with no room"
@@ -609,13 +644,67 @@ mod tests {
         assert_eq!(guard.reserved_bytes(), 0);
 
         let _other = pipeline.reserve(3 << 20).unwrap();
-        let gave_up = tokio::time::timeout(Duration::from_secs(40), read()).await;
+        let gave_up = tokio::time::timeout(Duration::from_secs(40), read(&sent_again)).await;
         assert!(matches!(
             gave_up.unwrap(),
             Some((Read::Message(_, Err(Refused::NoRoom(_))), _))
         ));
-        let stopped = Box::pin(read());
+        let stopped = Box::pin(read(&message));
         shutdown.cancel();
         assert!(stopped.await.is_none(), "waited past the shutdown");
+    }
+
+    /// Records a connection has read and can't hand on at shutdown are counted
+    /// as dropped, but for those their sender keeps.
+    #[tokio::test]
+    async fn records_with_no_room_are_counted_at_shutdown() {
+        let pipeline = Arc::new(pipeline(4 << 20, 0).await);
+        let _other = pipeline.reserve(3 << 20).unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let room = Room {
+            reserve: ReserveLayer::new(
+                Arc::clone(&pipeline),
+                Arc::clone(&metrics),
+                TRANSPORT,
+                1 << 20,
+            ),
+            patience: Duration::from_secs(30),
+        };
+        let shutdown = CancellationToken::new();
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let stream = Clocked::new(
+            server,
+            Duration::from_secs(30),
+            Arc::clone(&metrics),
+            TRANSPORT,
+        );
+        let connection = tokio::spawn(handle_tcp_connection(
+            stream,
+            room,
+            Arc::clone(&pipeline),
+            Arc::clone(&metrics),
+            Acks::at_enqueue(),
+            shutdown.clone(),
+            "127.0.0.1:24224".parse().unwrap(),
+            1 << 20,
+        ));
+        let first = forward(500, None);
+        let (whole, cut) = first.split_at(first.len() - 1);
+        client.write_all(whole).await.unwrap();
+        // In one read with the end of the first: 3 records, 7 its sender keeps, and a part.
+        let behind = [cut, &forward(3, None), &forward(7, Some("id")), &whole[..9]].concat();
+        client.write_all(&behind).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pipeline.memory_guard().reserved_bytes() != 3 << 20
+                || metrics.get_requests_total() == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        shutdown.cancel();
+        connection.await.unwrap();
+        assert_eq!(metrics.get_records_dropped(), 500 + 3 + 1);
     }
 }

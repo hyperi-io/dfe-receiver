@@ -173,9 +173,22 @@ pub struct BatchOutcome {
     /// The failure that stopped the batch. The record it names and every one
     /// after it were not taken.
     pub unavailable: Option<Error>,
+    /// The batch needs more memory than the receiver has, so no record in it
+    /// was read and all of them count as refused.
+    unread: bool,
 }
 
 impl BatchOutcome {
+    /// For a listener that acknowledges a refused record because its protocol
+    /// has no refusal: a batch too big to read is to be sent again, smaller.
+    pub(crate) fn resend_unread(mut self) -> Self {
+        if std::mem::take(&mut self.unread) {
+            self.rejected = 0;
+            self.unavailable = self.first_rejection.take();
+        }
+        self
+    }
+
     /// Count one record's result. `Break` once a retryable failure stops the
     /// batch.
     pub fn record(&mut self, result: Result<()>) -> ControlFlow<()> {
@@ -1275,8 +1288,13 @@ impl PipelineState {
         );
         let lease = match reserved.filter(|own| !own.is_empty() || send > SMALL) {
             Some(own) => {
+                // A small batch meets the brake however its request arrived.
+                let small = own.bytes().max(send) <= SMALL;
                 own.keep(send);
-                self.raise(own, send, Growth::Ahead).map(|()| None)
+                let braked = if small { self.brake() } else { Ok(()) };
+                braked
+                    .and_then(|()| self.raise(own, send, Growth::Ahead))
+                    .map(|()| None)
             }
             None => self.lease(total_bytes).map(Some),
         };
@@ -1289,6 +1307,7 @@ impl PipelineState {
             Err(e) => {
                 outcome.rejected = payloads.len();
                 outcome.first_rejection = Some(e);
+                outcome.unread = true;
                 return outcome;
             }
         };

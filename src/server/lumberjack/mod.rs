@@ -131,7 +131,8 @@ impl Intake<'_> {
     /// before the first it could not take.
     ///
     /// An event refused for good counts as settled: Lumberjack has no refusal,
-    /// and a resend would be refused again.
+    /// and a resend would be refused again. A window too big for the receiver's
+    /// memory does not: Beats sends a smaller one after a failure.
     async fn settle<W: AsyncWrite + Unpin>(
         &self,
         window: &mut Window,
@@ -166,7 +167,8 @@ impl Intake<'_> {
                 None,
                 &Ingest::sent(Principal::Listener(TRANSPORT)),
             )
-            .await;
+            .await
+            .resend_unread();
         for _ in 0..outcome.accepted {
             self.metrics.inc_requests_success("lumberjack");
         }

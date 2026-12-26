@@ -133,6 +133,11 @@ impl Reservation {
         self.lease.bytes == 0
     }
 
+    /// How much it holds.
+    pub(crate) fn bytes(&self) -> usize {
+        usize::try_from(self.lease.bytes).unwrap_or(usize::MAX)
+    }
+
     /// Give back all but `bytes`, once the request is converted.
     pub(crate) fn keep(&mut self, bytes: usize) {
         if self.is_empty() {
@@ -589,6 +594,30 @@ pub(crate) mod tests {
             "freed with nothing reserved"
         );
         assert_eq!(guard.reserved_bytes(), 0);
+    }
+
+    /// A batch no idle receiver could hold is refused for good, and is one to
+    /// send again where the protocol can only acknowledge it.
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_too_big_to_read_can_be_sent_again() {
+        let state = pipeline(1000, 0).await;
+        state.ledger.lock().ceiling = 1100;
+        tokio::time::advance(SETTLE).await;
+        let ingest = Ingest::sent(Principal::Listener("lumberjack"));
+        let payloads = vec![Bytes::from(vec![b' '; SMALL]); 2];
+        let outcome = state
+            .process_reserved(
+                state.reservation(),
+                payloads,
+                &Acks::at_enqueue(),
+                None,
+                &ingest,
+            )
+            .await;
+        assert_eq!(outcome.rejected, 2, "{outcome:?}");
+        let outcome = outcome.resend_unread();
+        assert_eq!(outcome.settled(), 0, "{outcome:?}");
+        assert!(outcome.unavailable.is_some(), "{outcome:?}");
     }
 
     /// Memory in use leaves an idle receiver no room until it's handed back,

@@ -38,7 +38,11 @@ The kernel kills a pod on the charged figure ([memory.max](https://docs.kernel.o
 
 ## What a connection takes
 
-The kernel charges the pod for bytes a connection has received and the receiver hasn't read. The memory guard can't refuse those. So the HTTP, gRPC, Fluent Forward, Lumberjack and GELF listeners fix each connection's receive buffer at 128 KiB, which the kernel counts as up to 256 KiB. The default limit leaves 77 MiB above the guard, enough for about 300 connections with full buffers. A pod that takes more at once needs a higher limit.
+The kernel charges the pod for bytes a connection has received and the receiver hasn't read. The memory guard can't refuse those. So every TCP listener fixes each connection's receive buffer at 128 KiB, which the kernel counts as up to 256 KiB. The default limit leaves 77 MiB above the guard, enough for about 300 connections with full buffers.
+
+An open HTTP connection takes about 18 KiB more, which the guard sees but can't refuse, so 5,000 of them take 90 MiB. A request waiting for its body takes about 8 KiB and reserves 16 KiB.
+
+`server.connections.max_per_listener` is 10,000 by default and doesn't follow the memory limit. A buffer stays close to empty while the receiver keeps up, so most pods never meet the difference. A pod with thousands of senders, or with hundreds that can all be slow at once, needs a higher memory limit or a lower cap.
 
 The buffer also bounds how fast one connection goes over a long link. These are 10 MB bodies to `/ingest` on one connection, the median of 3 runs:
 

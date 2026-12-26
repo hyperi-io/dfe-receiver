@@ -81,6 +81,10 @@ const RATE_LIMIT_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
 /// Defends against slowloris attacks where clients send headers very slowly.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Most an HTTP/1 connection buffers of a request, and so the most its headers
+/// may take: nothing else bounds what a connection holds before its request.
+const HTTP1_BUFFER: usize = 64 * 1024;
+
 /// How long an HTTP/2 keep-alive ping may go unanswered before the connection
 /// is closed.
 pub(crate) const KEEP_ALIVE_PING_TIMEOUT: Duration = Duration::from_secs(20);
@@ -112,6 +116,7 @@ fn hardened_http_builder(
     builder
         .http1()
         .header_read_timeout(HEADER_READ_TIMEOUT)
+        .max_buf_size(HTTP1_BUFFER)
         .keep_alive(true)
         .timer(hyper_util::rt::TokioTimer::new());
     builder
@@ -483,7 +488,12 @@ pub(crate) fn apply_request_limits(
             (metrics.clone(), transport),
             answer_limits,
         ))
-        .layer(ReserveLayer::new(pipeline, metrics, transport))
+        .layer(ReserveLayer::new(
+            pipeline,
+            metrics,
+            transport,
+            max_body_size,
+        ))
 }
 
 /// What [`shed_under_pressure`] reads: the pipeline, and where to count a refusal.

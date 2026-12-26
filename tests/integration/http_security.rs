@@ -1550,6 +1550,31 @@ async fn test_slowloris_protection() {
     shutdown.cancel();
 }
 
+/// Headers are taken up to 64 KiB, and answered 431 there without their end.
+#[tokio::test]
+async fn request_headers_are_held_to_a_limit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (url, shutdown) = start_test_server(test_config(10_000, 30_000, AuthMode::None)).await;
+    let authority = url.strip_prefix("http://").unwrap();
+    let start = "POST /ingest HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nX-Pad: ";
+    for (size, end, want) in [
+        (60 * 1024, "\r\n\r\n{}", "202"),
+        (64 * 1024 - start.len(), "", "431"),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(authority).await.unwrap();
+        let request = format!("{start}{}{end}", "x".repeat(size));
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut status = [0; 12];
+        tokio::time::timeout(Duration::from_secs(4), stream.read_exact(&mut status))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&status[9..], want.as_bytes(), "{size} bytes");
+    }
+    shutdown.cancel();
+}
+
 // =============================================================================
 // Concurrency Limit Tests
 // =============================================================================
