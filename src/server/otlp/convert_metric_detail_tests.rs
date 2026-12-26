@@ -210,15 +210,50 @@ fn every_kind_of_data_point_keeps_its_exemplars() {
     }
 }
 
-/// Every column of the metric tables, for each kind of metric, in the record.
-#[test]
-fn every_kind_of_metric_fills_its_table_columns() {
+/// `data` under each of two scopes of each of two resources, with every shared
+/// value set.
+fn two_resources_of_two_scopes(
+    data: Data,
+) -> pb::collector::metrics::v1::ExportMetricsServiceRequest {
     let text = |v: &str| pb::common::v1::KeyValue {
         key: v.to_string(),
         value: Some(pb::common::v1::AnyValue {
             value: Some(pb::common::v1::any_value::Value::StringValue(v.into())),
         }),
     };
+    let scope = ScopeMetrics {
+        scope: Some(pb::common::v1::InstrumentationScope {
+            name: "meter".to_string(),
+            version: "1.2".to_string(),
+            attributes: vec![text("team")],
+            dropped_attributes_count: 3,
+            ..Default::default()
+        }),
+        metrics: vec![Metric {
+            name: "latency".to_string(),
+            description: "time taken".to_string(),
+            unit: "s".to_string(),
+            data: Some(data),
+            ..Metric::default()
+        }],
+        schema_url: "https://scope.example".to_string(),
+    };
+    let resource = |attribute: &str| ResourceMetrics {
+        resource: Some(pb::resource::v1::Resource {
+            attributes: vec![text(attribute)],
+            ..Default::default()
+        }),
+        scope_metrics: vec![scope.clone(); 2],
+        schema_url: "https://resource.example".to_string(),
+    };
+    pb::collector::metrics::v1::ExportMetricsServiceRequest {
+        resource_metrics: vec![resource("service.name"), resource("host")],
+    }
+}
+
+/// Every column of the metric tables, for each kind of metric, in the record.
+#[test]
+fn every_kind_of_metric_fills_its_table_columns() {
     let start = NOW - 60_000_000_000;
     let number = NumberDataPoint {
         start_time_unix_nano: start,
@@ -258,6 +293,7 @@ fn every_kind_of_metric_fills_its_table_columns() {
                 data_points: vec![number.clone()],
             }),
             json!({}),
+            json!({}),
         ),
         (
             Data::Sum(Sum {
@@ -266,6 +302,7 @@ fn every_kind_of_metric_fills_its_table_columns() {
                 is_monotonic: true,
             }),
             json!({"AggregationTemporality": 1, "IsMonotonic": true}),
+            json!({"aggregation_temporality": 1, "is_monotonic": true}),
         ),
         (
             Data::Histogram(Histogram {
@@ -273,6 +310,7 @@ fn every_kind_of_metric_fills_its_table_columns() {
                 aggregation_temporality: cumulative,
             }),
             json!({"AggregationTemporality": 2}),
+            json!({"aggregation_temporality": 2}),
         ),
         (
             Data::ExponentialHistogram(ExponentialHistogram {
@@ -280,46 +318,52 @@ fn every_kind_of_metric_fills_its_table_columns() {
                 aggregation_temporality: delta,
             }),
             json!({"AggregationTemporality": 1}),
+            json!({"aggregation_temporality": 1}),
         ),
         (
             Data::Summary(Summary {
                 data_points: vec![summary],
             }),
             json!({"ValueAtQuantiles.Quantile": [0.5], "ValueAtQuantiles.Value": [2.0]}),
+            json!({}),
         ),
     ];
 
-    for (data, own) in cases {
-        let request = pb::collector::metrics::v1::ExportMetricsServiceRequest {
-            resource_metrics: vec![ResourceMetrics {
-                resource: Some(pb::resource::v1::Resource {
-                    attributes: vec![text("service.name")],
-                    ..Default::default()
-                }),
-                scope_metrics: vec![ScopeMetrics {
-                    scope: Some(pb::common::v1::InstrumentationScope {
-                        name: "meter".to_string(),
-                        version: "1.2".to_string(),
-                        attributes: vec![text("team")],
-                        dropped_attributes_count: 3,
-                        ..Default::default()
-                    }),
-                    metrics: vec![Metric {
-                        name: "latency".to_string(),
-                        description: "time taken".to_string(),
-                        unit: "s".to_string(),
-                        data: Some(data),
-                        ..Metric::default()
-                    }],
-                    schema_url: "https://scope.example".to_string(),
-                }],
-                schema_url: "https://resource.example".to_string(),
-            }],
+    for (data, own, own_generic) in cases {
+        let request = two_resources_of_two_scopes(data);
+        let read = |mode| -> Vec<Value> {
+            let records = convert_metrics(&request, mode).expect("converts");
+            let read = |record| serde_json::from_slice(record).expect("JSON");
+            records.iter().map(|record| read(record)).collect()
         };
-        let records = convert_metrics(&request, OtlpMode::HyperDx).expect("converts");
-        let record: Value = serde_json::from_slice(&records[0]).expect("JSON");
+        let holds = |record: &Value, expected: &Value, own: &Value| {
+            let fields = [expected, own].into_iter().filter_map(Value::as_object);
+            for (field, value) in fields.flatten() {
+                assert_eq!(&record[field.as_str()], value, "{field} of {record}");
+            }
+        };
 
-        let mut expected = json!({
+        let records = read(OtlpMode::HyperDx);
+        let resources: Vec<_> = records.iter().map(|r| &r["ResourceAttributes"]).collect();
+        let (service, host) = (
+            json!({"service.name": "service.name"}),
+            json!({"host": "host"}),
+        );
+        assert_eq!(resources, [&service, &service, &host, &host]);
+        let records_generic = read(OtlpMode::Generic);
+        let resources: Vec<_> = records_generic.iter().map(|r| &r["resource"]).collect();
+        assert_eq!(resources, [&service, &service, &host, &host]);
+
+        let expected = json!({
+            "metric_name": "latency",
+            "description": "time taken",
+            "unit": "s",
+            "start_time": "2026-02-18T23:59:00.000000000Z",
+            "_timestamp": "2026-02-19T00:00:00.000000000Z",
+            "flags": 1,
+        });
+        holds(&records_generic[0], &expected, &own_generic);
+        let expected = json!({
             "ServiceName": "service.name",
             "ResourceSchemaUrl": "https://resource.example",
             "ScopeName": "meter",
@@ -334,14 +378,45 @@ fn every_kind_of_metric_fills_its_table_columns() {
             "TimeUnix": "2026-02-19 00:00:00.000000000",
             "Flags": 1,
         });
-        let kind = record["_otel_metric_type"].clone();
-        for (column, value) in expected
-            .as_object_mut()
-            .into_iter()
-            .chain(own.clone().as_object_mut())
-            .flatten()
-        {
-            assert_eq!(&record[column.as_str()], value, "{kind}: {column}");
+        holds(&records[0], &expected, &own);
+    }
+}
+
+/// A value the sender left unset is left out of the record.
+#[test]
+fn an_unset_metric_value_is_left_out() {
+    let data = Data::Gauge(Gauge {
+        data_points: vec![NumberDataPoint::default()],
+    });
+    for (mode, unset) in [
+        (
+            OtlpMode::HyperDx,
+            [
+                "MetricDescription",
+                "MetricUnit",
+                "StartTimeUnix",
+                "Flags",
+                "ServiceName",
+                "ResourceSchemaUrl",
+                "ScopeName",
+            ],
+        ),
+        (
+            OtlpMode::Generic,
+            [
+                "description",
+                "unit",
+                "start_time",
+                "flags",
+                "exemplars",
+                "ServiceName",
+                "",
+            ],
+        ),
+    ] {
+        let record = &records(data.clone(), mode)[0];
+        for key in unset {
+            assert!(record.get(key).is_none(), "{key} in {record}");
         }
     }
 }

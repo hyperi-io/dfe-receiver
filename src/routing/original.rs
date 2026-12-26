@@ -55,8 +55,7 @@ fn has_message(record: &Members<'_, '_>) -> bool {
     record
         .last("message")
         .and_then(|message| message.value())
-        .and_then(scalo::grippo::json::Raw::to_str)
-        .is_some_and(|message| !message.is_empty())
+        .is_some_and(|message| message.kind() == Kind::Str && message.text() != r#""""#)
 }
 
 /// The object `parent` without its `original`: `None` where it holds no copy
@@ -73,8 +72,10 @@ fn without_original(parent: &str) -> Result<Option<String>, KeyError> {
         return Ok(Some(String::new()));
     }
     let mut out = Vec::new();
-    let spliced = fields.splice(&[Edit::strip(KEY)], &mut out)?;
-    Ok(Some(String::from_utf8_lossy(spliced.bytes()).into_owned()))
+    Ok(match fields.splice(&[Edit::strip(KEY)], &mut out)? {
+        Spliced::Unchanged(_) => None,
+        Spliced::Written(_) => String::from_utf8(out).ok(),
+    })
 }
 
 /// The record without the copies under [`PARENTS`], `None` where it keeps them.

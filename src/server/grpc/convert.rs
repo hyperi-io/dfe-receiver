@@ -38,7 +38,7 @@ pub fn event_wrapper_to_json(wrapper: &event::EventWrapper) -> Result<Bytes> {
         serde_json::to_vec(&json_value).map_err(|e| Error::Validation(e.to_string()))?;
 
     // Held at its own size, where the buffer it grew in is up to twice that.
-    Ok(Bytes::copy_from_slice(&json_bytes))
+    Ok(Bytes::from(json_bytes.into_boxed_slice()))
 }
 
 /// Convert a Log event to JSON.

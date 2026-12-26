@@ -264,14 +264,11 @@ impl Appender {
 /// Splice the fields into a record that holds one with another value.
 fn rewrite(payload: &Bytes, header: &Header<'_>) -> Result<Bytes> {
     let failed = |e: KeyError| Error::Validation(format!("record header cannot be rewritten: {e}"));
-    let mut received = Vec::new();
-    if let Some(ms) = header.received.ms() {
-        push_decimal(&mut received, ms);
-    }
+    let mut digits = [0; DIGITS];
     let mut edits = Vec::with_capacity(3);
-    if !received.is_empty() {
-        let digits = std::str::from_utf8(&received).unwrap_or_default();
-        let value = Text::json(digits).map_err(failed)?;
+    if let Some(ms) = header.received.ms() {
+        let ms = std::str::from_utf8(decimal(ms, &mut digits)).unwrap_or_default();
+        let value = Text::json(ms).map_err(failed)?;
         edits.push(Edit::set(RECEIVED_FIELD, value, Park::IfChanged(PARK)));
     }
     for (field, write) in [(SOURCE_FIELD, header.source), (ORG_FIELD, header.org)] {
@@ -304,9 +301,16 @@ pub(super) fn splice(payload: &Bytes, edits: &[Edit<'_>]) -> std::result::Result
     })
 }
 
+/// The most decimal digits a `u128` has.
+const DIGITS: usize = 39;
+
 /// Append `n` in decimal, with no allocation.
-fn push_decimal(buf: &mut Vec<u8>, mut n: u128) {
-    let mut digits = [0u8; 39];
+fn push_decimal(buf: &mut Vec<u8>, n: u128) {
+    buf.extend_from_slice(decimal(n, &mut [0; DIGITS]));
+}
+
+/// `n` in decimal, written to the end of `digits`.
+fn decimal(mut n: u128, digits: &mut [u8; DIGITS]) -> &[u8] {
     let mut at = digits.len();
     loop {
         at -= 1;
@@ -316,7 +320,7 @@ fn push_decimal(buf: &mut Vec<u8>, mut n: u128) {
             break;
         }
     }
-    buf.extend_from_slice(&digits[at..]);
+    &digits[at..]
 }
 
 /// Append `s` as a quoted JSON string literal.

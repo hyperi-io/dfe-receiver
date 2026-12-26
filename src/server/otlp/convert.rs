@@ -503,16 +503,22 @@ pub fn convert_metrics(
     for resource_metrics in &request.resource_metrics {
         let resource_attrs = resource_attributes_map(resource_metrics.resource.as_ref());
         let service_name = extract_service_name(resource_metrics.resource.as_ref());
+        let (resource_key, resource_texts) = match mode {
+            OtlpMode::HyperDx => (
+                "ResourceAttributes",
+                [
+                    ("ServiceName", service_name.as_str()),
+                    ("ResourceSchemaUrl", resource_metrics.schema_url.as_str()),
+                ],
+            ),
+            OtlpMode::Generic => ("resource", [("", ""); 2]),
+        };
 
         for scope_metrics in &resource_metrics.scope_metrics {
-            let (mut scope, resource_key) = match mode {
-                OtlpMode::HyperDx => (
-                    scope_columns(&service_name, &resource_metrics.schema_url, scope_metrics),
-                    "ResourceAttributes",
-                ),
-                OtlpMode::Generic => (serde_json::Map::new(), "resource"),
+            let scope = match mode {
+                OtlpMode::HyperDx => scope_columns(scope_metrics),
+                OtlpMode::Generic => serde_json::Map::new(),
             };
-            scope.insert(resource_key.to_string(), resource_attrs.clone().into());
 
             for metric in &scope_metrics.metrics {
                 let metric_name = &metric.name;
@@ -527,7 +533,13 @@ pub fn convert_metrics(
                         let record = MetricRecord {
                             point,
                             scope: &scope,
-                            texts: [(description, &metric.description), (unit, &metric.unit)],
+                            resource: (resource_key, &resource_attrs),
+                            texts: [
+                                resource_texts[0],
+                                resource_texts[1],
+                                (description, &metric.description),
+                                (unit, &metric.unit),
+                            ],
                         };
                         rows.push(&record).map_err(|e| {
                             Error::Validation(format!("OTLP metric serialisation failed: {e}"))
@@ -572,8 +584,9 @@ impl From<serde_json::Value> for PointRecord<'_> {
 struct MetricRecord<'a> {
     point: PointRecord<'a>,
     scope: &'a serde_json::Map<String, serde_json::Value>,
+    resource: (&'static str, &'a serde_json::Map<String, serde_json::Value>),
     /// Left out where empty.
-    texts: [(&'static str, &'a str); 2],
+    texts: [(&'static str, &'a str); 4],
 }
 
 impl serde::Serialize for MetricRecord<'_> {
@@ -592,6 +605,8 @@ impl serde::Serialize for MetricRecord<'_> {
         for (key, value) in self.scope {
             map.serialize_entry(key, value)?;
         }
+        let (key, attributes) = self.resource;
+        map.serialize_entry(key, attributes)?;
         for (key, text) in self.texts {
             if !text.is_empty() {
                 map.serialize_entry(key, text)?;
@@ -601,16 +616,12 @@ impl serde::Serialize for MetricRecord<'_> {
     }
 }
 
-/// The metric table columns every record under one scope shares, leaving out
+/// The metric table columns a scope gives every record under it, leaving out
 /// those the column default already says.
 fn scope_columns(
-    service_name: &str,
-    resource_schema_url: &str,
     scope_metrics: &pb::metrics::v1::ScopeMetrics,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut columns = serde_json::Map::new();
-    insert_set(&mut columns, "ServiceName", service_name);
-    insert_set(&mut columns, "ResourceSchemaUrl", resource_schema_url);
     insert_set(&mut columns, "ScopeSchemaUrl", &scope_metrics.schema_url);
     if let Some(scope) = &scope_metrics.scope {
         insert_set(&mut columns, "ScopeName", &scope.name);

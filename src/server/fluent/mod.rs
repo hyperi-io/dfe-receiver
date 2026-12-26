@@ -17,11 +17,16 @@
 pub mod convert;
 pub mod scan;
 
+use std::future::poll_fn;
+use std::io;
+use std::mem::MaybeUninit;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Poll, ready};
 
 use scalo::tls::{ServerTls, ServerTlsOptions};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -63,6 +68,22 @@ async fn send_ack<S: AsyncWrite + Unpin>(stream: &mut S, chunk: &str, peer_addr:
     }
 }
 
+/// Read more of `stream` onto `pending`, through the stack: a connection
+/// waiting for its sender holds no read buffer.
+async fn read_more<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    pending: &mut Vec<u8>,
+) -> io::Result<usize> {
+    poll_fn(|cx| {
+        let mut chunk = [const { MaybeUninit::uninit() }; 16 * 1024];
+        let mut read = ReadBuf::uninit(&mut chunk);
+        ready!(Pin::new(&mut *stream).poll_read(cx, &mut read))?;
+        pending.extend_from_slice(read.filled());
+        Poll::Ready(Ok(read.filled().len()))
+    })
+    .await
+}
+
 /// Handle a single Fluent Forward TCP connection.
 ///
 /// Reads msgpack values from the stream, converts them to JSON, and
@@ -84,12 +105,9 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
     peer_addr: SocketAddr,
     max_buffer_size: usize,
 ) {
-    use tokio::io::AsyncReadExt;
-
     // A Forward frame carries no credential, and the converter writes `_source`.
     let ingest = Ingest::built(Principal::Listener(TRANSPORT), convert::SOURCE);
     let clock = stream.clock();
-    let mut buf = vec![0u8; 64 * 1024];
     let mut pending = Vec::new();
     let mut scanner = Scanner::default();
     // What is buffered between reads, charged against the memory guard.
@@ -101,7 +119,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 debug!(peer = %peer_addr, "Fluent Forward connection closing (shutdown)");
                 break;
             }
-            result = stream.read(&mut buf) => {
+            result = read_more(&mut stream, &mut pending) => {
                 let n = match result {
                     Ok(0) => {
                         debug!(peer = %peer_addr, "Fluent Forward client disconnected");
@@ -115,7 +133,6 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 };
 
                 buffered.resize(0);
-                pending.extend_from_slice(&buf[..n]);
                 let mut done = 0;
                 metrics.add_bytes_received("fluent", n as u64);
 

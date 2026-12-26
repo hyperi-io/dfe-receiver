@@ -348,9 +348,6 @@ impl UdpFlowListener {
             .saturating_sub(cfg.output.max_records_per_packet);
         if over > 0 {
             packet.records.truncate(cfg.output.max_records_per_packet);
-            metrics
-                .invalid_packet_total
-                .inc(&[("transport", D::PROTOCOL), ("reason", "oversized")]);
             metrics.drops_total.add(
                 &[("transport", D::PROTOCOL), ("reason", "record_cap")],
                 over as u64,
@@ -498,22 +495,26 @@ mod tests {
         Arc::new(state.await.unwrap())
     }
 
-    /// Decode and emit one packet of `records` flows in exploded mode, and
-    /// return what was counted emitted and dropped.
-    async fn emit(pipeline: &Arc<PipelineState>, records: u16) -> (u64, u64) {
+    /// Decode and emit one packet of `records` flows in exploded mode, at most
+    /// `cap` of them kept, and return what was counted emitted, dropped and
+    /// invalid.
+    async fn emit(pipeline: &Arc<PipelineState>, records: u16, cap: usize) -> (u64, u64, u64) {
         let emitted = Arc::new(MockLabelledCounter(AtomicU64::new(0)));
         let drops = Arc::new(MockLabelledCounter(AtomicU64::new(0)));
+        let invalid = Arc::new(MockLabelledCounter(AtomicU64::new(0)));
         let metrics = FlowMetrics {
             records_emitted_total: emitted.clone(),
             drops_total: drops.clone(),
+            invalid_packet_total: invalid.clone(),
             ..flow_metrics_for_test()
         };
-        let cfg: FlowListenerConfig = scalo::yaml::from_str(
+        let mut cfg: FlowListenerConfig = scalo::yaml::from_str(
             "ports: [2055]\ntopic: flows\noutput:\n  mode: exploded\n",
             "flow.yaml",
             scalo::yaml::Profile::Config,
         )
         .unwrap();
+        cfg.output.max_records_per_packet = cap;
         let mut decoder = NetflowDecoder::new(64, 64, metrics.clone());
         let mut json_buf = Vec::new();
         UdpFlowListener::decode_and_emit::<NetflowDecoder>(
@@ -532,23 +533,26 @@ mod tests {
         (
             emitted.0.load(Ordering::Relaxed),
             drops.0.load(Ordering::Relaxed),
+            invalid.0.load(Ordering::Relaxed),
         )
     }
 
-    /// A packet's records reach a gRPC destination in one batch, and a
-    /// packet whose first record the pipeline cannot take emits nothing and
-    /// counts every record dropped.
+    /// A packet's records reach a gRPC destination in one batch. Those past the
+    /// cap are counted dropped, and so is every record of a packet whose first
+    /// the pipeline cannot take.
     #[tokio::test]
     async fn a_packet_is_sent_as_one_batch() {
         let destination = TestDestination::start();
         let pipeline = pipeline_to(&destination).await;
 
-        assert_eq!(emit(&pipeline, 3).await, (3, 0));
+        assert_eq!(emit(&pipeline, 3, 3).await, (3, 0, 0));
         assert_eq!(destination.batches(), 1, "one send per record");
         assert_eq!(destination.records(), 3);
+        assert_eq!(emit(&pipeline, 3, 2).await, (2, 1, 0));
+        assert_eq!(destination.records(), 5);
 
         pipeline.memory_guard().add_bytes(900_000);
-        assert_eq!(emit(&pipeline, 3).await, (0, 3));
-        assert_eq!(destination.batches(), 1);
+        assert_eq!(emit(&pipeline, 3, 3).await, (0, 3, 0));
+        assert_eq!(destination.batches(), 2);
     }
 }

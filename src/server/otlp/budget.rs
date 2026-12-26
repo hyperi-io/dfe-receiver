@@ -270,6 +270,12 @@ mod tests {
         let gauges = field(2, &field(5, &empties(1, 128)));
         let resource_url = field(1, &[url.clone(), field(2, &gauges)].concat());
         let scope_url = field(1, &field(2, &[url, gauges].concat()));
+        // The same megabyte as a metric's description or unit.
+        let metric_text = |tag: u32| {
+            let text = field(tag, &vec![b'x'; 1 << 20]);
+            let metric = [text, field(5, &empties(1, 128))].concat();
+            field(1, &field(2, &field(2, &metric)))
+        };
         // 80 MiB of copies under any key but the one written twice.
         let named = |key: &str| {
             let value = field(2, &field(1, &vec![b'x'; 80 << 20 >> 5]));
@@ -277,7 +283,7 @@ mod tests {
             field(1, &[field(1, &entry), field(2, &empties(2, 32))].concat())
         };
         let over = Some("server.max_request_memory");
-        let cases: [(&str, Vec<u8>, Admit, Option<&str>); 13] = [
+        let cases: [(&str, Vec<u8>, Admit, Option<&str>); 16] = [
             (
                 "a service name written twice",
                 named("service.name"),
@@ -292,6 +298,9 @@ mod tests {
             ),
             ("a resource schema url", resource_url, metrics_admit, over),
             ("a scope schema url", scope_url, metrics_admit, over),
+            ("a metric name", metric_text(1), metrics_admit, over),
+            ("a description", metric_text(2), metrics_admit, over),
+            ("a unit", metric_text(3), metrics_admit, over),
             (
                 "records at the limit",
                 logs(&empties(2, MAX_RECORDS)),

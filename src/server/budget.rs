@@ -197,7 +197,7 @@ pub struct Shape {
     text: bool,
     /// Whether some mode writes this record into the last one beside it.
     rides: bool,
-    /// Whether field 1 is a gap of empty buckets.
+    /// Whether field 1 is a gap of empty buckets after the one before it.
     gaps: bool,
     /// The key of the entry the converter also writes as a column of its own.
     column: Option<&'static str>,
@@ -275,7 +275,7 @@ impl Shape {
         self
     }
 
-    /// This message, its field 1 the gap of empty buckets ahead of it.
+    /// This message, its field 1 the gap of empty buckets after the one before.
     #[must_use]
     pub const fn gaps(mut self) -> Self {
         self.gaps = true;
@@ -571,6 +571,24 @@ fn is_entry(entry: &[u8], key: &str) -> bool {
         .any(|field| matches!(field, Wire::Delimited(1, name) if name == key.as_bytes()))
 }
 
+/// The empty buckets field 1 of `span` puts ahead of it.
+fn gap_before(span: &[u8]) -> Written {
+    let mut fields = span;
+    let gap = std::iter::from_fn(|| next_field(&mut fields))
+        .map(|field| match field {
+            // Zigzag: an even number is the gap doubled.
+            Wire::Varint(1, number) if number % 2 == 0 => number / 2,
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0);
+    let gap = usize::try_from(gap).unwrap_or(MAX_GAP).min(MAX_GAP);
+    Written {
+        text: gap * EMPTY_BUCKET,
+        tree: gap * VALUE,
+    }
+}
+
 /// What the message `buf` of `shape` becomes, and the records beneath it.
 /// `as_text` is whether it sits in a value written as text.
 fn walk(
@@ -604,13 +622,7 @@ fn walk(
                         counts[at] += 1;
                         own.add(number_in_list());
                     }
-                    None if shape.gaps && tag == 1 => {
-                        // Zigzag: an even number is the gap doubled.
-                        let gap = if number % 2 == 0 { number / 2 } else { 0 };
-                        let gap = usize::try_from(gap).unwrap_or(MAX_GAP).min(MAX_GAP);
-                        own.text += gap * EMPTY_BUCKET;
-                        own.tree += gap * VALUE;
-                    }
+                    None if shape.gaps && tag == 1 => {}
                     None if shape.kind == Kind::Value => own.text += whole_len(number),
                     None => {}
                 }
@@ -656,6 +668,10 @@ fn walk(
                     continue;
                 }
                 let (mut written, beneath) = walk(value, child, depth + 1, as_text, spent)?;
+                // The first one's field is where the buckets start, which fills none.
+                if child.gaps && counts[at] > 1 {
+                    written.add(gap_before(value));
+                }
                 if shape.column.is_some_and(|key| is_entry(value, key)) {
                     let column = written;
                     written.add(column);
@@ -859,12 +875,15 @@ mod tests {
             prost::encoding::double::encode(1, &number, &mut out);
             item(field(2, &out))
         };
-        let gap = |offset: i32| {
-            let mut out = Vec::new();
-            prost::encoding::sint32::encode(1, &offset, &mut out);
-            item(field(3, &out))
+        let spans = |offsets: [i32; 2]| {
+            let span = |offset| {
+                let mut out = Vec::new();
+                prost::encoding::sint32::encode(1, &offset, &mut out);
+                field(3, &out)
+            };
+            item(offsets.map(span).concat())
         };
-        let cases: [(&str, Vec<u8>, &Shape, usize); 20] = [
+        let cases: [(&str, Vec<u8>, &Shape, usize); 21] = [
             ("shared text", labelled(label(1, b'x')), &REQUEST, 3 * 106),
             (
                 "a shared message after its records",
@@ -908,8 +927,9 @@ mod tests {
                 &REQUEST,
                 LONG_FLOAT,
             ),
-            ("a gap of buckets", gap(100), &REQUEST, 400),
-            ("a gap going back", gap(-100), &REQUEST, 0),
+            ("a gap of buckets", spans([0, 100]), &REQUEST, 400),
+            ("a gap going back", spans([0, -100]), &REQUEST, 0),
+            ("a first bucket far out", spans([5000, 0]), &REQUEST, 0),
         ];
         for (name, body, shape, want) in cases {
             let (_, rows) = walk(&body, shape, 0, false, &mut Spent::default()).unwrap();
