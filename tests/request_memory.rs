@@ -1170,6 +1170,114 @@ fn a_fluent_message_holds_no_more_than_its_estimate() {
     }
 }
 
+/// Read a request with one part of it `LONG`. One that is refused is refused in
+/// a short text, and in no more memory than `copies` of that part.
+#[allow(clippy::cast_precision_loss)]
+fn refused_briefly(what: &str, copies: f64, read: impl Fn() -> std::result::Result<(), String>) {
+    let mut refused = Ok(());
+    let info = allocation_counter::measure(|| refused = read());
+    let Err(text) = refused else {
+        return;
+    };
+    let start: String = text.chars().take(80).collect();
+    assert!(
+        text.len() < 1024,
+        "{what}: {} bytes of `{start}`",
+        text.len()
+    );
+    let held = info.bytes_total as f64 / LONG as f64;
+    assert!(held < copies, "{what}: {held:.1} copies for `{start}`");
+}
+
+const LONG: usize = 1 << 20;
+
+/// A refusal costs the listener next to nothing, whichever part of the request
+/// is at fault and however long that part is.
+#[test]
+fn a_refusal_does_not_repeat_the_request() {
+    use rmpv::Value;
+    let text = "x".repeat(LONG);
+
+    let gelf = serde_json::json!({"version": "1.1", "host": "h", "short_message": "m", "level": 6});
+    let hec = serde_json::json!({
+        "event": "e", "time": 1, "host": "h", "source": "s", "sourcetype": "t", "index": "i",
+        "fields": {"a": "b"},
+    });
+    for (name, valid) in [("gelf", gelf), ("hec", hec)] {
+        let long = serde_json::Value::from(text.as_str());
+        let mut bodies = vec![long.to_string()];
+        for key in valid.as_object().unwrap().keys() {
+            let mut body = valid.clone();
+            body[key] = long.clone();
+            bodies.push(body.to_string());
+        }
+        for (at, body) in bodies.iter().enumerate() {
+            refused_briefly(&format!("{name} {at}"), 1.5, || match name {
+                "gelf" => gelf_to_json(body.as_bytes())
+                    .map(drop)
+                    .map_err(|e| e.to_string()),
+                _ => parse_hec_events(body.as_bytes())
+                    .map(drop)
+                    .map_err(|e| e.to_string()),
+            });
+        }
+    }
+
+    let options = |codec: Value| Value::Map(vec![("compressed".into(), codec)]);
+    let valid = [
+        Value::from("tag"),
+        Value::Binary(Vec::new()),
+        options("text".into()),
+    ];
+    for long in [
+        Value::from(text.as_str()),
+        Value::Binary(text.clone().into_bytes()),
+        Value::Array(vec![text.as_str().into()]),
+        Value::Map(vec![(text.as_str().into(), text.as_str().into())]),
+    ] {
+        for at in 0..=valid.len() {
+            let mut message = valid.to_vec();
+            if let Some(part) = message.get_mut(at) {
+                *part = long.clone();
+            } else {
+                message[2] = options(long.clone());
+            }
+            let message = Value::Array(message);
+            refused_briefly(&format!("fluent {at}"), 0.1, || {
+                fluent_to_json(&message, 32 << 20)
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            });
+        }
+    }
+
+    let metric = grpc::pb::event::EventWrapper {
+        event: Some(grpc::pb::event::event_wrapper::Event::Metric(
+            grpc::pb::event::Metric {
+                name: text.clone(),
+                ..Default::default()
+            },
+        )),
+    };
+    refused_briefly("vector", 0.1, || {
+        grpc::convert::event_wrapper_to_json(&metric)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+
+    // What the reader itself holds of a record is in this figure too.
+    let reader = Arc::new(xml::reader(&Config::default().server.xml, 8 << 20));
+    let whole = format!(r#"<r><{text} a="{text}">{text}</{text}></r>"#);
+    for parts in 1..8 {
+        let cut = &whole.as_bytes()[..whole.len() * parts / 8];
+        refused_briefly(&format!("xml {parts}"), 32.0, || {
+            xml::records(cut, &reader, MAX_RECORDS, "http", &Metrics::default())
+                .map(drop)
+                .map_err(|e| e.to_string())
+        });
+    }
+}
+
 /// The second of two requests is weighed against what the kernel says is used
 /// and all that the first has still to allocate.
 #[tokio::test]

@@ -18,7 +18,7 @@ use axum::http::{HeaderMap, StatusCode, header::CONTENT_ENCODING};
 use bytes::Bytes;
 use scalo::compression::{Codec, Compression, CompressionError, CompressorPool};
 
-use crate::error::Error;
+use crate::error::{Error, brief};
 use crate::metrics::Metrics;
 use crate::server::charged::{GZIP_RATIO, hold_here};
 use crate::server::rows::exact;
@@ -95,7 +95,7 @@ pub fn decode<'a>(
         return Ok(Cow::Borrowed(body));
     }
     if !encoding.eq_ignore_ascii_case("gzip") {
-        return Err(EncodingError::Unsupported(encoding.to_string()));
+        return Err(EncodingError::Unsupported(brief(encoding)));
     }
     gunzip(body, limit)
         .map(Cow::Owned)

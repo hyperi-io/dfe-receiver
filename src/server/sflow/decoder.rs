@@ -112,8 +112,9 @@ impl FlowDecoder for SflowDecoder {
                 "wrong protocol kind for SflowDecoder: {kind:?}"
             )));
         }
-        let (_, dg) =
-            parser::parse_datagram(data).map_err(|e| SflowError::Parse(format!("nom: {e:?}")))?;
+        // nom's error has the rest of the datagram in it, so only its kind is written.
+        let (_, dg) = parser::parse_datagram(data)
+            .map_err(|e| SflowError::Parse(format!("nom: {:?}", e.map(|e| e.code))))?;
 
         let mut records: Vec<SflowRecord> = Vec::with_capacity(dg.samples.len());
         for sample in &dg.samples {

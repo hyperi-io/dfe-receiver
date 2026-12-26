@@ -44,7 +44,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::config::{Config, WebhookBody, WebhookCallerConfig, WebhookConfig};
-use crate::error::{Error, Result, unavailable_response};
+use crate::error::{Error, Result, brief, unavailable_response};
 use crate::metrics::Metrics;
 use crate::pipeline::{Acks, PipelineState};
 use crate::server::auth::record_auth_failure;
@@ -202,10 +202,12 @@ impl Caller {
         match expression.evaluate(&map) {
             Ok(serde_json::Value::Bool(b)) => Ok(b),
             Ok(serde_json::Value::Number(n)) => Ok(n.as_f64().is_some_and(|f| f != 0.0)),
-            Ok(other) => Err(Unpreparable::Filter(format!(
-                "answered {other:?}, not a boolean or a number"
-            ))),
-            Err(e) => Err(Unpreparable::Filter(e.to_string())),
+            // The answer can be a field of the record, so its type is named and not its text.
+            Ok(serde_json::Value::Null) => Err(Unpreparable::answered("null")),
+            Ok(serde_json::Value::String(_)) => Err(Unpreparable::answered("a string")),
+            Ok(serde_json::Value::Array(_)) => Err(Unpreparable::answered("an array")),
+            Ok(serde_json::Value::Object(_)) => Err(Unpreparable::answered("an object")),
+            Err(e) => Err(Unpreparable::Filter(brief(e))),
         }
     }
 }
@@ -218,6 +220,13 @@ enum Unpreparable {
     /// The caller's filter could not judge a record. The cause is logged, not
     /// sent: it names the receiver's own configuration.
     Filter(String),
+}
+
+impl Unpreparable {
+    /// The filter answered with `what`, which is no verdict.
+    fn answered(what: &str) -> Self {
+        Self::Filter(format!("answered {what}, not a boolean or a number"))
+    }
 }
 
 /// The records of one request ready for delivery, and how many the filter
@@ -579,6 +588,26 @@ mod tests {
             matches!(err, Unpreparable::Record(Error::Validation(ref reason)) if reason == "record_not_an_object"),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn a_filter_answer_that_is_no_verdict_is_named_by_its_type() {
+        let record = r#"{"text":"private","list":["private"],"map":{"a":"private"},"none":null}"#;
+        for (filter, what) in [
+            ("text", "a string"),
+            ("list", "an array"),
+            ("map", "an object"),
+            ("none", "null"),
+        ] {
+            let refused = array_caller(Some(filter))
+                .prepare(vec![Bytes::from(record)])
+                .unwrap_err();
+            let want = format!("answered {what}, not a boolean or a number");
+            assert!(
+                matches!(&refused, Unpreparable::Filter(why) if *why == want),
+                "{filter}: {refused:?}"
+            );
+        }
     }
 
     #[test]

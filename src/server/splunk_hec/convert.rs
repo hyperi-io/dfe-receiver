@@ -13,7 +13,8 @@
 //! `/services/collector/raw` (plain text) formats.
 
 use bytes::Bytes;
-use serde::Deserialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 
 use crate::config::RawCapture;
 use crate::error::{Error, Result};
@@ -31,7 +32,7 @@ pub struct HecEvent {
     pub event: serde_json::Value,
 
     /// Epoch timestamp with optional millisecond precision (e.g. 1447828325.123).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "number")]
     pub time: Option<f64>,
 
     /// Hostname of the event source.
@@ -51,8 +52,28 @@ pub struct HecEvent {
     pub index: Option<String>,
 
     /// Extra indexed fields (flat key-value map).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object")]
     pub fields: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+/// A number or null. The error for anything else names no part of it.
+fn number<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<f64>, D::Error> {
+    match serde_json::Value::deserialize(value)? {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) => Ok(n.as_f64()),
+        _ => Err(D::Error::custom("time is not a number")),
+    }
+}
+
+/// An object or null, read as [`number`] is.
+fn object<'de, D: Deserializer<'de>>(
+    value: D,
+) -> std::result::Result<Option<serde_json::Map<String, serde_json::Value>>, D::Error> {
+    match serde_json::Value::deserialize(value)? {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Object(map) => Ok(Some(map)),
+        _ => Err(D::Error::custom("fields is not an object")),
+    }
 }
 
 /// Parse an HEC request body into individual events.
@@ -62,10 +83,19 @@ pub struct HecEvent {
 /// without newline separators. A body of more than [`MAX_RECORDS`] events is
 /// refused, as a batched `/ingest` request is.
 pub fn parse_hec_events(body: &[u8]) -> Result<Vec<HecEvent>> {
-    let stream = serde_json::Deserializer::from_slice(body).into_iter::<HecEvent>();
+    let mut stream = serde_json::Deserializer::from_slice(body).into_iter::<HecEvent>();
 
     let mut events = Vec::new();
-    for result in stream {
+    loop {
+        // Looked at here, so that the error names no part of it.
+        if body[stream.byte_offset()..].trim_ascii_start().first() == Some(&b'"') {
+            return Err(Error::Validation(
+                "HEC event parse error: an event is a string, not an object".into(),
+            ));
+        }
+        let Some(result) = stream.next() else {
+            break;
+        };
         if events.len() == MAX_RECORDS {
             return Err(Error::Validation(format!(
                 "HEC request carries more than {MAX_RECORDS} events, send smaller batches"

@@ -11,6 +11,8 @@
 //! Uses `thiserror` for ergonomic error derivation with automatic
 //! `From` implementations for common conversions.
 
+use std::fmt;
+
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use thiserror::Error;
@@ -65,6 +67,33 @@ pub enum Error {
 
 /// Result type alias for dfe-receiver operations.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Most bytes of a text with a sender's words in it that an error keeps.
+const MAX_BRIEF_BYTES: usize = 256;
+
+/// `text` up to [`MAX_BRIEF_BYTES`], with `...` where more was cut.
+///
+/// No more of it than that is formatted.
+pub(crate) fn brief(text: impl fmt::Display) -> String {
+    struct Cut(String);
+
+    impl fmt::Write for Cut {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let kept = s.floor_char_boundary(MAX_BRIEF_BYTES - self.0.len());
+            self.0.push_str(&s[..kept]);
+            if kept < s.len() {
+                return Err(fmt::Error);
+            }
+            Ok(())
+        }
+    }
+
+    let mut cut = Cut(String::new());
+    if fmt::Write::write_fmt(&mut cut, format_args!("{text}")).is_err() {
+        cut.0.push_str("...");
+    }
+    cut.0
+}
 
 /// Seconds a sender told to retry is asked to wait first.
 pub const RETRY_AFTER_SECS: u64 = 5;
@@ -195,6 +224,28 @@ mod tests {
         for (err, expected) in cases {
             assert_eq!(err.to_string(), expected);
         }
+    }
+
+    #[test]
+    fn a_brief_text_is_cut_on_a_character_and_says_so() {
+        let full = "x".repeat(MAX_BRIEF_BYTES);
+        for (text, want) in [
+            ("short".to_owned(), "short".to_owned()),
+            (full.clone(), full.clone()),
+            (format!("{full}y"), format!("{full}...")),
+            // A character across the limit is dropped whole.
+            (
+                format!("{}\u{e9}", &full[1..]),
+                format!("{}...", &full[1..]),
+            ),
+        ] {
+            assert_eq!(brief(&text), want);
+        }
+        // Written in pieces, it is cut the same.
+        assert_eq!(
+            brief(format_args!("{full}{}", "more")),
+            format!("{full}...")
+        );
     }
 
     #[test]

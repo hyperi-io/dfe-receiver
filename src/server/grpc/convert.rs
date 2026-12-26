@@ -16,7 +16,7 @@
 use bytes::Bytes;
 use serde_json::json;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, brief};
 use crate::server::time_text::{self, Fraction};
 
 use super::pb::event;
@@ -77,7 +77,7 @@ fn metric_to_json(metric: &event::Metric) -> Result<serde_json::Value> {
     let Some((kind, value)) = metric.value.as_ref().and_then(metric_value_to_json) else {
         return Err(Error::Validation(format!(
             "Vector metric '{}' carries no value",
-            metric.name
+            brief(&metric.name)
         )));
     };
     let mut obj = serde_json::Map::new();

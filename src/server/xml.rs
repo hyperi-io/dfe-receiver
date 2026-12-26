@@ -20,7 +20,7 @@ use axum::http::{HeaderMap, header::CONTENT_TYPE};
 use bytes::Bytes;
 use scalo::grippo::xml::{XmlConfig, XmlError, XmlRecords, is_xml_media_type};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, brief};
 use crate::metrics::Metrics;
 use crate::server::rows::exact;
 
@@ -100,7 +100,7 @@ pub fn records(
             Err(XmlError::SoapFault(fault)) => return Ok(vec![Bytes::from(fault.to_json())]),
             Err(refused) => {
                 metrics.inc_parse_failure(transport);
-                return Err(Error::Validation(refused.to_string()));
+                return Err(Error::Validation(brief(refused)));
             }
         }
     }
