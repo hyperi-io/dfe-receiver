@@ -115,7 +115,7 @@ impl UnservedTopics {
 
     /// A broker took a record for `topic`, so it is served.
     fn clear(&self, topic: &str) {
-        if self.listed.load(Ordering::Relaxed) == 0 {
+        if self.listed.load(Ordering::Relaxed) == 0 || !self.topics.read().contains_key(topic) {
             return;
         }
         let mut topics = self.topics.write();
@@ -489,7 +489,8 @@ fn size_refused(err: &KafkaError) -> bool {
     err.rdkafka_error_code() == Some(RDKafkaErrorCode::MessageSizeTooLarge)
 }
 
-/// Whether a delivery report names a topic the cluster does not serve.
+/// Whether an enqueue or a delivery report names a topic the cluster does not
+/// serve.
 ///
 /// A topic just created, or not yet propagated to the broker asked, reads the
 /// same as one that will never exist, so its records are kept and offered
@@ -649,8 +650,10 @@ fn enqueue(
                 let total = KAFKA_ERRORS.load(Ordering::Relaxed);
                 error!(error = %e, topic, total_errors = total, "Kafka send failed (1 in 1000)");
             }
-            // A full queue is librdkafka's backpressure under load, not a producer that is down.
-            if e.rdkafka_error_code() != Some(RDKafkaErrorCode::QueueFull) {
+            if topic_missing(&e) {
+                delivery.unserved.mark(topic);
+            } else if e.rdkafka_error_code() != Some(RDKafkaErrorCode::QueueFull) {
+                // A full queue is librdkafka's backpressure under load, not a producer that is down.
                 delivery.refusing.trip();
             }
             Err((
@@ -1630,6 +1633,36 @@ mod tests {
         );
         assert!(sink.topic_unserved("absent"));
         assert!(sink.is_healthy(), "one topic marked the whole sink down");
+
+        // librdkafka now knows the topic is missing, and refuses it at the enqueue.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Ok(again) = sink.confirm("absent", &record) {
+                let answer = again.confirmed().await;
+                assert!(matches!(answer, Err(Error::Transport(_))), "{answer:?}");
+            }
+        })
+        .await
+        .expect("an enqueue for the missing topic is refused");
+        let fresh = DeliveryState::new();
+        let asked = Instant::now();
+        while enqueue(
+            &sink.producer,
+            &fresh,
+            "absent",
+            &record,
+            Box::new(Settling::Answered),
+        )
+        .is_ok()
+        {
+            // librdkafka asks for a missing topic's metadata again once a second.
+            assert!(asked.elapsed() < Duration::from_secs(10), "never refused");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(fresh.unserved.refuses("absent"));
+        assert!(
+            !fresh.refusing.is_tripped() && sink.is_healthy() && sink.admits(),
+            "one topic's enqueue marked the whole sink down"
+        );
 
         let served = sink.confirm("served", &record).expect("queued locally");
         tokio::time::timeout(Duration::from_secs(10), served.confirmed())
