@@ -1039,11 +1039,11 @@ async fn a_spooled_record_to_a_topic_not_yet_served_lands_once_it_is() {
 
     // Past the producer's propagation window, so the topic reads as missing.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while sink.is_healthy() && tokio::time::Instant::now() < deadline {
+    while !sink.topic_unserved(&topic) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
-        !sink.is_healthy(),
+        sink.topic_unserved(&topic),
         "the missing topic never failed a delivery"
     );
     let consumer = kafka_consumer(&kf, &topic).expect("consumer setup");
@@ -1078,11 +1078,11 @@ async fn an_answered_record_to_a_topic_not_yet_served_lands_once_it_is() {
         .expect("librdkafka queues the record");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while sink.is_healthy() && tokio::time::Instant::now() < deadline {
+    while !sink.topic_unserved(&topic) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(
-        !sink.is_healthy(),
+        sink.topic_unserved(&topic),
         "the missing topic never failed a delivery"
     );
     let consumer = kafka_consumer(&kf, &topic).expect("consumer setup");
