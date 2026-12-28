@@ -361,112 +361,400 @@ async fn test_webhook_to_kafka_roundtrip() {
     shutdown.cancel();
 }
 
-/// In `body: array` mode one bad element refuses the whole request, and the
-/// elements before it never reach the topic, so the sender's retry does not
-/// duplicate them.
-#[tokio::test]
-async fn test_webhook_array_with_a_bad_element_delivers_nothing() {
+// =========================================================================
+// Bodies of good and bad records -> Kafka and the DLQ
+// =========================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Listener {
+    Ingest,
+    /// A webhook caller in `body: array` mode.
+    Webhook,
+}
+
+/// The DLQ a row's receiver writes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Letters {
+    /// A Kafka topic of its own.
+    Topic,
+    /// The same topic, created once the sender has its first answer.
+    LateTopic,
+    Off,
+}
+
+/// Whether the listener holds its answer until the broker confirms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Held,
+    AtEnqueue,
+}
+
+/// One body, and what becomes of it. A good record has an `n`.
+struct Row {
+    case: &'static str,
+    to: (Listener, Answer, Letters),
+    body: String,
+    /// The answer the sender gets before a 200, if any.
+    refusal: Option<u16>,
+    /// Whether it ever gets the 200.
+    taken: bool,
+    /// The `n` of each record on the topic.
+    stored: &'static [u64],
+    /// Each dead letter's bytes and the start of its reason.
+    dead: Vec<(String, &'static str)>,
+    dropped: u64,
+}
+
+const NOT_JSON: &str = "invalid JSON";
+const NOT_AN_OBJECT: &str = "record_not_an_object";
+const NO_N: &str = "missing required field: n";
+const TOO_DEEP: &str = "payload nesting exceeds the maximum parse depth of 64";
+
+/// The record a row's sender posts last, to mark the end of the topic.
+const LAST: u64 = 99;
+
+/// The records a topic holds, read to its end.
+async fn topic_records(kf: &crate::common::KafkaTestConfig, topic: &str) -> Vec<Vec<u8>> {
+    use rdkafka::consumer::Consumer;
+
+    let consumer = kafka_consumer(kf, topic).expect("consumer setup");
+    // The broker call blocks, and every row shares this runtime.
+    let asked = topic.to_string();
+    let (consumer, end) = tokio::task::spawn_blocking(move || {
+        let (_, end) = consumer
+            .fetch_watermarks(&asked, 0, Duration::from_secs(10))
+            .expect("the topic's end");
+        (consumer, end)
+    })
+    .await
+    .expect("watermark task");
+    let mut records = Vec::new();
+    for read in 0..end {
+        let record = kafka_consume_next(&consumer, Duration::from_secs(30))
+            .await
+            .unwrap_or_else(|| panic!("{read} of {end} records on {topic}"));
+        records.push(record);
+    }
+    records
+}
+
+async fn check_row(kf: Arc<crate::common::KafkaTestConfig>, row: Row) {
     use std::io::Write;
 
     use dfe_receiver::config::{
         WebhookAuthConfig, WebhookAuthMode, WebhookBody, WebhookCallerConfig,
     };
+    use dfe_receiver::server::http::HttpHandler;
+
+    const SECRET: &str = "bulk-webhook-shared-secret";
+
+    let case = row.case;
+    let (listener, answer, letters) = row.to;
+    let (topic, dlq_topic) = (test_topic("mixed"), test_topic("mixed-dlq"));
+    create_topic(&kf, &topic, &[("max.message.bytes", "2048")]).await;
+    if letters == Letters::Topic {
+        create_topic(&kf, &dlq_topic, &[]).await;
+    }
+
+    let mut config = kafka_config(&kf, &topic);
+    // Compressed, the padding would fit under the topic's limit.
+    config
+        .kafka
+        .librdkafka_overrides
+        .insert("compression.type".to_string(), "none".to_string());
+    config.validation.required_fields = vec!["n".to_string()];
+    // The refusal it asks for is not to be had beside a record that was taken.
+    config.validation.dlq_on_invalid = false;
+    config.routing.dlq.enabled = letters != Letters::Off;
+    config.routing.dlq.mode = "kafka_only".to_string();
+    config.routing.dlq.topic.clone_from(&dlq_topic);
+    config.routing.dlq.kafka_send_timeout_ms = Some(3_000);
+    config.server.acknowledgements.enabled = answer == Answer::Held;
+    config.webhook.acknowledgements.enabled = answer == Answer::Held;
+    let mut secret_file = tempfile::NamedTempFile::new().unwrap();
+    writeln!(secret_file, "{SECRET}").unwrap();
+    secret_file.flush().unwrap();
+    if listener == Listener::Webhook {
+        config.webhook.enabled = true;
+        config.webhook.bind_address = Some("127.0.0.1:0".to_string());
+        config.webhook.callers = vec![WebhookCallerConfig {
+            name: "bulk".to_string(),
+            topic: topic.clone(),
+            auth: WebhookAuthConfig {
+                mode: WebhookAuthMode::Header,
+                secret_source: format!("file:{}", secret_file.path().display()),
+                refresh_interval_secs: 0,
+                header: "x-webhook-secret".to_string(),
+                ..WebhookAuthConfig::default()
+            },
+            body: WebhookBody::Array,
+            filter: String::new(),
+        }];
+    }
+
+    let metrics = Arc::new(Metrics::default());
+    let shutdown = CancellationToken::new();
+    let pipeline = Arc::new(
+        PipelineState::new(SharedConfig::new(config.clone()), CancellationToken::new())
+            .await
+            .expect("pipeline init"),
+    );
+    let stop = shutdown.clone();
+    let (bound, mut task, path) = match listener {
+        Listener::Ingest => {
+            let bind = config.server.bind_address.clone();
+            let handler = HttpHandler::new(bind, pipeline, metrics.clone());
+            let bound = handler.bound_addr();
+            let task = tokio::spawn(async move { handler.start(stop).await });
+            (bound, task, "ingest")
+        }
+        Listener::Webhook => {
+            let handler = WebhookHandler::new(config, pipeline, metrics.clone());
+            let bound = handler.bound_addr();
+            let task = tokio::spawn(async move { handler.start(stop).await });
+            (bound, task, "webhook/bulk")
+        }
+    };
+    let addr = crate::common::bound_addr(case, &bound, &mut task).await;
+
+    let client = reqwest::Client::new();
+    let post = |body: String| {
+        let request = client
+            .post(format!("http://{addr}/{path}"))
+            .header("content-type", "application/json")
+            .header("x-webhook-secret", SECRET)
+            .body(body);
+        async move {
+            let answer = request.send().await.expect("POST failed");
+            (answer.status().as_u16(), answer.text().await.unwrap())
+        }
+    };
+
+    // The sender posts the body again on any answer but a 200, and gives up in time.
+    let tries = if letters == Letters::LateTopic { 10 } else { 2 };
+    let mut taken = false;
+    for attempt in 0..tries {
+        let (status, text) = post(row.body.clone()).await;
+        if status == 200 {
+            assert!(
+                attempt > 0 || row.refusal.is_none(),
+                "{case}: taken at once"
+            );
+            taken = true;
+            break;
+        }
+        assert_eq!(Some(status), row.refusal, "{case}: {text}");
+        if status == 400 {
+            assert!(text.contains(NOT_AN_OBJECT), "{case}: {text}");
+        }
+        if letters == Letters::LateTopic {
+            create_topic(&kf, &dlq_topic, &[]).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    assert_eq!(taken, row.taken, "{case}");
+    assert_eq!(metrics.get_records_dropped(), row.dropped, "{case}");
+
+    // What the DLQ holds the moment the sender has its answer.
+    let mut dead = Vec::new();
+    if letters != Letters::Off {
+        for written in topic_records(&kf, &dlq_topic).await {
+            let entry: scalo::dlq::DlqEntry =
+                serde_json::from_slice(&written).expect("a DLQ entry");
+            let record = String::from_utf8(entry.payload).expect("the record's bytes");
+            dead.push((record, entry.reason));
+        }
+    }
+    assert_eq!(dead.len(), row.dead.len(), "{case}: {dead:?}");
+    for ((record, reason), (want, why)) in dead.iter().zip(&row.dead) {
+        assert_eq!(record, want, "{case}");
+        assert!(reason.starts_with(why), "{case}: {record}: {reason}");
+    }
+
+    // Behind a last record on the one partition, the topic holds nothing more of the body.
+    let last = format!(r#"[{{"n":{LAST}}}]"#);
+    assert_eq!(post(last).await.0, 200, "{case}: the last record");
+    let consumer = kafka_consumer(&kf, &topic).expect("consumer setup");
+    let mut stored = Vec::new();
+    loop {
+        let landed = kafka_consume_next(&consumer, Duration::from_secs(30))
+            .await
+            .unwrap_or_else(|| panic!("{case}: only {stored:?} on the topic"));
+        assert!(
+            !landed.contains(&b'\n') && !landed.contains(&b'\r'),
+            "{case}: over several lines"
+        );
+        let record: serde_json::Value = serde_json::from_slice(&landed).expect("JSON record");
+        assert_eq!(record["_org_id"], "default", "{case}: {record}");
+        match record["n"].as_u64().expect("a good record") {
+            LAST => break,
+            n => stored.push(n),
+        }
+    }
+    stored.sort_unstable();
+    // A 503 has the sender post the good records again, and each time they land.
+    if row.refusal == Some(503) {
+        stored.dedup();
+    }
+    assert_eq!(stored, row.stored, "{case}");
+
+    shutdown.cancel();
+}
+
+/// A body of several records gets one answer. With a good record in it that is
+/// a 200, its good records are on the topic once, and each bad one is in the
+/// DLQ, or counted as dropped where there is none. With none it is a 400, and
+/// nothing is kept.
+#[tokio::test]
+async fn a_body_of_good_and_bad_records_gets_one_answer() {
+    use Answer::{AtEnqueue, Held};
+    use Letters::{LateTopic, Off, Topic};
+    use Listener::{Ingest, Webhook};
 
     let Some((_handle, kf)) = kafka_backend().await else {
         eprintln!("Skipping: no Kafka backend available");
         return;
     };
+    let kf = Arc::new(kf);
 
-    let mut secret_file = tempfile::NamedTempFile::new().unwrap();
-    writeln!(secret_file, "bulk-webhook-shared-secret").unwrap();
-    secret_file.flush().unwrap();
+    let deep = format!("{{\"n\":{}1{}}}", "[".repeat(64), "]".repeat(64));
+    let oversize = format!(r#"{{"n":7,"pad":"{}"}}"#, "x".repeat(4096));
+    let lines = || {
+        let body = "{\"n\":2\n5\n{\"n\":1}\n{\"m\":0}\n{\"n\":3}\n{\"n\":4}{\"n\":5}";
+        format!("{body}\n{deep}")
+    };
+    let dead_lines = || {
+        vec![
+            ("{\"n\":2".to_string(), NOT_JSON),
+            ("5".to_string(), NOT_AN_OBJECT),
+            ("{\"m\":0}".to_string(), NO_N),
+            ("{\"n\":4}{\"n\":5}".to_string(), NOT_JSON),
+            (deep.clone(), TOO_DEEP),
+        ]
+    };
+    let array = || "[\"x\",{\r\n\"n\":\n1},{\"m\":0},{\"n\":3},[7]]".to_string();
+    let dead_array = || {
+        vec![
+            ("\"x\"".to_string(), NOT_AN_OBJECT),
+            ("{\"m\":0}".to_string(), NO_N),
+            ("[7]".to_string(), NOT_AN_OBJECT),
+        ]
+    };
+    let mixed = |case, to, body, dead| Row {
+        case,
+        to,
+        body,
+        refusal: None,
+        taken: true,
+        stored: &[1, 3],
+        dead,
+        dropped: 0,
+    };
+    let all_bad = |case, to, body: &str| Row {
+        refusal: Some(400),
+        taken: false,
+        stored: &[],
+        ..mixed(case, to, body.to_string(), vec![])
+    };
 
-    let topic = test_topic("webhook-array");
-    create_topic(&kf, &topic, &[]).await;
-    let mut config = kafka_config(&kf, &topic);
-    config.webhook.enabled = true;
-    config.webhook.bind_address = Some("127.0.0.1:0".to_string());
-    config.webhook.callers = vec![WebhookCallerConfig {
-        name: "bulk".to_string(),
-        topic: topic.clone(),
-        auth: WebhookAuthConfig {
-            mode: WebhookAuthMode::Header,
-            secret_source: format!("file:{}", secret_file.path().display()),
-            refresh_interval_secs: 0,
-            header: "x-webhook-secret".to_string(),
-            ..WebhookAuthConfig::default()
+    let mut rows = tokio::task::JoinSet::new();
+    for row in [
+        mixed("lines", (Ingest, Held, Topic), lines(), dead_lines()),
+        mixed(
+            "lines at enqueue",
+            (Ingest, AtEnqueue, Topic),
+            lines(),
+            dead_lines(),
+        ),
+        mixed("array", (Ingest, Held, Topic), array(), dead_array()),
+        mixed(
+            "events",
+            (Ingest, Held, Topic),
+            r#"{"events":[{"n":1},{"m":0},{"n":3}]}"#.to_string(),
+            vec![("{\"m\":0}".to_string(), NO_N)],
+        ),
+        all_bad(
+            "bad lines at enqueue",
+            (Ingest, AtEnqueue, Topic),
+            "5\n{\"n\":2\n{\"m\":0}",
+        ),
+        mixed("webhook", (Webhook, Held, Topic), array(), dead_array()),
+        mixed(
+            "webhook at enqueue",
+            (Webhook, AtEnqueue, Topic),
+            array(),
+            dead_array(),
+        ),
+        all_bad("bad lines", (Ingest, Held, Topic), "5\n{\"n\":2\n{\"m\":0}"),
+        all_bad("bad array", (Ingest, Held, Topic), r#"["x",{"m":0},[7]]"#),
+        all_bad(
+            "bad webhook",
+            (Webhook, Held, Topic),
+            r#"["x",{"m":0},[7]]"#,
+        ),
+        all_bad("bad webhook, no DLQ", (Webhook, Held, Off), "[5,6]"),
+        Row {
+            dropped: 5,
+            ..mixed("lines, no DLQ", (Ingest, Held, Off), lines(), vec![])
         },
-        body: WebhookBody::Array,
-        filter: String::new(),
-    }];
-
-    // Subscribe BEFORE sending
-    let consumer = kafka_consumer(&kf, &topic).expect("consumer setup");
-    tokio::time::sleep(Duration::from_secs(1)).await;
-
-    let metrics = Arc::new(Metrics::default());
-    let shutdown = CancellationToken::new();
-    let pipeline = Arc::new(
-        PipelineState::new(
-            SharedConfig::new(config.clone()),
-            tokio_util::sync::CancellationToken::new(),
-        )
-        .await
-        .expect("pipeline init"),
-    );
-    let handler = WebhookHandler::new(config, pipeline, metrics.clone());
-    let bound = handler.bound_addr();
-    let handler_shutdown = shutdown.clone();
-    let mut task = tokio::spawn(async move { handler.start(handler_shutdown).await });
-    let webhook = crate::common::bound_addr("webhook", &bound, &mut task).await;
-
-    let client = reqwest::Client::new();
-    let url = format!("http://{webhook}/webhook/bulk");
-
-    // An object followed by a number: the request is refused as a whole.
-    let resp = client
-        .post(&url)
-        .header("content-type", "application/json")
-        .header("x-webhook-secret", "bulk-webhook-shared-secret")
-        .body(r#"[{"a":1}, 5]"#)
-        .send()
-        .await
-        .expect("POST failed");
-    assert_eq!(resp.status(), 400);
-    let body: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(body["error"], "record_not_an_object");
-
-    // A good request after it: the first record on the topic must be this
-    // one, not the refused request's leading element.
-    let resp = client
-        .post(&url)
-        .header("content-type", "application/json")
-        .header("x-webhook-secret", "bulk-webhook-shared-secret")
-        .body("[{\r\n\"a\":\n2}]")
-        .send()
-        .await
-        .expect("POST failed");
-    assert_eq!(resp.status(), 200, "body: {}", resp.text().await.unwrap());
-
-    let received = kafka_consume_next(&consumer, Duration::from_secs(30))
-        .await
-        .expect("the accepted record never arrived on the caller's topic");
-    assert!(!received.contains(&b'\n') && !received.contains(&b'\r'));
-    let record: serde_json::Value = serde_json::from_slice(&received).unwrap();
-    assert_eq!(
-        record["a"], 2,
-        "an element of the refused request reached the topic: {record}"
-    );
-    assert_eq!(record["_org_id"], "default", "an unbound caller: {record}");
-    // Nothing follows it, so a leaked element on another partition shows too.
-    let extra = kafka_consume_next(&consumer, Duration::from_secs(3)).await;
-    assert!(
-        extra.is_none(),
-        "an element of the refused request reached the topic: {}",
-        String::from_utf8_lossy(extra.as_deref().unwrap_or_default())
-    );
-
-    shutdown.cancel();
+        Row {
+            dropped: 3,
+            ..mixed(
+                "webhook at enqueue, no DLQ",
+                (Webhook, AtEnqueue, Off),
+                array(),
+                vec![],
+            )
+        },
+        Row {
+            dropped: 1,
+            ..mixed(
+                "a record over the topic's limit, no DLQ",
+                (Ingest, Held, Off),
+                format!("{{\"n\":1}}\n{oversize}\n{{\"n\":3}}"),
+                vec![],
+            )
+        },
+        Row {
+            refusal: Some(503),
+            ..mixed(
+                "lines, DLQ down",
+                (Ingest, Held, LateTopic),
+                lines(),
+                dead_lines(),
+            )
+        },
+        Row {
+            refusal: Some(503),
+            ..mixed(
+                "lines at enqueue, DLQ down",
+                (Ingest, AtEnqueue, LateTopic),
+                lines(),
+                dead_lines(),
+            )
+        },
+        Row {
+            refusal: Some(503),
+            ..mixed(
+                "webhook at enqueue, DLQ down",
+                (Webhook, AtEnqueue, LateTopic),
+                array(),
+                dead_array(),
+            )
+        },
+        Row {
+            refusal: Some(503),
+            ..mixed(
+                "webhook, DLQ down",
+                (Webhook, Held, LateTopic),
+                array(),
+                dead_array(),
+            )
+        },
+    ] {
+        rows.spawn(check_row(kf.clone(), row));
+    }
+    rows.join_all().await;
 }
 
 // =========================================================================

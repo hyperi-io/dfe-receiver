@@ -31,6 +31,9 @@ const VALIDATION_LOG_INTERVAL_MS: u64 = 5_000;
 /// The refusal a sender is told for a record that is not a JSON object.
 pub(crate) const NOT_AN_OBJECT: &str = "record_not_an_object";
 
+/// The refusal a sender is told for a record its listener could not read as JSON.
+pub(crate) const NOT_JSON: &str = "record_not_json";
+
 /// Whether the bytes are a JSON object, judged by their outer braces.
 pub(crate) fn is_json_object(record: &[u8]) -> bool {
     let first = record.iter().find(|b| !b.is_ascii_whitespace());

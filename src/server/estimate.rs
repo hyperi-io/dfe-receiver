@@ -103,8 +103,12 @@ pub fn batch_rows(body: &[u8]) -> usize {
 #[must_use]
 pub fn json_rows(body: &[u8]) -> usize {
     let array = body.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[');
-    let between = if array { b',' } else { b'\n' };
-    let rows = (memchr_iter(between, body).count() + 1).min(MAX_RECORDS);
+    let mut between = memchr_iter(b'\n', body).count();
+    if array {
+        // A body that opens with `[` may still turn out to be lines.
+        between = between.max(memchr_iter(b',', body).count());
+    }
+    let rows = (between + 1).min(MAX_RECORDS);
     converted(body.len(), body.len(), rows)
 }
 
@@ -712,5 +716,12 @@ mod tests {
         assert_eq!(admit(10, "batch", 10).ok(), Some(10));
         let refused = admit(11, "batch", 10).err().map(|e| e.to_string());
         assert!(refused.is_some_and(|text| text.contains(SETTING)));
+    }
+
+    /// A body that opens with `[` may be lines, so each line is a row too.
+    #[test]
+    fn a_body_of_lines_that_opens_with_a_bracket_is_priced_a_row_a_line() {
+        let lines = format!("[\n{}", "{}\n".repeat(1000));
+        assert!(json_rows(lines.as_bytes()) >= ROW * 1000);
     }
 }

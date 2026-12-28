@@ -84,7 +84,14 @@ async fn start_receiver_grpc(config: Config) -> (SocketAddr, CancellationToken) 
 
 /// Start the receiver's HTTP listener over a pipeline built from `config`.
 async fn start_receiver_http(config: Config) -> (SocketAddr, CancellationToken) {
-    let metrics = Arc::new(Metrics::default());
+    start_receiver_http_counted(config, Arc::new(Metrics::default())).await
+}
+
+/// [`start_receiver_http`], counting into `metrics`.
+async fn start_receiver_http_counted(
+    config: Config,
+    metrics: Arc<Metrics>,
+) -> (SocketAddr, CancellationToken) {
     let shutdown = CancellationToken::new();
     let pipeline = Arc::new(
         PipelineState::new(SharedConfig::new(config.clone()), CancellationToken::new())
@@ -521,11 +528,13 @@ async fn test_an_unnamed_token_lands_records_in_the_default_org_only() {
 }
 
 /// POST `body`, which carries one record that is not an object and then
-/// `{"app":"kvproof","n":1}`: the request is answered 400 and only the object
-/// reaches the loader.
+/// `{"app":"kvproof","n":1}`: the request is answered 200, only the object
+/// reaches the loader and the other record is counted dropped.
 async fn assert_only_the_object_reaches_the_loader(body: &'static str) {
     let (loader_endpoint, loader) = crate::common::grpc_destination().await;
-    let (addr, shutdown) = start_receiver_http(kvproof_config(loader_endpoint)).await;
+    let metrics = Arc::new(Metrics::default());
+    let (addr, shutdown) =
+        start_receiver_http_counted(kvproof_config(loader_endpoint), Arc::clone(&metrics)).await;
 
     let response = reqwest::Client::new()
         .post(format!("http://{addr}/ingest"))
@@ -540,12 +549,9 @@ async fn assert_only_the_object_reaches_the_loader(body: &'static str) {
     let received = drain_loader(&loader, 1).await;
     shutdown.cancel();
 
-    assert_eq!(
-        status, 400,
-        "the record that is not an object was taken: {answer}"
-    );
-    assert!(answer.contains("record_not_an_object"), "{answer}");
-    assert_eq!(received.len(), 1, "the object must still be delivered");
+    assert_eq!(status, 200, "the object was taken: {answer}");
+    assert_eq!(metrics.get_records_dropped(), 1, "the refused record");
+    assert_eq!(received.len(), 1, "the object alone is delivered");
     let parsed: serde_json::Value =
         serde_json::from_slice(&received[0]).expect("loader payload is JSON");
     assert!(

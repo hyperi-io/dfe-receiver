@@ -207,7 +207,9 @@ fn a_deep_sibling_ahead_of_the_routing_field_is_refused() {
 #[test]
 fn the_bound_is_64_levels_per_event() {
     on_stack(BOUND_STACK, || async {
-        let started = start_ingest(ingest_config()).await;
+        let mut config = ingest_config();
+        config.routing.dlq.enabled = false;
+        let started = start_ingest(config).await;
 
         let (status, text) = post(&started.url, nested_object(64)).await;
         assert_eq!(status, 200, "64 levels is inside the bound: {text}");
@@ -227,8 +229,8 @@ fn the_bound_is_64_levels_per_event() {
         // NDJSON splits first, so only the deep line is refused.
         let ndjson = format!("{{\"a\":1}}\n{}", nested_array(65));
         let (status, text) = post(&started.url, ndjson).await;
-        assert_eq!(status, 400, "{text}");
-        assert!(text.contains(TOO_DEEP), "{text}");
+        assert_eq!(status, 200, "the line beside it was taken: {text}");
+        assert_eq!(started.metrics.get_records_dropped(), 1);
 
         assert_eq!(started.metrics.get_validation_failures_total(), 3);
         started.shutdown.cancel();
@@ -241,17 +243,21 @@ fn malformed_bodies_that_hide_their_depth_are_refused_without_a_crash() {
     // parser rejects before it reaches them.
     let hidden = "[".repeat(20_000);
     let bodies = [
-        format!("\"{hidden}"),
-        format!("[\\\"{hidden}"),
-        format!("[1\"{hidden}"),
-        format!("{{\"a\":1}}\n\"{hidden}"),
+        (format!("\"{hidden}"), 400),
+        (format!("[\\\"{hidden}"), 400),
+        (format!("[1\"{hidden}"), 400),
+        // The line before it is taken.
+        (format!("{{\"a\":1}}\n\"{hidden}"), 200),
     ];
     on_worker_stack(move || async move {
-        let started = start_ingest(ingest_config()).await;
-        for body in bodies {
+        let mut config = ingest_config();
+        config.routing.dlq.enabled = false;
+        let started = start_ingest(config).await;
+        for (body, want) in bodies {
             let (status, text) = post(&started.url, body).await;
-            assert_eq!(status, 400, "{text}");
+            assert_eq!(status, want, "{text}");
         }
+        assert_eq!(started.metrics.get_records_dropped(), 1);
         let (status, text) = post(&started.url, r#"{"ok":true}"#.to_string()).await;
         assert_eq!(status, 200, "{text}");
         started.shutdown.cancel();

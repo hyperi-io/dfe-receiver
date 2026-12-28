@@ -45,7 +45,7 @@ use scalo::tls::{ServerTls, ServerTlsOptions};
 
 use crate::config::{AuthConfig, AuthMode, SharedConfig, autoparse};
 use crate::error::{Error, Result, unavailable_response};
-use crate::metrics::{ConnectionGuard, Metrics};
+use crate::metrics::{ConnectionGuard, DropReason, Metrics};
 use crate::pipeline::{Acks, PipelineState};
 use crate::server::auth::{
     AuthState, BearerTokenProvider, TokenAuth, principal_or_listener, token_auth_middleware,
@@ -1065,6 +1065,9 @@ pub(crate) async fn run_tls_server(
 /// until every destination confirmed the records. A 503 then says they were
 /// not confirmed, and some may still land, so a resend can duplicate them. With
 /// it off, a 200 says the records were taken.
+///
+/// A record refused for good beside others that were taken is dead-lettered,
+/// and the answer is still a 200. A 400 says none of the body was taken.
 #[inline]
 async fn ingest_handler(
     State(state): State<HttpState>,
@@ -1075,7 +1078,8 @@ async fn ingest_handler(
     let ingest = Ingest::sent(principal_or_listener(
         principal.as_ref().map(|Extension(p)| p),
         TRANSPORT,
-    ));
+    ))
+    .with_one_answer();
     let body_len = body.len();
     debug!(
         transport = "http",
@@ -1132,9 +1136,8 @@ async fn ingest_handler(
         Some(Ok(payloads)) => payloads.len(),
         _ => 1,
     };
-    // A batch fails as a whole, so without the count a partial failure and a
-    // total one look the same. A retryable failure is the answer over an
-    // earlier refusal, so the sender resends rather than dropping the batch.
+    // A retryable failure is the answer over an earlier refusal, so the sender
+    // resends rather than dropping the batch.
     let (accepted, result) = match batch {
         Some(Err(oversize)) => (0, Err(oversize)),
         Some(Ok(payloads)) => {
@@ -1188,6 +1191,9 @@ async fn ingest_records(
         .pipeline
         .process_reserved(reserved, payloads, &state.acks, None, ingest)
         .await;
+    state
+        .metrics
+        .add_records_dropped(TRANSPORT, DropReason::Rejected, outcome.dropped as u64);
     (outcome.accepted, outcome.into_error().map_or(Ok(()), Err))
 }
 
@@ -1263,29 +1269,33 @@ pub fn autoparse_lines(autoparser: &Autoparser, body: &Bytes) -> Option<Result<V
 /// unsplit NDJSON body fails validation as a whole and lands in the DLQ, so
 /// the client sees 200 and no data.
 ///
-/// Splitting needs a rule that a pretty-printed single object cannot trip,
-/// since its lines are not JSON on their own: a body only splits when it has
-/// more than one non-blank line AND the first parses as a complete value. A
-/// later malformed line is left to per-event validation, which refuses that
-/// line alone and keeps the rest of the batch.
+/// Splitting needs a rule that a pretty-printed single object cannot trip, whole
+/// or broken: a body splits when it has more than one non-blank line and the
+/// first of them that [`is_record`] holds for follows none left open
+/// ([`is_closed`]). The pipeline then refuses a malformed line alone and keeps
+/// the rest of the batch.
 ///
 /// Each payload shares the body's buffer, so the body stays allocated until
 /// the last event of the batch is dropped.
 fn split_ndjson(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
-    let mut lines = body
-        .split(|&b| b == b'\n')
-        .map(<[u8]>::trim_ascii)
-        .filter(|line| !line.is_empty());
-    let first = lines.next()?;
-    let second = lines.next()?;
-    // Too deep to parse stays unsplit, and the pipeline refuses the whole body.
-    if !json_depth_within(first, MAX_PARSE_DEPTH) {
+    let lines = || {
+        body.split(|&b| b == b'\n')
+            .map(<[u8]>::trim_ascii)
+            .filter(|line| !line.is_empty())
+    };
+    lines().nth(1)?;
+    let mut records = false;
+    for (n, line) in lines().enumerate() {
+        records = is_record(n == 0, line);
+        if records || !is_closed(line) {
+            break;
+        }
+    }
+    if !records {
         return None;
     }
-    let text: &str = std::str::from_utf8(first).ok()?;
-    sonic_rs::from_str::<sonic_rs::LazyValue>(text).ok()?;
-    let mut payloads = vec![body.slice_ref(first), body.slice_ref(second)];
-    for line in lines {
+    let mut payloads = Vec::new();
+    for line in lines() {
         // Checked per line, so a body of "1\n" repeated stops at the cap.
         if payloads.len() == MAX_BATCH_EVENTS {
             return Some(Err(Error::Validation(format!(
@@ -1295,6 +1305,29 @@ fn split_ndjson(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
         payloads.push(body.slice_ref(line));
     }
     Some(Ok(payloads))
+}
+
+/// Whether `line` is a record by itself: any JSON value on the first line, and
+/// after that an object.
+fn is_record(first: bool, line: &[u8]) -> bool {
+    (first || line.starts_with(b"{"))
+        && json_depth_within(line, MAX_PARSE_DEPTH)
+        && std::str::from_utf8(line)
+            .is_ok_and(|text| sonic_rs::from_str::<sonic_rs::LazyValue>(text).is_ok())
+}
+
+/// Whether `line` leaves nothing open for the next to continue: it doesn't end
+/// in `{`, `[`, `,` or `:`, and its unescaped quotes pair up.
+fn is_closed(line: &[u8]) -> bool {
+    let mut escaped = false;
+    let mut in_string = false;
+    for &byte in line {
+        if !escaped && byte == b'"' {
+            in_string = !in_string;
+        }
+        escaped = !escaped && byte == b'\\';
+    }
+    !in_string && !matches!(line.last(), Some(b'{' | b'[' | b',' | b':'))
 }
 
 /// Split a top-level JSON array body into one payload per element.
@@ -1656,23 +1689,42 @@ mod tests {
     fn a_pretty_printed_object_is_not_shredded_into_lines() {
         // Its first line is not a complete JSON value, which is what keeps a
         // multi-line single object off the NDJSON path.
-        let body = Bytes::from("{\n  \"a\": 1,\n  \"b\": 2\n}");
-        assert!(split_batch_body(&body).is_none());
+        for body in [
+            "{\n  \"a\": 1,\n  \"b\": 2\n}",
+            "{\n\"a\": [\n{\"b\":1},\n{\"b\":2}\n],\n\"c\":\n{\"d\":3}\n}",
+            // Cut short, so no part of it is a record either.
+            "{\n\"a\": [\n{\"b\":1},\n{\"b\":2}\n",
+            "[\n{\"b\":1}\n",
+            // A record below a line left open is part of what holds it, even
+            // after a later line that could be a record.
+            "{\n\"items\": [\n{\"b\":1}\n]\n}\n{\"c\":2}",
+            "{\n\"a\": [\n{\"b\":1}\n{\"b\":2}\n]\n}",
+            "{\"msg\":\"x\n{\"y\":1}\nz\"}",
+        ] {
+            assert!(split_batch_body(&Bytes::from(body)).is_none(), "{body}");
+        }
     }
 
     #[test]
-    fn a_later_malformed_ndjson_line_still_splits_for_per_event_validation() {
-        let body = Bytes::from("{\"a\":1}\nnot json\n{\"a\":2}");
-        let payloads = batch_ok(&body);
-        assert_eq!(payloads.len(), 3);
-        assert_eq!(payloads[1], Bytes::from("not json"));
+    fn a_malformed_ndjson_line_still_splits_for_per_event_validation() {
+        let nested = MAX_PARSE_DEPTH + 1;
+        let deep = format!("{}{}", "[".repeat(nested), "]".repeat(nested));
+        for bad in ["not json", "{\"a\":1", "{\"a\":1}{\"b\":2}", deep.as_str()] {
+            let first = format!("{bad}\n{bad}\n{{\"a\":2}}");
+            let later = format!("{{\"a\":1}}\n{bad}\n{{\"a\":2}}");
+            for (body, at) in [(first, 0), (later, 1)] {
+                let payloads = batch_ok(&Bytes::from(body));
+                assert_eq!(payloads.len(), 3, "{bad:.20} at {at}");
+                assert_eq!(payloads[at], bad.as_bytes(), "{bad:.20} at {at}");
+            }
+        }
     }
 
     #[test]
     fn bytes_that_are_not_utf8_never_reach_sonic_rs() {
         // What sonic-rs parses to decide on a split must be UTF-8.
         let unsplit: [&[u8]; 2] = [
-            b"{\"a\xFF\xFF\":1}\n{\"b\":2}",
+            b"{\"a\xFF\":1}\n{\"b\xFF\":2}",
             b"[{\"a\xFF\":1},{\"b\":2}]",
         ];
         for body in unsplit {
@@ -1681,10 +1733,11 @@ mod tests {
                 "{body:?} was split"
             );
         }
-        // A later line is only sliced, so it splits and per-event validation
+        // A line beside a good one is only sliced, and per-event validation
         // refuses it alone.
-        let body = Bytes::from_static(b"{\"a\":1}\n{\"b\xFF\":2}");
-        assert_eq!(batch_ok(&body).len(), 2);
+        for body in [b"{\"a\":1}\n{\"b\xFF\":2}", b"{\"a\xFF\":1}\n{\"b\":2}"] {
+            assert_eq!(batch_ok(&Bytes::from_static(body)).len(), 2);
+        }
     }
 
     #[test]

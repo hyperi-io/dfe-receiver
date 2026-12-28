@@ -128,7 +128,7 @@ sequenceDiagram
 
 *Figure 1. L4 Detail -- HTTP request order. The 408, 413 and 401 arrows are the refusals.* Up: [L3 Components -- Receiver](architecture.md#components). Down: L4 Detail -- Ingest answers, below.
 
-The handler answers malformed or non-object JSON with 400. A record missing a required field goes to the DLQ, or gets 400, per `validation.dlq_on_invalid`. The rest get 200 once Kafka or the DLQ holds them, and 503 when neither confirms in the hold. With `server.acknowledgements` off, a 200 says the records were taken, not that a destination confirmed them.
+The handler answers malformed or non-object JSON with 400. A record missing a required field goes to the DLQ, or gets 400, per `validation.dlq_on_invalid`. In a body where other records were taken, either one goes to the DLQ and the answer is 200. The rest get 200 once Kafka or the DLQ holds them, and 503 when neither confirms in the hold. With `server.acknowledgements` off, a 200 says the records were taken, not that a destination confirmed them.
 
 ```mermaid
 ---
@@ -153,7 +153,7 @@ config:
 ---
 sequenceDiagram
     accTitle: L4 Detail -- Ingest answers
-    accDescr: The handler sends the records to Kafka. It answers 200 once they are delivered within the hold, or refused for good and held by the DLQ, and 400 for a record refused for good with no DLQ. It answers 503 when the records are not confirmed in the hold or the DLQ refuses the write.
+    accDescr: The handler sends the records to Kafka. It answers 200 once they are delivered within the hold, or refused for good and held by the DLQ, and 400 for a record refused for good with no DLQ and no other record taken. It answers 503 when the records are not confirmed in the hold or the DLQ refuses the write.
     participant client as Client
     participant handler as Ingest handler
     participant kafka as Kafka topics
@@ -162,7 +162,7 @@ sequenceDiagram
     alt Delivered in the hold
         handler-->>client: 200
     else Refused for good
-        handler-->>client: 200 once in the DLQ, 400 with none
+        handler-->>client: 200 once in the DLQ, 400 with none and nothing else taken
     else Not confirmed, or DLQ refused
         handler-->>client: 503, Retry-After
     end

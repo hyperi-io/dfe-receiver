@@ -234,7 +234,7 @@ async fn a_refused_record_counts_as_received_and_as_an_error() {
     let totals = CounterTotals::default();
     let _recorder = metrics::set_default_local_recorder(&totals);
     let mut config = test_config();
-    config.validation.dlq_on_invalid = false;
+    config.routing.dlq.enabled = false;
     let (pipeline, metrics) = counted_pipeline(&config).await;
 
     let handler = HttpHandler::new(config.server.bind_address.clone(), pipeline, metrics);
@@ -251,10 +251,7 @@ async fn a_refused_record_counts_as_received_and_as_an_error() {
         .status();
     shutdown.cancel();
 
-    assert!(
-        status.is_client_error(),
-        "a refused record is the sender's to hear: {status}"
-    );
+    assert_eq!(status, 200, "the records around it were taken");
     assert_eq!(totals.total("records_received_total"), 3);
     assert_eq!(totals.total("records_delivered_total"), 2);
     assert_eq!(totals.total("records_error_total"), 1);

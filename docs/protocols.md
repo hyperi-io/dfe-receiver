@@ -53,6 +53,8 @@ Its socket asks for a `syslog.udp_recv_buffer_size` receive buffer (default 8 Mi
 - An object whose only key is `events`, holding an array of objects, is one record a member. hyperi-agent sends this by default. With another key beside `events`, or a member that isn't an object, the body is one record.
 - NDJSON is one record a line.
 
+A bad record doesn't reject the batch it came in. The others are taken, the bad one goes to the DLQ and the answer is 200. When no record is stored or dead-lettered the answer is 400 and nothing is kept ([what a sender is told](internals.md#what-a-sender-is-told)). A JSON array with one element nested past 64 levels is refused whole.
+
 A batch over 100,000 records is rejected with a 400. An XML body is split as below, and lines of text need [autoparse](#autoparse).
 
 ## XML bodies

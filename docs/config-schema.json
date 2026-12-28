@@ -2846,7 +2846,7 @@
       "additionalProperties": false
     },
     "ValidationConfig": {
-      "description": "Validation configuration.\n\nJSON is the only payload format: a body that is not JSON is refused with a\n400 and counted, never sent to the DLQ.",
+      "description": "Validation configuration.\n\nJSON is the only payload format: a record that is not JSON is refused with a\n400 and counted. In a body where another record was taken it goes to the DLQ\ninstead, and the answer is 200.",
       "type": "object",
       "properties": {
         "required_fields": {

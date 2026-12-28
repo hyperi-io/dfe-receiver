@@ -629,25 +629,26 @@ async fn an_array_body_is_fanned_out_when_declared() {
 }
 
 #[tokio::test]
-async fn an_array_with_a_bad_element_is_400_as_a_whole() {
+async fn an_array_is_400_only_when_every_element_is_bad() {
     let (_file, source) = secret_file(HMAC_SECRET);
     let mut caller = hmac_caller("bulk", &source);
     caller.body = WebhookBody::Array;
-    let started = start_own_listener(own_listener_config(vec![caller]), None).await;
+    let mut config = own_listener_config(vec![caller]);
+    config.routing.dlq.enabled = false;
+    let started = start_own_listener(config, None).await;
+    let post = |body| post_signed(&started.url, "bulk", HMAC_SECRET, now_secs(), body);
 
-    let resp = post_signed(
-        &started.url,
-        "bulk",
-        HMAC_SECRET,
-        now_secs(),
-        r#"[{"a":1}, 5]"#,
-    )
-    .await;
+    let resp = post(r#"["x", 5]"#).await;
     assert_eq!(resp.status(), 400);
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["error"], "record_not_an_object");
     assert_eq!(started.metrics.get_requests_error(), 1);
-    assert_eq!(started.metrics.get_requests_success(), 0);
+    assert_eq!(started.metrics.get_records_dropped(), 0);
+
+    let resp = post(r#"[{"a":1}, 5]"#).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(started.metrics.get_requests_success(), 1);
+    assert_eq!(started.metrics.get_records_dropped(), 1);
 
     started.shutdown.cancel();
 }
