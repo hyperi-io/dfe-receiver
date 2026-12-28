@@ -51,6 +51,7 @@ use crate::server::auth::record_auth_failure;
 use crate::server::charged::{count_refusal, hold_parsed, take_here};
 use crate::server::estimate;
 use crate::server::http::{Accept, apply_request_limits, split_json_array};
+use crate::server::json::Members;
 use crate::server::listen::listen;
 use crate::server::tls::load_server_tls;
 use crate::server::traits::{BoundAddr, ProtocolHandler};
@@ -192,9 +193,7 @@ impl Caller {
         let Some(expression) = &self.filter else {
             return Ok(true);
         };
-        let Ok(serde_json::Value::Object(map)) =
-            serde_json::from_slice::<serde_json::Value>(record)
-        else {
+        let Ok(Members(map)) = serde_json::from_slice(record) else {
             return Err(Unpreparable::Record(Error::Validation(
                 "record_not_json".into(),
             )));

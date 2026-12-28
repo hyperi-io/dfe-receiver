@@ -21,6 +21,7 @@ use crate::config::RawCapture;
 use crate::error::{Error, Result};
 use crate::server::autoparse::{self, Autoparser, Place};
 use crate::server::budget::{MAX_COPIED_BYTES, MAX_RECORDS, json_len};
+use crate::server::json;
 use crate::server::raw_capture;
 use crate::server::rows::exact;
 
@@ -33,6 +34,7 @@ type Members = serde_json::Map<String, serde_json::Value>;
 #[derive(Debug, Deserialize)]
 pub struct HecEvent {
     /// Event payload -- can be a JSON object, string, or number.
+    #[serde(deserialize_with = "json::plain")]
     pub event: serde_json::Value,
 
     /// Epoch timestamp with optional millisecond precision (e.g. 1447828325.123).
@@ -61,8 +63,7 @@ pub struct HecEvent {
 }
 
 /// Read null, or the value `wanted` names, which begins with a byte that
-/// `begins` takes. serde_json's own error for the wrong type decodes the value
-/// and quotes it.
+/// `begins` takes. The error for the wrong type names what was wanted.
 fn typed<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     value: D,
     wanted: &str,
@@ -86,7 +87,8 @@ fn string<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<Str
 }
 
 fn object<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<Members>, D::Error> {
-    typed(value, "an object", |b| b == b'{')
+    let members = typed(value, "an object", |b| b == b'{')?;
+    Ok(members.map(|json::Members(members)| members))
 }
 
 /// Parse an HEC request body into individual events.

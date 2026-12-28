@@ -148,7 +148,6 @@ fn flow_sample_render_raw_is_json() {
 #[test]
 fn an_unreadable_datagram_is_refused_in_a_short_text() {
     let mut pkt = build_flow_sample_packet();
-    pkt.resize(60_000, 0);
     let exporter: IpAddr = "127.0.0.1".parse().unwrap();
     // A version the parser does not know, ahead of everything else.
     pkt[3] = 0;

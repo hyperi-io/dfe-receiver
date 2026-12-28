@@ -1056,10 +1056,10 @@ async fn a_compressed_export_reserves_its_decoded_size() {
     assert!(small.is_ok(), "{small:?}");
     let large = client.export(long_logs_request(10 << 20)).await;
     assert_eq!(large.unwrap_err().code(), Code::Unavailable);
-    // What can't be decoded is reserved as it inflates, before it's looked at.
+    // A message is reserved for before it is decoded, readable or not.
     guard.add_bytes(15 << 20);
     let undecodable = pb::common::v1::InstrumentationScope {
-        name: "\u{7}".repeat(38 << 20),
+        name: "\u{7}".repeat(13 << 20),
         ..Default::default()
     };
     let channel = tonic::transport::Endpoint::from_shared(format!("http://{}", otlp.grpc));

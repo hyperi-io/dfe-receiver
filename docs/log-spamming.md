@@ -7,7 +7,7 @@ An outage repeats one failure per record, so a log line per record would bury th
 | Kafka enqueue error | 1 in 1000 | `receiver_kafka_send_errors_total` |
 | A topic the cluster does not serve, or an ACL refusal | 1 in 1000 each | `receiver_kafka_delivery_failures_total{reason}` |
 | The Kafka producer that sends one record at a time not starting | 1 in 100 | - |
-| A request an otherwise idle pod has no memory for | once per 1 s | `backpressure_events_total` |
+| A request an otherwise idle pod has no memory for | once per 1 s | `backpressure_events_total`, or `receiver_requests_error_total{transport}` alone where the line says `retryable=false` |
 | Any other delivery failure | the first on each topic | `receiver_kafka_delivery_failures_total{reason}` |
 | A refused credential | once per 5 s per reason | `receiver_auth_failures_total{reason}` |
 | An IP-filter refusal | once per 5 s per listener | `receiver_ip_filter_rejected_total{transport}` |

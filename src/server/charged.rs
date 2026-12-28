@@ -12,8 +12,8 @@
 //! grows it as it arrives, the listener raises it to an estimate before it
 //! parses anything, and the pipeline takes it over with the records. A gRPC
 //! codec is built with no argument, so it reaches the reservation through the
-//! task. tonic would inflate a message with nothing charged for it, so the body
-//! inflates it first and hands tonic a plain one.
+//! task. The body inflates a gzipped message itself, charging for it as it goes,
+//! and hands tonic a plain one.
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
@@ -53,8 +53,13 @@ const PREFIX: usize = 5;
 /// the handler and the request's place on the connection twice over.
 const WAITING: usize = 16 * 1024;
 
-/// Charged for a gzip decoder while the rest of its message is waited for.
-const DECODER: usize = 96 * 1024;
+/// Charged for a gzip decoder while the rest of its message is waited for: its
+/// window, its state, the output it holds back and the header field it allocates
+/// before any of it arrives.
+const DECODER: usize = 160 * 1024;
+
+/// The most a gzip decoder keeps of the header it reads as it arrives.
+const HEADER: usize = 128 * 1024;
 
 /// The least and the most an inflated message grows by at a time.
 const PART: std::ops::RangeInclusive<usize> = 4 * 1024..=64 * 1024;
@@ -385,9 +390,7 @@ impl<B> ChargedBody<B> {
         if ahead > 0 {
             self.prefix[before..before + ahead].copy_from_slice(&data[..ahead]);
         }
-        let [compressed, length @ ..] = self.prefix;
-        let length = usize::try_from(u32::from_be_bytes(length)).unwrap_or(usize::MAX);
-        let end = PREFIX.saturating_add(length);
+        let (length, end) = self.declared();
         // Every method takes one message. tonic decodes a second before it
         // refuses it, with the first still held.
         if self.arrived > PREFIX && self.arrived > end {
@@ -395,14 +398,35 @@ impl<B> ChargedBody<B> {
                 "the request holds more than one message".into(),
             ));
         }
-        if compressed != 1 || !self.gzip {
+        if !self.compressed() {
             self.here.grow(self.arrived, 0)?;
             return Ok(Some(data));
+        }
+        if self.arrived >= PREFIX && length > limit {
+            // tonic refuses the length it reads here, before any of the message.
+            return Ok(Some(Bytes::copy_from_slice(&self.prefix)));
         }
         // A sender may end its call with an empty frame.
         let whole = before < end && self.arrived >= PREFIX && self.arrived == end;
         self.inflate(&data.split_off(ahead), whole, limit)?;
         Ok(self.next.pop_front())
+    }
+
+    /// Whether a gzipped message has begun and isn't all here.
+    fn part_way(&self) -> bool {
+        self.compressed() && (self.arrived < PREFIX || self.arrived < self.declared().1)
+    }
+
+    /// Whether this is a gzipped message, which it is once its first byte says so.
+    fn compressed(&self) -> bool {
+        self.gzip && self.prefix[0] == 1
+    }
+
+    /// The length its prefix gives the message, and where that has it end.
+    fn declared(&self) -> (usize, usize) {
+        let [_, length @ ..] = self.prefix;
+        let length = usize::try_from(u32::from_be_bytes(length)).unwrap_or(usize::MAX);
+        (length, PREFIX.saturating_add(length))
     }
 
     /// Inflate the next `data` of a message, and queue the message for tonic
@@ -415,6 +439,7 @@ impl<B> ChargedBody<B> {
             let inflated = Inflated::new(self.here.clone(), limit);
             Box::new(MultiGzDecoder::new(inflated))
         });
+        decoder.get_mut().packed += data.len();
         let mut read = decoder.write_all(data);
         if whole {
             read = read.and_then(|()| decoder.try_finish());
@@ -428,6 +453,11 @@ impl<B> ChargedBody<B> {
         }
         if whole {
             let inflated = decoder.get_mut();
+            if inflated.length > SMALL {
+                // tonic copies the parts into a buffer the size of the message.
+                let both = WAITING.saturating_add(inflated.length.saturating_mul(2));
+                self.here.raise(both, Growth::Ahead)?;
+            }
             let length = u32::try_from(inflated.length).unwrap_or(u32::MAX);
             let [a, b, c, d] = length.to_be_bytes();
             self.next
@@ -438,15 +468,16 @@ impl<B> ChargedBody<B> {
         Ok(())
     }
 
-    /// Charge once for a request that has to wait for more of its body.
+    /// Charge for a request that has to wait for more of its body.
     fn wait(&mut self) -> Result<()> {
+        let (read, reader) = match &self.inflating {
+            Some(decoder) => (decoder.get_ref().length, decoder.get_ref().reader()),
+            None => (self.arrived, 0),
+        };
         if self.here.held.lock().body.is_some() {
-            return Ok(());
+            return self.here.grow(read, reader);
         }
-        self.here.charge(match &self.inflating {
-            Some(decoder) => DECODER + 2 * decoder.get_ref().length,
-            None => 2 * self.arrived,
-        })
+        self.here.charge(reader + 2 * read)
     }
 }
 
@@ -455,6 +486,8 @@ struct Inflated {
     here: Here,
     /// The most it may inflate to.
     limit: usize,
+    /// Bytes of gzip read.
+    packed: usize,
     length: usize,
     parts: Vec<Vec<u8>>,
     /// Why it stopped, where the gzip isn't at fault.
@@ -466,10 +499,17 @@ impl Inflated {
         Self {
             here,
             limit,
+            packed: 0,
             length: 0,
             parts: Vec::new(),
             refused: None,
         }
+    }
+
+    /// The most the decoder holds besides what it handed on.
+    fn reader(&self) -> usize {
+        // A buffer that doubles as it fills has room for twice what is in it.
+        DECODER + 2 * self.packed.min(HEADER)
     }
 
     fn add(&mut self, mut data: &[u8]) -> Result<()> {
@@ -480,7 +520,7 @@ impl Inflated {
                 self.limit
             )));
         }
-        self.here.grow(length, DECODER)?;
+        self.here.grow(length, self.reader())?;
         while !data.is_empty() {
             let last = self.parts.pop_if(|part| part.len() < part.capacity());
             let size = self.length.clamp(*PART.start(), *PART.end());
@@ -590,6 +630,11 @@ where
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e.into()))),
                 Poll::Ready(Some(Ok(frame))) => frame,
                 Poll::Ready(None) => {
+                    if this.part_way() {
+                        let listener = &this.here.listener;
+                        listener.metrics.inc_parse_failure(listener.transport);
+                        break Error::Validation("the message ends part way through".into());
+                    }
                     this.ended = true;
                     let whole = (!this.whole.is_empty()).then(|| this.take_whole());
                     return Poll::Ready(whole.map(|whole| Ok(Frame::data(whole))));
@@ -620,7 +665,7 @@ where
 
     fn is_end_stream(&self) -> bool {
         let nothing_held = self.next.is_empty() && self.whole.is_empty();
-        nothing_held && (self.ended || self.body.is_end_stream())
+        nothing_held && (self.ended || (self.body.is_end_stream() && !self.part_way()))
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -907,19 +952,21 @@ mod tests {
         call.body(Frames(frames)).unwrap()
     }
 
-    /// Every byte `layer` hands on of `request`, or the status it ends with, and
-    /// the most reserved on the way.
+    /// Every byte `layer` hands on of `request`, or the status it ends with, the
+    /// most reserved on the way, and what a message it stopped at had inflated to.
     async fn handed_on(
         pipeline: &Arc<PipelineState>,
         layer: &ReserveLayer,
         request: Request<Frames>,
-    ) -> (std::result::Result<Vec<u8>, Status>, usize) {
-        let most = std::cell::Cell::new(0);
+    ) -> (std::result::Result<Vec<u8>, Status>, usize, usize) {
+        let (most, stopped) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
         let mut service = layer.layer(tower::service_fn(|request: Request<_>| async {
             let mut body: ChargedBody<Frames> = request.into_body();
             let mut read = Vec::new();
             while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
                 most.set(most.get().max(pipeline.memory_guard().reserved_bytes()));
+                let inflating = body.inflating.as_ref();
+                stopped.set(inflating.map_or(0, |decoder| decoder.get_ref().length));
                 read.extend(frame?.into_data().unwrap());
             }
             assert!(body.is_end_stream());
@@ -927,11 +974,11 @@ mod tests {
         }));
         let read = service.call(request).await;
         let read = read.map_err(|e| *e.downcast::<Status>().unwrap());
-        (read, usize::try_from(most.get()).unwrap())
+        (read, usize::try_from(most.get()).unwrap(), stopped.get())
     }
 
     /// A gzipped message is handed on plain however it is cut up, charged for
-    /// what it inflates to and no more than a step past it.
+    /// itself and for tonic's copy of it.
     #[tokio::test]
     async fn a_compressed_message_is_charged_as_it_inflates() {
         let pipeline = Arc::new(pipeline(64 << 20, 0).await);
@@ -949,7 +996,7 @@ mod tests {
             ("packed loosely", mixed, vec![700, 16 * KB, 100 * KB]),
         ] {
             let call = gzip_call(gzipped(&plain), &cuts);
-            let (read, reserved) = handed_on(&pipeline, &layer, call).await;
+            let (read, reserved, _) = handed_on(&pipeline, &layer, call).await;
             let mut want = message(0, plain.len());
             want[PREFIX..].copy_from_slice(&plain);
             assert!(read.unwrap() == want, "{name}: not the plain message");
@@ -957,9 +1004,7 @@ mod tests {
                 assert_eq!(reserved, 0, "{name}");
                 continue;
             }
-            let step = plain.len() / 8 + SMALL + DECODER + WAITING;
-            let bounds = plain.len()..=plain.len() + step;
-            assert!(bounds.contains(&reserved), "{name}: {reserved} reserved");
+            assert_eq!(reserved, WAITING + 2 * plain.len(), "{name}");
         }
         assert_eq!(pipeline.memory_guard().reserved_bytes(), 0);
     }
@@ -973,7 +1018,7 @@ mod tests {
         let mut other = pipeline.reserve(512 * KB).unwrap();
         other.keep(512 * KB);
         let call = gzip_call(gzipped(&vec![b'x'; 100 * KB]), &[]);
-        let (read, _) = handed_on(&pipeline, &layer, call).await;
+        let (read, ..) = handed_on(&pipeline, &layer, call).await;
         assert_eq!(read.unwrap().len(), PREFIX + 100 * KB);
         drop(other);
     }
@@ -993,20 +1038,30 @@ mod tests {
         let totals = crate::metrics::testing::CounterTotals::default();
         let _recorder = metrics::set_default_local_recorder(&totals);
         let mut unreadable = 0;
+        let early = whole[..whole.len() - 1].to_vec();
         let large = gzipped(&vec![b'x'; 2 * MB]);
         let mut other = pipeline.reserve(512 * KB).unwrap();
         other.keep(512 * KB);
         for (name, wire, limit, code, failed) in [
             ("not gzip", message(1, 100), MB, Code::InvalidArgument, 1),
             ("cut short", cut_short, MB, Code::InvalidArgument, 1),
+            ("ends early", early, MB, Code::InvalidArgument, 1),
+            (
+                "ends in its prefix",
+                vec![1, 0],
+                MB,
+                Code::InvalidArgument,
+                1,
+            ),
             ("past the limit", whole, 999, Code::ResourceExhausted, 0),
             ("past the room left", large, 4 * MB, Code::Unavailable, 0),
         ] {
             let metrics = Arc::new(Metrics::default());
             let layer =
                 ReserveLayer::grpc(Arc::clone(&pipeline), Arc::clone(&metrics), "grpc", limit);
-            let (read, _) = handed_on(&pipeline, &layer, gzip_call(wire, &[])).await;
+            let (read, _, inflated) = handed_on(&pipeline, &layer, gzip_call(wire, &[])).await;
             assert_eq!(read.unwrap_err().code(), code, "{name}");
+            assert!(inflated < 512 * KB, "{name}: {inflated} inflated");
             let counted = (metrics.get_requests_total(), metrics.get_requests_error());
             assert_eq!(counted, (1, 1), "{name}");
             unreadable += failed;
@@ -1029,21 +1084,59 @@ mod tests {
             (gzip_call(message(0, 100), &[3]), message(0, 100)),
             (unnamed, packed),
         ] {
-            let (read, _) = handed_on(&pipeline, &layer, call).await;
+            let (read, ..) = handed_on(&pipeline, &layer, call).await;
             assert_eq!(read.unwrap(), want);
         }
     }
 
-    /// A gzipped message still on its way is charged for its decoder.
+    /// A gzipped message still on its way is charged for its decoder, whether or
+    /// not its call was waited for before.
     #[tokio::test]
     async fn a_compressed_message_waited_for_is_charged_for_its_decoder() {
         let pipeline = Arc::new(pipeline(MB as u64, 0).await);
         let layer = grpc(&pipeline, MB);
-        let mut call = gzip_call(gzipped(&[b'x'; 1000]), &[PREFIX + 12]);
-        call.body_mut().0.insert(1, None);
-        let (reserved, refused) = reserved_as_read(&pipeline, &layer, call).await;
-        assert!(refused.is_none(), "{refused:?}");
-        assert_eq!(reserved[0], (WAITING + DECODER) as u64);
+        for waits in [vec![1], vec![0, 2]] {
+            let mut call = gzip_call(gzipped(&[b'x'; 1000]), &[PREFIX + 12]);
+            for &at in &waits {
+                call.body_mut().0.insert(at, None);
+            }
+            let (reserved, refused) = reserved_as_read(&pipeline, &layer, call).await;
+            assert!(refused.is_none(), "{refused:?}");
+            let want = (WAITING + DECODER + 2 * 12) as u64;
+            assert_eq!(reserved[waits.len() - 1], want, "{waits:?}");
+        }
+    }
+
+    /// A decoder is charged for the gzip it may hold, up to the most it keeps.
+    #[tokio::test]
+    async fn a_decoder_is_charged_for_the_gzip_it_may_hold() {
+        let pipeline = Arc::new(pipeline(MB as u64, 0).await);
+        let mut inflated = Inflated::new(Here::new(&grpc(&pipeline, MB).0), MB);
+        for (packed, more) in [(0, 0), (100, 200), (MB, 2 * HEADER)] {
+            inflated.packed = packed;
+            assert_eq!(inflated.reader(), DECODER + more);
+        }
+    }
+
+    /// A gzipped message that says it is over the limit goes no further than its
+    /// prefix, which tonic refuses.
+    #[tokio::test]
+    async fn a_compressed_message_declared_over_the_limit_is_not_inflated() {
+        let pipeline = Arc::new(pipeline(MB as u64, 0).await);
+        let layer = grpc(&pipeline, 100);
+        let wire = message(1, 101);
+        for cuts in [vec![], vec![2]] {
+            let mut service = layer.layer(tower::service_fn(|request: Request<_>| async {
+                let mut body: ChargedBody<Frames> = request.into_body();
+                let first = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+                let first = first.unwrap().map(|frame| frame.into_data().unwrap());
+                Ok::<_, BoxError>((first?, body.inflating.is_none()))
+            }));
+            let call = gzip_call(wire.clone(), &cuts);
+            let (handed_on, untouched) = service.call(call).await.unwrap();
+            assert_eq!(handed_on, wire[..PREFIX], "{cuts:?}");
+            assert!(untouched, "{cuts:?}");
+        }
     }
 
     /// Requests on every HTTP listener's own limits, beside one that holds half

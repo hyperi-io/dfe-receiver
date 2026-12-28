@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use scalo::tiered_sink::{CircuitBreaker, CircuitState};
 use tracing::{debug, warn};
 
-use crate::buffer::{Disposal, Rejects};
+use crate::buffer::{Disposal, Keep, Rejects};
 use crate::config::{BufferConfig, QueueBound};
 use crate::error::{Error, Result};
 use crate::sink::{Sent, Sink};
@@ -266,7 +266,7 @@ impl<S: Sink + Send + Sync + 'static> InMemoryBuffer<S> {
                         Err(Error::Rejected(reason)) => {
                             match self
                                 .rejects
-                                .dispose(&msg.topic, &msg.payload, &reason)
+                                .dispose(&msg.topic, &msg.payload, &reason, Keep::Start)
                                 .await
                             {
                                 Disposal::DeadLettered | Disposal::Dropped => rejected += 1,
@@ -397,10 +397,10 @@ impl InMemoryBufferStats {
 impl<S: Sink + Send + Sync + 'static> Sink for InMemoryBuffer<S> {
     /// Send a message, queuing on failure.
     async fn send(&self, topic: &str, payload: Bytes) -> Result<()> {
-        self.offer(topic, payload).await.map(drop)
+        self.offer(topic, payload, Keep::Start).await.map(drop)
     }
 
-    async fn offer(&self, topic: &str, payload: Bytes) -> Result<Sent> {
+    async fn offer(&self, topic: &str, payload: Bytes, keep: Keep) -> Result<Sent> {
         // Fast path: if circuit is open, queue immediately
         if !self.should_use_hot_path().await {
             return self
@@ -417,7 +417,7 @@ impl<S: Sink + Send + Sync + 'static> Sink for InMemoryBuffer<S> {
             // Queued, a record refused for good would hold up every record behind it.
             Err(Error::Rejected(reason)) => self
                 .rejects
-                .dispose(topic, &payload, &reason)
+                .dispose(topic, &payload, &reason, keep)
                 .await
                 .answer(reason),
             Err(e) => {
@@ -444,7 +444,7 @@ impl<S: Sink + Send + Sync + 'static> Sink for InMemoryBuffer<S> {
             // own answer and the rest still go.
             Err(Error::Rejected(_)) => {
                 for payload in payloads {
-                    match self.offer(topic, payload.clone()).await {
+                    match self.offer(topic, payload.clone(), Keep::Start).await {
                         // `Rejects` has settled and counted it.
                         Ok(_) | Err(Error::Rejected(_)) => {}
                         Err(e) => return Err(e),

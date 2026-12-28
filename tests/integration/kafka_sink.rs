@@ -744,8 +744,6 @@ async fn only_the_record_over_the_broker_limit_is_refused() {
     while let Some(payload) = kafka_consume_next(&consumer, Duration::from_secs(10)).await {
         delivered.push(String::from_utf8(payload).expect("UTF-8 record"));
     }
-    delivered.sort();
-    delivered.dedup();
     assert_eq!(delivered.len(), 2, "{delivered:?}");
     assert!(
         delivered.iter().all(|r| r.contains(r#""n":"#)),

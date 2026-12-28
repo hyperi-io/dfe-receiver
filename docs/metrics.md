@@ -21,9 +21,10 @@ The receiver serves Prometheus metrics on its metrics listener (`metrics.address
 | `receiver_validation_failures_total` | Counter | `reason` | Records refused by validation: `invalid_json`, `missing_field`, `nesting_too_deep`, `not_an_object` |
 | `receiver_auth_failures_total` | Counter | `reason` | Refused credentials |
 | `receiver_request_timeouts_total`, `receiver_body_size_rejected_total` | Counter | `transport` | 408s and 413s, the second with gRPC messages over their size limit and Fluent Forward messages over a size, entry or memory limit |
+| `backpressure_events_total` | Counter | | Requests and frames told to retry, and each try of a message that waits for room |
 | `receiver_rate_limited_total` | Counter | `transport` | 429s from `server.rate_limit` |
 | `receiver_ip_filter_rejected_total` | Counter | `transport` | Connections and datagrams the IP filter refused |
-| `receiver_unsupported_encoding_total` | Counter | `transport` | 415s for a `Content-Encoding` or media type the receiver does not read |
+| `receiver_unsupported_encoding_total` | Counter | `transport` | 415s for a `Content-Encoding` or media type the receiver does not read, and gRPC calls in an encoding other than gzip |
 | `receiver_tls_handshake_failures_total` | Counter | | Handshakes that failed or timed out |
 | `receiver_header_replaced_total` | Counter | `path` | Records whose `_timestamp_received`, `_source` or `_org_id` a sender wrote and the receiver replaced: `swap` where only the time was swapped in place, `parse` where the record was read for every key first |
 | `receiver_records_dropped_total` | Counter | `transport`, `reason` | Records dropped with no way to tell the sender: `unavailable` (the pipeline couldn't take a UDP record, or a GELF or Fluent Forward message had no room in memory), `rejected` (it can never be taken, or read), `shutdown`, `oversize`, `kernel`, `incomplete` (part of a frame in hand when a syslog TCP, GELF or Fluent Forward connection ended), `queue_full` (a syslog UDP read that didn't fit in `syslog.udp_queue_size`) |
@@ -33,7 +34,7 @@ The receiver serves Prometheus metrics on its metrics listener (`metrics.address
 | `usage_ingested_bytes_total` | Counter | `org_id` | Payload bytes accepted, by the org each record was stamped with |
 | `rules_hits_total`, `rules_clamped_total` | Counter | `rule_set`, `rule` | Rows that set a target, and clamped values the binding's default replaced |
 | `receiver_source_org_id_stripped_total` | Counter | | Records with a sender-supplied `_org_id` removed under `routing.source_org_id: disallow` (the default) |
-| `receiver_original_stripped_total` | Counter | | Records with the `event.original` and `log.original` copy of the raw line removed because `message` has it. A record tagged `preserve_original_event`, or with no `message`, keeps it |
+| `receiver_original_stripped_total` | Counter | | Records with the `event.original` and `log.original` copy of the raw line removed because `message` holds the same text. One that says anything else stays, and so does one in a record tagged `preserve_original_event` |
 
 ## Kafka
 

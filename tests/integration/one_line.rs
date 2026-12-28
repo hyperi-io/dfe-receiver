@@ -11,7 +11,6 @@
 //! intake is held to it in `protocol_kafka_roundtrip.rs`, because its records
 //! go to a Kafka topic alone.
 
-#![cfg(feature = "otlp")]
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::expect_used)]
 #![allow(clippy::large_futures)]
@@ -28,11 +27,14 @@ use dfe_receiver::server::gelf::GelfHandler;
 use dfe_receiver::server::grpc::GrpcVectorHandler;
 use dfe_receiver::server::http::HttpHandler;
 use dfe_receiver::server::lumberjack::LumberjackHandler;
+#[cfg(feature = "otlp")]
 use dfe_receiver::server::otlp::{OtlpHandler, pb};
 use dfe_receiver::server::splunk_hec::SplunkHecHandler;
 use dfe_receiver::server::syslog::SyslogHandler;
 use dfe_receiver::server::traits::{BoundAddr, ProtocolHandler};
+#[cfg(feature = "otlp")]
 use prost::Message;
+use scalo::transport::grpc::GrpcTransport;
 use scalo::transport::{TransportReceiver, VectorCompatClient};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -49,10 +51,13 @@ fn config(loader: String) -> Config {
     config.server.auth.mode = AuthMode::None;
     config.grpc.enabled = true;
     config.grpc.bind_address = ANY.into();
-    config.otlp.enabled = true;
-    config.otlp.grpc_bind_address = ANY.into();
-    config.otlp.http_bind_address = ANY.into();
-    config.otlp.auth.mode = AuthMode::None;
+    #[cfg(feature = "otlp")]
+    {
+        config.otlp.enabled = true;
+        config.otlp.grpc_bind_address = ANY.into();
+        config.otlp.http_bind_address = ANY.into();
+        config.otlp.auth.mode = AuthMode::None;
+    }
     config.splunk_hec.enabled = true;
     config.splunk_hec.bind_address = ANY.into();
     config.splunk_hec.auth.mode = AuthMode::None;
@@ -117,6 +122,7 @@ fn fluent(text: &str) -> Vec<u8> {
     frame
 }
 
+#[cfg(feature = "otlp")]
 fn otlp(text: &str) -> Vec<u8> {
     use pb::common::v1::{AnyValue, any_value::Value::StringValue};
     use pb::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
@@ -167,10 +173,13 @@ async fn every_listener_hands_a_record_on_as_one_line() {
     let handler = SplunkHecHandler::new(config.splunk_hec.clone(), capture, state, counts);
     let bound = handler.bound_addr();
     let hec = serve(handler, &bound, &shutdown).await;
-    let (state, counts) = parts();
-    let handler = OtlpHandler::new(config.otlp.clone(), state, counts);
-    let bound = handler.http_bound_addr();
-    let otlp_http = serve(handler, &bound, &shutdown).await;
+    #[cfg(feature = "otlp")]
+    let otlp_http = {
+        let (state, counts) = parts();
+        let handler = OtlpHandler::new(config.otlp.clone(), state, counts);
+        let bound = handler.http_bound_addr();
+        serve(handler, &bound, &shutdown).await
+    };
     let (state, counts) = parts();
     let handler = GrpcVectorHandler::new(config.clone(), state, counts);
     let bound = handler.bound_addr();
@@ -234,7 +243,8 @@ async fn every_listener_hands_a_record_on_as_one_line() {
     for (addr, path, kind, body) in posts {
         post(addr, path, kind, body.into_bytes()).await;
     }
-    let raw = object("hec raw").replace(['\r', '\n'], " ");
+    // `/raw` splits on a line feed alone, so the other break is left in the line.
+    let raw = object("hec raw").replace('\n', "\r");
     post(
         hec,
         "/services/collector/raw",
@@ -267,8 +277,12 @@ async fn every_listener_hands_a_record_on_as_one_line() {
         connection.write_all(&frame).await.unwrap();
         connections.push(connection);
     }
-    let body = otlp(&lines("otlp"));
-    post(otlp_http, "/v1/logs", "application/x-protobuf", body).await;
+    #[cfg(feature = "otlp")]
+    {
+        let body = otlp(&lines("otlp"));
+        post(otlp_http, "/v1/logs", "application/x-protobuf", body).await;
+        wanted.push(lines("otlp").into());
+    }
     let body = format!("<feed>\n<entry>{}</entry>\n</feed>", lines("xml"));
     post(http, "/ingest", "application/xml", body.into_bytes()).await;
 
@@ -276,21 +290,63 @@ async fn every_listener_hands_a_record_on_as_one_line() {
     wanted.retain(|value| value["case"] != "hec raw");
     wanted.push(raw.into());
     wanted.push(pushed);
-    wanted.extend(["gelf", "fluent", "otlp", "xml"].map(|case| lines(case).into()));
+    wanted.extend(["gelf", "fluent", "xml"].map(|case| lines(case).into()));
 
-    let mut landed: Vec<Value> = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while landed.len() < wanted.len() && tokio::time::Instant::now() < deadline {
-        let batch = loader.recv(wanted.len()).await;
-        for record in batch.into_iter().flat_map(|batch| batch.records) {
-            let text = std::str::from_utf8(&record.payload).unwrap();
-            assert!(!text.contains(['\n', '\r']), "over several lines: {text}");
-            landed.push(serde_json::from_str(text).unwrap());
-        }
-    }
+    let landed = landed(&loader, wanted.len()).await;
     shutdown.cancel();
     for want in &wanted {
         let found = landed.iter().filter(|record| holds(record, want)).count();
         assert_eq!(found, 1, "{want} in {landed:?}");
     }
+    assert_eq!(landed.len(), wanted.len(), "{landed:?}");
+}
+
+/// The records `loader` receives, each on one line, until it has `wanted` of
+/// them and no more come.
+async fn landed(loader: &GrpcTransport, wanted: usize) -> Vec<Value> {
+    let mut landed: Vec<Value> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        let batch = loader.recv(wanted).await;
+        let before = landed.len();
+        for record in batch.into_iter().flat_map(|batch| batch.records) {
+            let text = std::str::from_utf8(&record.payload).unwrap();
+            assert!(!text.contains(['\n', '\r']), "over several lines: {text}");
+            landed.push(serde_json::from_str(text).unwrap());
+        }
+        if landed.len() >= wanted && landed.len() == before {
+            break;
+        }
+    }
+    landed
+}
+
+/// A record that fails validation goes to a destination where there is no
+/// dead-letter queue, changed as one that passes is.
+#[tokio::test]
+async fn a_record_with_no_dead_letter_queue_is_handed_on_as_one_line() {
+    let (endpoint, loader) = crate::common::grpc_destination().await;
+    let mut config = config(endpoint);
+    config.routing.dlq.enabled = false;
+    config.validation.required_fields = vec!["missing".into()];
+    let state = PipelineState::new(SharedConfig::new(config), CancellationToken::new()).await;
+    let handler = HttpHandler::new(ANY.into(), Arc::new(state.unwrap()), Arc::default());
+    let bound = handler.bound_addr();
+    let shutdown = CancellationToken::new();
+    let http = serve(handler, &bound, &shutdown).await;
+
+    let sent = json!({ "message": "m", "event": { "original": "m" }, "list": [1, 2] });
+    let answer = reqwest::Client::new()
+        .post(format!("http://{http}/ingest"))
+        .header("content-type", "application/json")
+        .body(serde_json::to_string_pretty(&sent).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert!(answer.status().is_success(), "{}", answer.status());
+    let landed = landed(&loader, 1).await;
+    shutdown.cancel();
+    assert_eq!(landed.len(), 1);
+    assert_eq!(landed[0]["list"], sent["list"]);
+    assert!(landed[0].get("event").is_none(), "{landed:?}");
 }

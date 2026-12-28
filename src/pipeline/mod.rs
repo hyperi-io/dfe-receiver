@@ -1656,7 +1656,8 @@ impl PipelineState {
             return Err(Error::Config("Kafka sink not configured".into()));
         };
         let Some(ticket) = dispatch.ticket else {
-            return kafka.at_enqueue().offer(topic, payload.clone()).await;
+            let bus = kafka.at_enqueue();
+            return bus.offer(topic, payload.clone(), dispatch.keep).await;
         };
         // Held, a record for a bus that is not delivering fails now, not at its report.
         if !kafka.primary.admits() {
@@ -1810,7 +1811,7 @@ impl PipelineState {
                 .map(|()| Sent::DeadLettered),
             None => self
                 .rejects
-                .dispose(topic, payload, reason)
+                .dispose(topic, payload, reason, dispatch.keep)
                 .await
                 .answer(reason.to_string()),
         }
@@ -1869,12 +1870,13 @@ impl PipelineState {
         } else {
             // With no DLQ configured the record follows the routing table, so a
             // brokerless deployment does not need a DLQ topic to reject a bad
-            // record. It lands like any other record, so its org is held too.
+            // record. It lands like any other record, so its org is held too, and
+            // it goes on as one line.
+            let payload = routing::one_line(routing::strip_original(payload.clone()));
             let routes = dispatch.routes;
-            let (payload, _) =
-                routes
-                    .router
-                    .assign_org(payload.clone(), ingest, &mut dispatch.tally)?;
+            let (payload, _) = routes
+                .router
+                .assign_org(payload, ingest, &mut dispatch.tally)?;
             match routes.router.route_dlq(reason) {
                 RouteResult::Dlq(topic) => self.send_to_kafka(&topic, &payload, dispatch).await,
                 RouteResult::Send {
@@ -2467,6 +2469,7 @@ fn dlq_backends(
     let mut dlq = config.routing.dlq.to_scalo_config();
     if config.kafka.brokers.is_empty() {
         dlq.kafka.enabled = false;
+        dlq.batch_size = 1;
         return Ok((dlq, None));
     }
     let mut kafka = config.kafka.to_scalo_kafka_config()?;
@@ -2474,8 +2477,12 @@ fn dlq_backends(
         && dlq.file.enabled
         && let Some(file) = dlq.file.write.max_bytes
     {
-        // What the broker never took goes to the file in one write.
+        // What the broker never took goes to the file in one write, so an
+        // override meant for the bus must not lift it.
         kafka.sizing.producer.buffer_memory_bytes = Some((file / 2).min(DLQ_QUEUE));
+        kafka
+            .librdkafka_overrides
+            .remove("queue.buffering.max.kbytes");
     }
     Ok((dlq, Some(kafka)))
 }
@@ -3558,7 +3565,7 @@ mod tests {
                 .unwrap();
         let rejects = Rejects::new(orchestrator.state().dlq.clone(), None);
         let record = Bytes::from_static(b"{}");
-        let dispose = || rejects.dispose("events", &record, "refused");
+        let dispose = || rejects.dispose("events", &record, "refused", Keep::Start);
 
         shutdown.cancel();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3699,6 +3706,7 @@ mod tests {
             !dlq_config.kafka.enabled,
             "the brokerless DLQ asked for a Kafka backend"
         );
+        assert_eq!(dlq_config.batch_size, 1, "the file takes a batch whole");
 
         let state = test_state_with(config).await;
         let outcome = state
@@ -3742,9 +3750,15 @@ mod tests {
             unroutable_bus(&mut config);
             config.routing.dlq.mode = mode.to_string();
             config.routing.dlq.file_max_bytes = file_max_bytes;
+            let (key, set) = ("queue.buffering.max.kbytes", "1048576");
+            let overrides = &mut config.kafka.librdkafka_overrides;
+            overrides.insert(key.into(), set.into());
             let (_, kafka) = dlq_backends(&config).unwrap();
-            let queue = kafka.unwrap().sizing.producer.buffer_memory_bytes;
+            let kafka = kafka.unwrap();
+            let queue = kafka.sizing.producer.buffer_memory_bytes;
             assert_eq!(queue, want, "{mode}, files of {file_max_bytes}");
+            let lifted = kafka.librdkafka_overrides.contains_key(key);
+            assert_eq!(lifted, want.is_none(), "{mode}, files of {file_max_bytes}");
         }
     }
 

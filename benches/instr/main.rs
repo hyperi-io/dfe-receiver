@@ -63,7 +63,10 @@ mod linux {
             ("W2", "w2_syslog", w2::arms()),
             ("W3", "w3_relayed", w3::arms()),
         ];
-        bench_harness::config(ALLOCATOR, MODULE, &workloads, Path::new(CHECKOUT))
+        let mut config = bench_harness::config(ALLOCATOR, MODULE, &workloads, Path::new(CHECKOUT));
+        // The harness fails a run with a thread no arm started, such as jemalloc's own.
+        config.env("_RJEM_MALLOC_CONF", "background_thread:false");
+        config
     }
 
     fn setup_w1(name: &str) -> Case {
@@ -85,6 +88,7 @@ mod linux {
     #[bench::depth_batch_b100("depth_batch_b100")]
     #[bench::validate_batch_b100("validate_batch_b100")]
     #[bench::route_batch_b100("route_batch_b100")]
+    #[bench::route_lines_batch_b100("route_lines_batch_b100")]
     #[bench::pipeline_batch_b100("pipeline_batch_b100")]
     fn w1_http(arm: Case) -> Done {
         black_box(run(arm))

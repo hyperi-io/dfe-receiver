@@ -360,7 +360,8 @@ fn capabilities() -> Vec<scalo::deployment::Capability> {
     ]
 }
 
-#[cfg(test)]
+// The contract describes the published build, which has `otlp`.
+#[cfg(all(test, feature = "otlp"))]
 mod tests {
     use super::*;
     use crate::config::Config;

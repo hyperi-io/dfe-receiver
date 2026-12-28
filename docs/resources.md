@@ -40,9 +40,9 @@ Charged is what the kernel counts against the pod's limit ([memory.max](https://
 
 ## What a connection takes
 
-The kernel charges the pod for bytes a connection has received and the receiver hasn't read. The memory guard can't reject those. So every TCP listener fixes each connection's receive buffer at 128 KiB, which the kernel counts as up to 256 KiB.
+The kernel charges the pod for bytes a connection has received and the receiver hasn't read. Those bytes are outside the memory guard, so every TCP listener fixes each connection's receive buffer at 128 KiB, which the kernel counts as up to 256 KiB.
 
-**The default connection cap can kill a small pod.** `server.connections.max_per_listener` is 10,000 whatever the memory limit, and the default pod has room above the guard for about 300 full buffers. More than that at once and the kernel kills it. Set the cap to fit the pod:
+**Set the connection cap to fit the pod.** `server.connections.max_per_listener` is 10,000 whatever the memory limit. These caps suit a pod with senders that can all be slow at once:
 
 | Pod limit | Spare (MiB) | Connections |
 |---|---:|---:|
@@ -53,7 +53,7 @@ The kernel charges the pod for bytes a connection has received and the receiver 
 
 Spare is the room above the guard, and the last column is how many full buffers fit in it. The cap is for each listener, so divide that by the TCP listeners enabled. A pod that needs more senders needs a higher memory limit, or a load balancer in front that holds the connections.
 
-An open HTTP connection takes about 18 KiB more, so 5,000 of them take 90 MiB. The guard sees that memory but can't reject it. A request waiting for its body takes about 8 KiB and reserves 16 KiB.
+An open HTTP connection takes about 18 KiB more, so 5,000 of them take 90 MiB. The guard counts that memory. A request waiting for its body takes about 8 KiB and reserves 16 KiB.
 
 ## How fast one connection goes
 

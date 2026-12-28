@@ -10,18 +10,19 @@
 //!
 //! With ECS compatibility on, which is Logstash 8's default, a Beats input or
 //! plain codec stores the raw line in `[event][original]` as well as in
-//! `message`. Left in, every row carries the line twice. The copy goes when the
-//! record keeps its `message` and the sender did not ask to keep it with the
-//! `preserve_original_event` tag. A record with no `message` keeps it, as the
+//! `message`. Left in, every row carries the line twice. The copy goes when
+//! `message` holds the same text and the sender did not ask to keep it with the
+//! `preserve_original_event` tag. One that says anything else is kept, as the
 //! only copy. Raw capture never reaches here: it writes `_raw` on the syslog,
 //! HEC `/raw` and flow records the receiver builds, none of which carry these
 //! keys.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use bytes::Bytes;
 use memchr::memmem::Finder;
-use scalo::grippo::json::{Edit, KeyError, KeyIndex, Kind, Members, Park, Text};
+use scalo::grippo::json::{Edit, KeyError, KeyIndex, Kind, Members, Park, Raw, Text};
 
 use super::header::written;
 
@@ -54,22 +55,30 @@ fn preserves(record: &Members<'_, '_>) -> bool {
     })
 }
 
-/// Whether the record keeps text in `message`, so the copy is a second one.
-fn has_message(record: &Members<'_, '_>) -> bool {
-    record
-        .last("message")
-        .and_then(|message| message.value())
-        .is_some_and(|message| message.kind() == Kind::Str && message.text() != r#""""#)
+/// The text the record keeps in `message`, `None` where that is empty.
+fn message<'a>(record: &Members<'_, 'a>) -> Option<Cow<'a, str>> {
+    let message = record.last("message")?.value()?.to_str()?;
+    (!message.is_empty()).then_some(message)
+}
+
+/// Whether `value` says no more than `message`. Logstash sends the copy as a
+/// string or, from some pipelines, an array of them.
+fn is_copy(value: Raw<'_>, message: &str) -> bool {
+    if let Some(copy) = value.to_str() {
+        return copy == message;
+    }
+    value.kind() == Kind::List
+        && sonic_rs::from_str::<Vec<Cow<'_, str>>>(value.text())
+            .is_ok_and(|copies| copies.iter().all(|copy| copy == message))
 }
 
 /// The object `parent` without its `original`: `None` where it holds no copy
-/// to drop, and an empty string where that leaves it empty.
-fn without_original(parent: &str) -> Result<Option<String>, KeyError> {
+/// of `message` to drop, and an empty string where that leaves it empty.
+fn without_original(parent: &str, message: &str) -> Result<Option<String>, KeyError> {
     let mut index = KeyIndex::new();
     let mut fields = index.read(parent.as_bytes())?;
-    // Logstash sends the copy as a string or, from some pipelines, an
-    // array of them. Only an object is a field of the sender's own.
-    if fields.last(KEY).is_none_or(|copy| copy.kind() == Kind::Map) {
+    let original = fields.last(KEY).and_then(|copy| copy.value());
+    if !original.is_some_and(|copy| is_copy(copy, message)) {
         return Ok(None);
     }
     if fields.count(KEY) == fields.len() {
@@ -83,9 +92,9 @@ fn without_original(parent: &str) -> Result<Option<String>, KeyError> {
 fn without_copies(payload: &[u8]) -> Result<Option<Vec<u8>>, KeyError> {
     let mut index = KeyIndex::new();
     let mut record = index.read(payload)?;
-    if !has_message(&record) || preserves(&record) {
+    let Some(message) = message(&record).filter(|_| !preserves(&record)) else {
         return Ok(None);
-    }
+    };
     record.check()?;
     let mut parents = Vec::new();
     for parent in PARENTS {
@@ -96,7 +105,7 @@ fn without_copies(payload: &[u8]) -> Result<Option<Vec<u8>>, KeyError> {
         else {
             continue;
         };
-        if let Some(fields) = without_original(value.text())? {
+        if let Some(fields) = without_original(value.text(), &message)? {
             parents.push((parent, fields));
         }
     }
@@ -111,8 +120,8 @@ fn without_copies(payload: &[u8]) -> Result<Option<Vec<u8>>, KeyError> {
     written(&mut record, &edits)
 }
 
-/// Remove `event.original` and `log.original` from a record that also carries
-/// its `message` and no `preserve_original_event` tag.
+/// Remove an `event.original` and `log.original` that repeat the record's
+/// `message`, unless it has the `preserve_original_event` tag.
 ///
 /// A parent object left empty goes too. A record that holds neither key, the
 /// common case, is returned untouched after one pass over its bytes, and so is
@@ -215,10 +224,28 @@ mod tests {
                 1,
             ),
             (
-                "a scalar copy goes",
-                r#"{"message":"a","log":{"original":7}}"#,
-                r#"{"message":"a"}"#,
+                "a copy with its escapes spelled another way goes",
+                r#"{"message":"a\u0062","log":{"original":"ab"}}"#,
+                r#"{"message":"ab"}"#,
                 1,
+            ),
+            (
+                "a number is no copy",
+                r#"{"message":"7","log":{"original":7}}"#,
+                r#"{"message":"7","log":{"original":7}}"#,
+                0,
+            ),
+            (
+                "an original that says something else is kept",
+                r#"{"message":"a","event":{"original":"b"},"log":{"original":"a"}}"#,
+                r#"{"message":"a","event":{"original":"b"}}"#,
+                1,
+            ),
+            (
+                "an array with another line in it is kept",
+                r#"{"message":"a","event":{"original":["a","b"]}}"#,
+                r#"{"message":"a","event":{"original":["a","b"]}}"#,
+                0,
             ),
             (
                 "an original that is an object belongs to the sender",
@@ -259,20 +286,20 @@ mod tests {
     fn dropping_the_copy_leaves_every_other_member_as_written() {
         for (record, want) in [
             (
-                r#"{"message":"m","n":18446744073709551616123,"event":{"original":"o","k":1.50}}"#,
+                r#"{"message":"m","n":18446744073709551616123,"event":{"original":"m","k":1.50}}"#,
                 r#"{"message":"m","n":18446744073709551616123,"event":{"k":1.50}}"#,
             ),
             (
-                r#"{"mess\u0061ge":"m","log":{"original":"o"}}"#,
+                r#"{"mess\u0061ge":"m","log":{"original":"m"}}"#,
                 r#"{"mess\u0061ge":"m"}"#,
             ),
             (
-                r#"{"message":"m","event":{"original":"a"},"event":{"original":"b","k":1}}"#,
+                r#"{"message":"m","event":{"original":"m"},"event":{"original":"m","k":1}}"#,
                 r#"{"message":"m","event":{"k":1}}"#,
             ),
             (
-                r#"{"message":"m","x":{"event":{"original":"o"}}}"#,
-                r#"{"message":"m","x":{"event":{"original":"o"}}}"#,
+                r#"{"message":"m","x":{"event":{"original":"m"}}}"#,
+                r#"{"message":"m","x":{"event":{"original":"m"}}}"#,
             ),
         ] {
             let out = strip_original(Bytes::from(record));

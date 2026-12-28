@@ -29,6 +29,7 @@ pub mod grpc;
 mod hold;
 pub mod http;
 pub mod ip_filter;
+mod json;
 pub mod kernel_drops;
 mod listen;
 pub mod lumberjack;

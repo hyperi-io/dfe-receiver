@@ -187,7 +187,9 @@ async fn read_declared<R: AsyncRead + Unpin>(
 /// [`read_declared`] from a decompressed block, for a caller that has room for
 /// all of `len`.
 fn read_declared_sync<R: std::io::Read>(reader: &mut R, len: u32) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(len as usize);
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len as usize)
+        .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
     std::io::Read::read_to_end(&mut std::io::Read::take(reader, u64::from(len)), &mut buf)?;
     whole(buf, len)
 }

@@ -24,6 +24,7 @@ use bytes::Bytes;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+use crate::buffer::Keep;
 use crate::error::{Error, RETRY_AFTER_SECS, Result};
 
 /// What a sink did with a record it answered without an error.
@@ -41,13 +42,14 @@ pub trait Sink: Send + Sync {
     /// Send a message to the sink.
     async fn send(&self, topic: &str, payload: Bytes) -> Result<()>;
 
-    /// [`send`](Self::send), saying whether the record was taken or
-    /// dead-lettered. The default never dead-letters.
+    /// [`send`](Self::send) for a sender not yet answered, saying whether the
+    /// record was taken, or dead-lettered as `_keep` asks. The default never
+    /// dead-letters.
     ///
     /// # Errors
     ///
     /// As [`send`](Self::send).
-    async fn offer(&self, topic: &str, payload: Bytes) -> Result<Sent> {
+    async fn offer(&self, topic: &str, payload: Bytes, _keep: Keep) -> Result<Sent> {
         self.send(topic, payload).await.map(|()| Sent::Taken)
     }
 

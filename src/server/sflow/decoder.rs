@@ -112,7 +112,7 @@ impl FlowDecoder for SflowDecoder {
                 "wrong protocol kind for SflowDecoder: {kind:?}"
             )));
         }
-        // nom's error has the rest of the datagram in it, so only its kind is written.
+        // The error's kind is all an operator needs.
         let (_, dg) = parser::parse_datagram(data)
             .map_err(|e| SflowError::Parse(format!("nom: {:?}", e.map(|e| e.code))))?;
 

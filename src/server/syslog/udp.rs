@@ -255,6 +255,8 @@ impl UdpListener {
                 debug!(peer = %peer, error = %e, "Syslog UDP parse error");
                 self.metrics.inc_parse_failure(TRANSPORT);
                 self.metrics.inc_requests_error(TRANSPORT);
+                self.metrics
+                    .add_records_dropped(TRANSPORT, DropReason::Rejected, 1);
                 None
             }
         }

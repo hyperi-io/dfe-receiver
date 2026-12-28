@@ -14,7 +14,7 @@ pub mod adapter;
 pub mod rejects;
 pub mod tiered;
 
-pub use rejects::{Disposal, Rejects};
+pub use rejects::{Disposal, Keep, Rejects};
 pub use scalo::tiered_sink::CircuitState;
 pub use tiered::{InMemoryBuffer, InMemoryBufferStats};
 
@@ -42,12 +42,12 @@ pub enum SinkBackend<S: ReceiverSink + 'static> {
 #[async_trait]
 impl<S: ReceiverSink + 'static> ReceiverSink for SinkBackend<S> {
     async fn send(&self, topic: &str, payload: Bytes) -> crate::error::Result<()> {
-        self.offer(topic, payload).await.map(drop)
+        self.offer(topic, payload, Keep::Start).await.map(drop)
     }
 
-    async fn offer(&self, topic: &str, payload: Bytes) -> crate::error::Result<Sent> {
+    async fn offer(&self, topic: &str, payload: Bytes, keep: Keep) -> crate::error::Result<Sent> {
         match self {
-            SinkBackend::InMemory(buf) => buf.offer(topic, payload).await,
+            SinkBackend::InMemory(buf) => buf.offer(topic, payload, keep).await,
             SinkBackend::Tiered(tiered) => {
                 // Record-native spill: carry the topic as the routing key so the
                 // TieredSink spills the whole Record (key + payload) and replays
@@ -63,7 +63,8 @@ impl<S: ReceiverSink + 'static> ReceiverSink for SinkBackend<S> {
                     },
                 };
                 // Every sender of this path is answered once its record is queued.
-                let (sent, refused) = adapter::answered_at_enqueue(tiered.send(&record)).await;
+                let (sent, refused) =
+                    adapter::answered_at_enqueue(keep, tiered.send(&record)).await;
                 if let Err(e) = sent {
                     // A record too big for an empty spool says nothing about room.
                     if matches!(e, TieredSinkError::SpoolFull(_)) && tiered.spool_len().await > 0 {
@@ -268,7 +269,7 @@ mod tests {
             .expect("tiered sink");
             let backend = SinkBackend::Tiered(Box::new(tiered));
 
-            let offered = backend.offer("events", record.clone()).await;
+            let offered = backend.offer("events", record.clone(), Keep::Start).await;
 
             if dead_lettered {
                 assert!(matches!(offered, Ok(Sent::DeadLettered)), "{offered:?}");
@@ -279,6 +280,43 @@ mod tests {
                 .send_batch("events", &[record.clone(), record.clone()])
                 .await
                 .expect("a refused record does not fail the batch");
+            if let SinkBackend::Tiered(tiered) = backend {
+                (*tiered).shutdown().await;
+            }
+        }
+    }
+
+    /// A record its sender still holds is refused where the DLQ can't keep all of
+    /// it, by either backend, and cut where nobody else has it.
+    #[tokio::test]
+    async fn a_record_the_dlq_would_cut_is_refused_to_a_waiting_sender() {
+        let dir = tempfile::tempdir().expect("dirs");
+        let config = crate::config::DlqConfig {
+            mode: "file_only".into(),
+            file_path: dir.path().join("dlq").display().to_string(),
+            file_max_bytes: 4 << 20,
+            kafka_enabled: false,
+            ..crate::config::DlqConfig::default()
+        }
+        .to_scalo_config();
+        let record = Bytes::from(vec![b'x'; config.max_payload_bytes.unwrap() + 1]);
+        let dlq = scalo::dlq::Dlq::spawn(&config, "receiver", None, CancellationToken::new());
+        let rejects = Rejects::new(Some(Arc::new(dlq.unwrap())), None);
+        let buffer = crate::config::BufferConfig::default();
+        let memory = InMemoryBuffer::new(Arc::new(Refuses), &buffer).with_rejects(rejects.clone());
+        let tiered = scalo::tiered_sink::TieredSink::new(
+            adapter::ScaloSinkAdapter::new(Arc::new(Refuses), rejects),
+            scalo::tiered_sink::TieredSinkConfig::new(dir.path().join("spool")),
+        );
+        let tiered = tiered.await.expect("tiered sink");
+        for (name, backend) in [
+            ("in memory", SinkBackend::InMemory(Box::new(memory))),
+            ("spooling", SinkBackend::Tiered(Box::new(tiered))),
+        ] {
+            for (keep, taken) in [(Keep::Whole, false), (Keep::Start, true)] {
+                let offered = backend.offer("events", record.clone(), keep).await;
+                assert_eq!(offered.is_ok(), taken, "{name}, {keep:?}: {offered:?}");
+            }
             if let SinkBackend::Tiered(tiered) = backend {
                 (*tiered).shutdown().await;
             }

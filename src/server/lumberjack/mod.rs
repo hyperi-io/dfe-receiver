@@ -153,7 +153,8 @@ impl Intake<'_> {
         frame: usize,
         writer: &mut W,
     ) -> bool {
-        // The send's own reservation counts the events' bytes.
+        // The send's own reservation counts the events' bytes, and is made
+        // before anything here waits.
         held.keep(frame + window.places());
         let open = self.offer(window, writer).await;
         held.keep(frame);
@@ -865,15 +866,21 @@ mod tests {
     }
 
     /// The events in a compressed frame are taken where each has room, and one
-    /// with none closes the connection with no ACK.
-    #[tokio::test]
-    async fn an_event_in_a_compressed_frame_is_held_to_the_room_there_is() {
+    /// with none closes the connection with no ACK, before it is decompressed.
+    #[test]
+    fn an_event_in_a_compressed_frame_is_held_to_the_room_there_is() {
         const EVENT: usize = 3 << 20;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         for (limit, acked) in [
             (48_u64 << 20, encode_ack(2).to_vec()),
             (2 << 20, Vec::new()),
         ] {
-            let pipeline = crate::pipeline::reserve::tests::pipeline(limit, 0).await;
+            let _entered = runtime.enter();
+            let state = crate::pipeline::reserve::tests::pipeline(limit, 0);
+            let pipeline = runtime.block_on(state);
             let guard = Arc::clone(pipeline.memory_guard());
             let _other = pipeline.reserve(1 << 20).unwrap();
             let intake = Intake {
@@ -887,17 +894,22 @@ mod tests {
             let events = [data_frame(1, EVENT), data_frame(2, EVENT)].concat();
             let sent = [window, compressed_frame(&events)].concat();
             let (mut client, server) = tokio::io::duplex(1 << 20);
-            client.write_all(&sent).await.unwrap();
-            client.shutdown().await.unwrap();
+            runtime.block_on(async {
+                client.write_all(&sent).await.unwrap();
+                client.shutdown().await.unwrap();
+            });
             let clocked = Clocked::new(
                 BufReader::new(server),
                 Duration::from_secs(30),
                 Arc::default(),
                 TRANSPORT,
             );
-            handle_connection(clocked, intake, CancellationToken::new()).await;
+            let connection = handle_connection(clocked, intake, CancellationToken::new());
+            let took = allocation_counter::measure(|| runtime.block_on(connection));
+            let decompressed = took.bytes_max > EVENT as u64;
+            assert_eq!(decompressed, !acked.is_empty(), "{limit}");
             let mut acks = Vec::new();
-            client.read_to_end(&mut acks).await.unwrap();
+            runtime.block_on(client.read_to_end(&mut acks)).unwrap();
             assert_eq!(acks, acked, "{limit}");
             assert_eq!(guard.reserved_bytes(), 1 << 20, "{limit}");
         }

@@ -472,15 +472,21 @@ impl Metrics {
     /// [`inc_parse_failure`](Self::inc_parse_failure) for `count` records of one
     /// message.
     pub fn add_parse_failures(&self, transport: &'static str, count: u64) {
+        if count == 0 {
+            return;
+        }
         metrics::counter!(
             "receiver_parse_failures_total",
             "transport" => transport
         )
         .increment(count);
-        if let Some(ref dfe) = self.dfe {
-            for _ in 0..count {
-                dfe.validation_failure(RlValidationReason::EncodingError);
-            }
+        if self.dfe.is_some() {
+            // scalo's own call adds one at a time, and a message can hold a million.
+            metrics::counter!(
+                "validation_failures_total",
+                "reason" => RlValidationReason::EncodingError.as_label()
+            )
+            .increment(count);
         }
     }
 
@@ -1248,7 +1254,7 @@ const RECEIVER_SERIES: &[SeriesSpec] = &[
         "receiver_original_stripped_total",
         MetricType::Counter,
         &[],
-        "Records whose event.original / log.original copy of the raw line was removed because message carries it (not when tagged preserve_original_event)",
+        "Records whose event.original / log.original copy of the raw line was removed because message holds the same text (not when tagged preserve_original_event)",
     ),
     (
         "usage_ingested_bytes_total",

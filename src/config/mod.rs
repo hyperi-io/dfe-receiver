@@ -2642,7 +2642,7 @@ impl DlqConfig {
             },
             // The file backend writes a batch in one piece, whatever its size. Beside a
             // Kafka backend the batch is worth more than the file's exact limit.
-            batch_size: if mode == DlqMode::FileOnly {
+            batch_size: if mode == DlqMode::FileOnly || (to_file && !self.kafka_enabled) {
                 1
             } else {
                 defaults.batch_size
@@ -5190,21 +5190,20 @@ webhook:
     #[test]
     fn the_dlq_payload_cap_and_batch_follow_its_backends() {
         let kafka = scalo::dlq::DlqConfig::default();
-        for (mode, file_max_bytes, cap, batch) in [
-            ("cascade", 32 << 20, Some(25_162_752), kafka.batch_size),
-            ("fan_out", 32 << 20, Some(25_162_752), kafka.batch_size),
-            ("file_only", 32 << 20, Some(25_162_752), 1),
-            ("file_only", 1, Some(1024), 1),
-            ("file_only", 0, None, 1),
-            (
-                "kafka_only",
-                32 << 20,
-                kafka.max_payload_bytes,
-                kafka.batch_size,
-            ),
+        let (whole, both) = (Some(25_162_752), kafka.batch_size);
+        for (mode, kafka_enabled, file_max_bytes, cap, batch) in [
+            ("cascade", true, 32 << 20, whole, both),
+            ("fan_out", true, 32 << 20, whole, both),
+            ("cascade", false, 32 << 20, whole, 1),
+            ("fan_out", false, 32 << 20, whole, 1),
+            ("file_only", true, 32 << 20, whole, 1),
+            ("file_only", true, 1, Some(1024), 1),
+            ("file_only", true, 0, None, 1),
+            ("kafka_only", true, 32 << 20, kafka.max_payload_bytes, both),
         ] {
             let dlq = DlqConfig {
                 mode: mode.into(),
+                kafka_enabled,
                 file_max_bytes,
                 ..DlqConfig::default()
             };
@@ -5212,7 +5211,7 @@ webhook:
             assert_eq!(
                 (got.max_payload_bytes, got.batch_size),
                 (cap, batch),
-                "{mode}, files of {file_max_bytes}"
+                "{mode}, kafka {kafka_enabled}, files of {file_max_bytes}"
             );
         }
     }
@@ -5659,6 +5658,7 @@ kafka:
 
     /// The contract's published default config, a plaintext broker with no
     /// SASL, still starts and builds a plaintext client.
+    #[cfg(feature = "otlp")]
     #[test]
     fn the_published_default_config_still_starts() {
         let published = crate::deployment::contract()

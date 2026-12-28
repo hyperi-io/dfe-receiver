@@ -243,11 +243,11 @@ After a size refusal each record of the batch is sent once more on its own. Any 
 
 The file DLQ keeps a record whole up to just under three quarters of `routing.dlq.file_max_bytes`, 24 MiB by default, and never less than 1 KiB. A Kafka-only DLQ keeps 512 KiB of a payload. A longer record is cut to that where its sender was already answered, or sends on a protocol with no refusal (syslog, GELF, Lumberjack, Fluent Forward). Any other sender hears it rejected.
 
-A Fluent Forward message that isn't one, and an entry that isn't a time and a map, go to the DLQ as they came. The ack follows once the DLQ has them.
+A Fluent Forward message that isn't one, and an entry that isn't a time and a map, go to the DLQ as they came. An entry past the memory one request may take goes as its first 4 KiB. The ack follows once the DLQ has them, or once they count in `receiver_records_dropped_total{reason="rejected"}` where no DLQ can hold them. The connection closes on a value that isn't an array, once that one is kept. It closes on bytes that aren't MessagePack too, and those aren't kept.
 
 The DLQ file rotates each day, and before a write that would take it past `routing.dlq.file_max_bytes` (32 MiB). Rotated files past `routing.dlq.file_max_files` (29) are deleted, the oldest first, and so is any over 30 days old when the file next rotates. So the directory holds up to 30 files, 960 MiB, inside the 1 GiB limit of the volume the chart mounts, past which Kubernetes evicts the pod. A busy DLQ gets there before 30 days, so raise the two together with the volume's limit to keep more.
 
-What a Kafka DLQ can't deliver comes back to the file in one write, which may pass `file_max_bytes` that once. The DLQ's Kafka producer queues half of `file_max_bytes`, at most 64 MiB, so that write fits a file at the defaults.
+What a Kafka DLQ can't deliver comes back to the file in one write, and `mode: fan_out` writes each batch the broker gets to the file in one. Either may pass `file_max_bytes`. The DLQ's Kafka producer queues half of `file_max_bytes`, at most 64 MiB and whatever `kafka.librdkafka_overrides` says, so what comes back fits a file at the defaults.
 
 ## The Kafka producer
 

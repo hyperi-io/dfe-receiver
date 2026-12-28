@@ -159,6 +159,32 @@ impl<S> Clocked<S> {
         }
     }
 
+    /// `polled`, or an error once the peer has left writes pending for the limit.
+    fn taken<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        polled: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        if polled.is_ready() {
+            self.write_deadline = None;
+            return polled;
+        }
+        let limit = self.limit;
+        let deadline = self
+            .write_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        if deadline.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        self.write_deadline = None;
+        self.metrics
+            .inc_connection_closed(self.transport, "write_timeout");
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the peer did not take a write within the frame timeout",
+        )))
+    }
+
     fn arm(&mut self) {
         self.deadline.as_mut().reset(Instant::now() + self.limit);
         self.armed = true;
@@ -237,24 +263,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Clocked<S> {
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
         let written = Pin::new(&mut this.inner).poll_write(cx, buf);
-        if written.is_ready() {
-            this.write_deadline = None;
-            return written;
-        }
-        let limit = this.limit;
-        let deadline = this
-            .write_deadline
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
-        if deadline.as_mut().poll(cx).is_pending() {
-            return Poll::Pending;
-        }
-        this.write_deadline = None;
-        this.metrics
-            .inc_connection_closed(this.transport, "write_timeout");
-        Poll::Ready(Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the peer did not take a write within the frame timeout",
-        )))
+        this.taken(cx, written)
     }
 
     fn poll_write_vectored(
@@ -262,7 +271,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Clocked<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        let this = &mut *self;
+        let written = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        this.taken(cx, written)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -270,7 +281,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Clocked<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let this = &mut *self;
+        let flushed = Pin::new(&mut this.inner).poll_flush(cx);
+        this.taken(cx, flushed)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -602,18 +615,25 @@ mod tests {
         }
     }
 
-    /// A peer that stops reading gets the write deadline, not the task.
+    /// A peer that stops reading gets the write deadline, not the task, whether
+    /// the write waits for it or the flush does, as over TLS.
     #[tokio::test(start_paused = true)]
     async fn a_write_the_peer_does_not_take_times_out() {
-        use tokio::io::AsyncWriteExt;
+        for buffer in [0, 1024] {
+            let (server, _client) = tokio::io::duplex(8);
+            let server = tokio::io::BufWriter::with_capacity(buffer, server);
+            let mut socket = Clocked::new(server, LIMIT, Arc::new(Metrics::default()), "test");
 
-        let (server, _client) = tokio::io::duplex(8);
-        let mut socket = Clocked::new(server, LIMIT, Arc::new(Metrics::default()), "test");
-
-        let error = tokio::time::timeout(LIMIT * 4, socket.write_all(&[0; 64]))
-            .await
-            .expect("the write gave up")
-            .expect_err("nothing took the bytes");
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            let sent = async {
+                socket.write_all(&[0; 64]).await?;
+                assert!(buffer > 0, "nothing holds the bytes back");
+                socket.flush().await
+            };
+            let error = tokio::time::timeout(LIMIT * 4, sent)
+                .await
+                .expect("the write gave up")
+                .expect_err("nothing took the bytes");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{buffer}");
+        }
     }
 }

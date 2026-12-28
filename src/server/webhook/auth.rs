@@ -28,7 +28,7 @@
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aws_lc_rs::hmac;
+use aws_lc_rs::{constant_time, hmac};
 use axum::http::{HeaderMap, HeaderName};
 use data_encoding::HEXLOWER_PERMISSIVE;
 use parking_lot::RwLock;
@@ -202,11 +202,12 @@ impl Signed<'_> {
     ///
     /// [`AuthFailure::InvalidSignature`] where it doesn't match.
     pub fn verify(&self, body: &[u8]) -> std::result::Result<(), AuthFailure> {
-        let mut message = Vec::with_capacity(self.timestamp.len() + 1 + body.len());
-        message.extend_from_slice(self.timestamp.as_bytes());
-        message.push(b'.');
-        message.extend_from_slice(body);
-        hmac::verify(&self.verifier.key.read(), &message, &self.tag)
+        // Fed in parts, so the body isn't copied.
+        let mut signed = hmac::Context::with_key(&self.verifier.key.read());
+        for part in [self.timestamp.as_bytes(), b".", body] {
+            signed.update(part);
+        }
+        constant_time::verify_slices_are_equal(signed.sign().as_ref(), &self.tag)
             .map_err(|_| AuthFailure::InvalidSignature)
     }
 }
@@ -490,6 +491,26 @@ mod tests {
             verifier().verify(&headers, br#"{"amount":1000}"#, at(ts)),
             Err(AuthFailure::InvalidSignature)
         );
+    }
+
+    /// A signature is checked without a copy of the body it covers.
+    #[test]
+    fn a_body_is_not_copied_to_be_checked() {
+        let body = vec![b'x'; 1 << 20];
+        let ts = 1_800_000_000;
+        let verifier = verifier();
+        for (secret, want) in [
+            (SECRET, Ok(())),
+            (b"other-secret", Err(AuthFailure::InvalidSignature)),
+        ] {
+            let headers = signed_headers(ts, &sign(secret, ts, &body));
+            let mut got = None;
+            let took = allocation_counter::measure(|| {
+                got = Some(verifier.verify(&headers, &body, at(ts)));
+            });
+            assert_eq!(got, Some(want));
+            assert!(took.bytes_max < 4096, "{} bytes allocated", took.bytes_max);
+        }
     }
 
     #[test]

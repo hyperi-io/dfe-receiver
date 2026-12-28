@@ -200,14 +200,20 @@ impl Rejects {
 
     /// Take `payload` off the delivery path: dead-letter it once the DLQ
     /// confirms the write, or drop it where no DLQ is configured or none of
-    /// its backends can hold it.
+    /// its backends can hold as much of it as `keep` asks for.
     ///
     /// [`Disposal::Refused`] leaves the record with the caller, to keep and
     /// offer again.
-    pub async fn dispose(&self, topic: &str, payload: &Bytes, reason: &str) -> Disposal {
+    pub async fn dispose(
+        &self,
+        topic: &str,
+        payload: &Bytes,
+        reason: &str,
+        keep: Keep,
+    ) -> Disposal {
         let disposal = match &self.dlq {
             Some(dlq) => {
-                match dead_letter_confirmed(dlq, entry(topic, payload, reason), Keep::Start).await {
+                match dead_letter_confirmed(dlq, entry(topic, payload, reason), keep).await {
                     Ok(DeadLetter::Written) => Disposal::DeadLettered,
                     Ok(DeadLetter::Unwritable) => Disposal::Dropped,
                     Err(e) => {
@@ -519,7 +525,12 @@ mod tests {
         let payload = Bytes::from_static(br#"{"x":1}"#);
 
         let disposal = Rejects::new(Some(Arc::clone(&dlq)), Some(Arc::clone(&metrics)))
-            .dispose("events", &payload, "destination refused the record")
+            .dispose(
+                "events",
+                &payload,
+                "destination refused the record",
+                Keep::Start,
+            )
             .await;
         dlq.flush().await.unwrap();
 
@@ -711,7 +722,12 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
 
         let disposal = Rejects::new(Some(refusing_dlq(dir.path())), Some(Arc::clone(&metrics)))
-            .dispose("events", &Bytes::from_static(b"{}"), "too large")
+            .dispose(
+                "events",
+                &Bytes::from_static(b"{}"),
+                "too large",
+                Keep::Start,
+            )
             .await;
 
         assert_eq!(disposal, Disposal::Refused);
@@ -724,7 +740,12 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
 
         let disposal = Rejects::new(None, Some(Arc::clone(&metrics)))
-            .dispose("events", &Bytes::from_static(b"{}"), "too large")
+            .dispose(
+                "events",
+                &Bytes::from_static(b"{}"),
+                "too large",
+                Keep::Start,
+            )
             .await;
 
         assert_eq!(disposal, Disposal::Dropped);

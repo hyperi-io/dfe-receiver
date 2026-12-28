@@ -175,6 +175,23 @@ impl Reservation {
         }
     }
 
+    /// Move `bytes` of this, or all it holds where that is less, to a
+    /// reservation of their own.
+    pub(crate) fn split(&mut self, bytes: usize) -> Self {
+        let bytes = self.lease.bytes.min(bytes as u64);
+        let converting = self.converting.min(bytes);
+        self.lease.bytes -= bytes;
+        self.converting -= converting;
+        Self {
+            lease: BufferLease {
+                guard: Arc::clone(&self.lease.guard),
+                bytes,
+            },
+            ledger: Arc::clone(&self.ledger),
+            converting,
+        }
+    }
+
     fn converted(&mut self) {
         let mut ledger = self.ledger.lock();
         ledger.converting -= std::mem::take(&mut self.converting);
@@ -438,6 +455,25 @@ pub(crate) mod tests {
         assert_eq!(guard.reserved_bytes(), 500);
         drop((first, second));
         assert_eq!(guard.reserved_bytes(), 0);
+    }
+
+    /// Each part of a split reservation gives its own bytes back, and leaves
+    /// nothing counted as converting.
+    #[tokio::test]
+    async fn a_split_reservation_gives_back_each_part() {
+        for (split, left) in [(0, 500), (200, 300), (500, 0), (900, 0)] {
+            let state = pipeline(1000, 0).await;
+            let guard = Arc::clone(state.memory_guard());
+            let mut held = state.reserve(500).unwrap();
+            let part = held.split(split);
+            assert_eq!((held.bytes(), part.bytes()), (left, 500 - left), "{split}");
+            assert_eq!(guard.reserved_bytes(), 500, "{split}");
+            drop(part);
+            assert_eq!(guard.reserved_bytes(), left as u64, "{split}");
+            drop(held);
+            assert_eq!(guard.reserved_bytes(), 0, "{split}");
+            assert_eq!(state.ledger.lock().converting, 0, "{split}");
+        }
     }
 
     /// Sets what the kernel says a guard's cgroup holds, and waits out the

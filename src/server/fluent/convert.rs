@@ -92,7 +92,12 @@ pub(super) fn hold_aside(held: usize, unread: &[u8]) -> std::result::Result<(), 
     if unread.len() <= UNCOUNTED {
         return Ok(());
     }
-    hold(held + unread.len() * 4)
+    hold(held + aside(unread))
+}
+
+/// What dead-lettering `unread` takes.
+pub(super) fn aside(unread: &[u8]) -> usize {
+    unread.len() * 4
 }
 
 /// A msgpack string as text. Bytes that are not UTF-8 become U+FFFD and set `lossy`.
@@ -330,9 +335,26 @@ pub(super) struct Converted {
     pub(super) skipped: Vec<u8>,
     /// How many of them there are.
     pub(super) skips: u64,
+    /// `skipped` is only the start of them.
+    pub(super) cut: bool,
 }
 
 impl Converted {
+    /// [`hold_aside`] the entries skipped. Where a copy of them would take the
+    /// message past the most one may, their start is kept, so the records beside
+    /// them aren't refused too.
+    fn hold_skipped(&mut self, held: usize) -> std::result::Result<(), Refused> {
+        match hold_aside(held, &self.skipped) {
+            Err(Refused::TooBig(_)) => {
+                self.skipped.truncate(UNCOUNTED);
+                self.skipped.shrink_to_fit();
+                self.cut = true;
+                Ok(())
+            }
+            held => held,
+        }
+    }
+
     /// Add `entry` as a record, or as `wire` writes it where it isn't one.
     fn add(&mut self, tag: &str, entry: &Value, wire: impl FnOnce(&mut Vec<u8>)) {
         match entry_json(tag, entry) {
@@ -392,7 +414,7 @@ pub(super) fn records(
                     let _ = rmpv::encode::write_value(skipped, entry);
                 });
             }
-            hold_aside(held, &converted.skipped)?;
+            converted.hold_skipped(held)?;
             Ok(converted)
         }
 
@@ -427,7 +449,7 @@ pub(super) fn records(
                 let wire = &rest[..rest.len() - cursor.len()];
                 converted.add(tag, &entry, |skipped| skipped.extend_from_slice(wire));
             }
-            hold_aside(held, &converted.skipped)?;
+            converted.hold_skipped(held)?;
             Ok(converted)
         }
 
@@ -585,6 +607,14 @@ impl<'a> Wire<'a> {
 
 fn marker(value: &[u8]) -> Option<Marker> {
     value.first().map(|&first| Marker::from_u8(first))
+}
+
+/// Whether `value` is an array, as every Forward message is.
+pub(super) fn is_array(value: &[u8]) -> bool {
+    matches!(
+        marker(value),
+        Some(Marker::FixArray(_) | Marker::Array16 | Marker::Array32)
+    )
 }
 
 fn is_text(marker: Marker) -> bool {

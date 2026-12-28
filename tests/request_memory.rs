@@ -851,7 +851,9 @@ fn share<T: Message + Default>(
 /// Run `case`, the share of its estimate one request held, on each seed. A
 /// request past the cap is never decoded, so it has none.
 fn cases(name: &str, case: impl Fn(u64) -> Option<f64>) {
-    let cases = std::env::var("REQUEST_MEMORY_CASES").map_or(16, |n| n.parse().unwrap());
+    let nightly = std::env::var("GITHUB_EVENT_NAME").is_ok_and(|event| event == "schedule");
+    let cases = if nightly { 256 } else { 16 };
+    let cases = std::env::var("REQUEST_MEMORY_CASES").map_or(cases, |n| n.parse().unwrap());
     let mut held: Vec<(f64, u64)> = (0..cases)
         .filter_map(|seed| Some((case(seed)?, seed)))
         .collect();
@@ -1272,7 +1274,7 @@ fn a_refusal_does_not_repeat_the_request() {
             .map(drop)
             .map_err(|e| e.to_string())
     });
-    // prost copies a string out before it reads it as UTF-8.
+    // A string field that isn't UTF-8, inside the messages named.
     let not_text = |field: u32, inside: &[u32]| {
         let mut wire = unreadable.clone();
         for &tag in std::iter::once(&field).chain(inside) {

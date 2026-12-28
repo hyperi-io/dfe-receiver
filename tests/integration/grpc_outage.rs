@@ -134,7 +134,7 @@ fn record_id(payload: &[u8]) -> Option<u64> {
 }
 
 #[tokio::test]
-async fn every_record_answered_202_arrives_after_a_destination_outage() {
+async fn every_record_taken_arrives_after_a_destination_outage() {
     // The destination's address is fixed up front and held closed through the outage.
     let closed = crate::common::ClosedPort::loopback().expect("hold the destination's port");
     let endpoint = format!("http://{}", closed.addr());
@@ -152,6 +152,7 @@ async fn every_record_answered_202_arrives_after_a_destination_outage() {
         .expect("bring the destination up on its original address");
 
     let after = post_ids(&url, PER_PHASE..2 * PER_PHASE).await;
+    assert_eq!(after.len() as u64, PER_PHASE, "taken once it is back up");
     let accepted: BTreeSet<u64> = during.union(&after).copied().collect();
 
     let deadline = tokio::time::Instant::now() + RECOVERY_BUDGET;
@@ -176,7 +177,7 @@ async fn every_record_answered_202_arrives_after_a_destination_outage() {
 }
 
 #[tokio::test]
-async fn a_held_answer_is_202_only_once_the_destination_took_the_record() {
+async fn a_held_answer_is_200_only_once_the_destination_took_the_record() {
     let closed = crate::common::ClosedPort::loopback().expect("hold the destination's port");
     let endpoint = format!("http://{}", closed.addr());
     let (url, shutdown) = start_receiver(&endpoint, true).await;

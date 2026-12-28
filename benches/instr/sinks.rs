@@ -146,7 +146,7 @@ impl Stages {
             } else {
                 record
             };
-            let record = routing::strip_original(record);
+            let record = routing::one_line(routing::strip_original(record));
             if let Ok(routed) = self.router.route(record, ingest, NOW_MS, &mut tally) {
                 out.push(routed.payload);
             }

@@ -97,12 +97,22 @@ pub async fn post_stalled_body(
     path: &str,
     wait: std::time::Duration,
 ) -> Option<u16> {
+    post_stalled_body_with(addr, path, "", wait).await
+}
+
+/// [`post_stalled_body`] with more `headers`, each ending in a line break.
+pub async fn post_stalled_body_with(
+    addr: std::net::SocketAddr,
+    path: &str,
+    headers: &str,
+    wait: std::time::Duration,
+) -> Option<u16> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut stream = tokio::net::TcpStream::connect(addr).await.ok()?;
     let head = format!(
         "POST {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/x-protobuf\r\n\
-         content-length: 1024\r\n\r\n"
+         content-length: 1024\r\n{headers}\r\n"
     );
     stream.write_all(head.as_bytes()).await.ok()?;
     stream.write_all(&[0u8; 24]).await.ok()?;

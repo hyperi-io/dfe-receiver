@@ -549,13 +549,20 @@ async fn a_caller_is_refused_before_its_body_is_read() {
     )
     .await;
     let addr = started.url.trim_start_matches("http://").parse().unwrap();
-    for (path, status) in [
-        ("/webhook/pager", 401),
-        ("/webhook/runzero", 401),
-        ("/webhook/nobody", 404),
+    let stale = format!(
+        "x-timestamp: 1\r\nx-signature: {}\r\n",
+        sign(HMAC_SECRET, 1, b"")
+    );
+    for (path, headers, status) in [
+        ("/webhook/pager", "", 401),
+        ("/webhook/pager", &*stale, 401),
+        ("/webhook/runzero", "", 401),
+        ("/webhook/runzero", "x-webhook-secret: wrong\r\n", 401),
+        ("/webhook/nobody", "", 404),
     ] {
-        let answer = crate::common::post_stalled_body(addr, path, Duration::from_secs(5)).await;
-        assert_eq!(answer, Some(status), "{path}");
+        let wait = Duration::from_secs(5);
+        let answer = crate::common::post_stalled_body_with(addr, path, headers, wait).await;
+        assert_eq!(answer, Some(status), "{path} {headers}");
     }
     started.shutdown.cancel();
 }

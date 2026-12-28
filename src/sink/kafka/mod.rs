@@ -47,7 +47,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, trace, warn};
 
-use crate::buffer::{Disposal, Rejects};
+use crate::buffer::{Disposal, Keep, Rejects};
 use crate::config::KafkaConfig;
 use crate::error::{Error, Result};
 use crate::sink::{Confirmation, FailureLatch, SINK_RETRY_AFTER, Sink};
@@ -773,7 +773,7 @@ async fn dead_letter_condemned(delivery: Arc<DeliveryState>) {
             };
             let rejects = delivery.rejects.get_or_init(Rejects::default);
             match rejects
-                .dispose(&record.topic, &record.payload, &record.with)
+                .dispose(&record.topic, &record.payload, &record.with, Keep::Start)
                 .await
             {
                 Disposal::DeadLettered | Disposal::Dropped => {
