@@ -418,6 +418,29 @@ properties:
       callers: []
       acknowledgements:
         enabled: true
+  wec:
+    description: "Windows event collection: Windows hosts push their event logs over HTTPS."
+    $ref: "#/$defs/WecConfig"
+    default:
+      enabled: false
+      acknowledgements:
+        enabled: true
+      listeners: []
+      subscriptions: {}
+      bookmarks:
+        store: null
+        deployment: ""
+        max_machines: 4
+        expire_after_days: 90
+        kafka:
+          topic: dfe_receiver_wec_bookmarks
+        file:
+          path: /var/lib/dfe-receiver/wec
+      kerberos:
+        max_clock_skew_secs: 300
+      max_connections: null
+      idle_timeout_ms: 10000
+      silent_after: []
   health:
     description: |-
       Components whose failure never fails `/readyz`, read at startup. The
@@ -464,6 +487,7 @@ properties:
         file_path: /var/spool/dfe/dlq
         file_max_bytes: 33554432
         file_max_files: 29
+        file_durable: null
         kafka_enabled: true
         kafka_send_timeout_ms: null
   rules:
@@ -2595,6 +2619,307 @@ $defs:
     - description: A JSON array; every element is a record.
       type: string
       const: array
+  WecConfig:
+    description: |-
+      Windows event collection: Windows hosts push their event logs here over
+      HTTPS, told what to send by Group Policy and this section.
+    type: object
+    properties:
+      enabled:
+        description: Take events from Windows hosts.
+        type: boolean
+        default: false
+      acknowledgements:
+        description: |-
+          Answer a batch once every destination has stored it. It has to be on:
+          a host forgets what we acknowledge.
+        $ref: "#/$defs/AcknowledgementsConfig"
+        default:
+          enabled: true
+      listeners:
+        description: The listeners. All rows of one sign hosts in the same way.
+        type: array
+        items:
+          $ref: "#/$defs/WecListener"
+        default: []
+      subscriptions:
+        description: |-
+          What each host is asked to send, by a name that ends up in the records.
+          A new name is a new start: hosts send their whole log for it. Empty is
+          `windows-urgent`, the `windows-medium-urgent` set within 300 s, and
+          `windows`, the `windows-medium` set within 900 s.
+        type: object
+        additionalProperties:
+          $ref: "#/$defs/WecSubscription"
+        default: {}
+      bookmarks:
+        description: Where each host's place in its logs is kept.
+        $ref: "#/$defs/WecBookmarks"
+        default:
+          store: null
+          deployment: ""
+          max_machines: 4
+          expire_after_days: 90
+          kafka:
+            topic: dfe_receiver_wec_bookmarks
+          file:
+            path: /var/lib/dfe-receiver/wec
+      kerberos:
+        description: What every Kerberos row shares.
+        $ref: "#/$defs/WecKerberos"
+        default:
+          max_clock_skew_secs: 300
+      max_connections:
+        description: |-
+          Most connections one listener holds open. Unset, one for each 512 KiB
+          of the memory limit.
+        type:
+        - integer
+        - "null"
+        format: uint
+        minimum: 0
+        default: null
+      idle_timeout_ms:
+        description: |-
+          How long a connection may stay open with no request in flight, in
+          milliseconds.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 10000
+      silent_after:
+        description: |-
+          When a host that has stopped calling is reported. The first entry with
+          a name that matches decides, and a host none names has 4 days.
+        type: array
+        items:
+          $ref: "#/$defs/WecSilentAfter"
+        default: []
+    additionalProperties: false
+  WecListener:
+    description: One port Windows hosts send to.
+    type: object
+    properties:
+      bind_address:
+        description: The address to listen on.
+        type: string
+        default: 0.0.0.0:5986
+      tls:
+        description: |-
+          The certificate hosts are given. It names every name they dial.
+          `client_auth` and the CAs come from the rows.
+        $ref: "#/$defs/TlsConfig"
+        default:
+          enabled: false
+          profile: cnsa2
+          exception: null
+          cert_file: null
+          key_file: null
+          ca_files: []
+          client_auth: none
+          cert_secret: null
+          key_secret: null
+          ca_secret: null
+          refresh_interval_secs: null
+      identities:
+        description: Who may send, a row for each domain or CA.
+        type: array
+        items:
+          $ref: "#/$defs/WecIdentity"
+        default: []
+    additionalProperties: false
+  WecIdentity:
+    description: "One row: the hosts of one domain, or the hosts one site's CAs sign for."
+    type: object
+    properties:
+      credential:
+        description: |-
+          The credential id `ingest_bindings.credentials` binds to one org. A row
+          it doesn't bind refuses its hosts.
+        type: string
+        default: ""
+      kerberos:
+        description: Sign hosts in with Kerberos. Set this or `ca_files`.
+        anyOf:
+        - $ref: "#/$defs/WecKerberosRow"
+        - type: "null"
+        default: null
+      ca_files:
+        description: Sign hosts in with a certificate from one of these CAs, in PEM.
+        type: array
+        items:
+          type: string
+        default: []
+      names:
+        description: |-
+          The hosts this row takes, by full name in lower case, where `*` stands
+          for any characters: `*.corp.acme.example` is every one in that domain.
+        type: array
+        items:
+          type: string
+        default: []
+      denied:
+        description: |-
+          The hosts it refuses all the same, by name or by the SHA-256 of a
+          certificate in hex.
+        type: array
+        items:
+          type: string
+        default: []
+    additionalProperties: false
+  WecKerberosRow:
+    description: The service account of one Active Directory domain.
+    type: object
+    properties:
+      realm:
+        description: The domain's DNS name, such as `CORP.ACME.EXAMPLE`.
+        type: string
+        default: ""
+      account:
+        description: The service account's name, as Active Directory spells it.
+        type: string
+        default: ""
+      passwords_secret:
+        description: |-
+          A secret reference, such as `vault:secret/wec:passwords`. The secret
+          holds one password a line, the current one first and the one it
+          replaced after it.
+        type: string
+        default: ""
+      salt:
+        description: The account's salt, only where the setup script printed one.
+        type:
+        - string
+        - "null"
+        default: null
+    additionalProperties: false
+  WecSubscription:
+    description: One set of events, asked of every host or of some.
+    type: object
+    properties:
+      query_set:
+        description: |-
+          A built-in query set: `windows-medium-urgent` or `windows-medium`. Set
+          this or `query_file`.
+        type:
+        - string
+        - "null"
+        default: null
+      query_file:
+        description: A file holding a `QueryList` of your own.
+        type:
+        - string
+        - "null"
+        default: null
+      max_latency_secs:
+        description: The longest a host keeps an event before it sends it, in seconds.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 900
+      names:
+        description: The hosts it goes to, written as in a row. Empty is every host.
+        type: array
+        items:
+          type: string
+        default: []
+    additionalProperties: false
+  WecBookmarks:
+    description: The bookmark store.
+    type: object
+    properties:
+      store:
+        description: "`kafka` or `file`. Unset is `kafka` when `kafka.brokers` is set."
+        anyOf:
+        - $ref: "#/$defs/WecStore"
+        - type: "null"
+        default: null
+      deployment:
+        description: This deployment's name, which keeps two on one cluster apart.
+        type: string
+        default: ""
+      max_machines:
+        description: Most machine IDs one host name may have.
+        type: integer
+        format: uint
+        minimum: 0
+        default: 4
+      expire_after_days:
+        description: |-
+          Days after its last call that a host is forgotten. One that comes back
+          sends its whole log.
+        type: integer
+        format: uint32
+        minimum: 0
+        default: 90
+      kafka:
+        description: The Kafka store.
+        $ref: "#/$defs/WecBookmarkTopic"
+        default:
+          topic: dfe_receiver_wec_bookmarks
+      file:
+        description: The file store.
+        $ref: "#/$defs/WecBookmarkFiles"
+        default:
+          path: /var/lib/dfe-receiver/wec
+    additionalProperties: false
+  WecStore:
+    description: Where bookmarks are kept.
+    oneOf:
+    - description: A compacted topic, which any number of receivers share.
+      type: string
+      const: kafka
+    - description: |-
+        Files, for one receiver. A token from a host whose clock is ahead can be used
+        once more after a restart.
+      type: string
+      const: file
+  WecBookmarkTopic:
+    description: The Kafka store's topic.
+    type: object
+    properties:
+      topic:
+        description: Its name, which ends in `_bookmarks`.
+        type: string
+        default: dfe_receiver_wec_bookmarks
+    additionalProperties: false
+  WecBookmarkFiles:
+    description: The file store's directory.
+    type: object
+    properties:
+      path:
+        description: An absolute path on a disk that outlives the receiver.
+        type: string
+        default: /var/lib/dfe-receiver/wec
+    additionalProperties: false
+  WecKerberos:
+    description: What every Kerberos row shares.
+    type: object
+    properties:
+      max_clock_skew_secs:
+        description: How far a host's clock may be from ours, in seconds, 1 to 900.
+        type: integer
+        format: uint32
+        minimum: 0
+        default: 300
+    additionalProperties: false
+  WecSilentAfter:
+    description: How long some hosts may stay quiet.
+    type: object
+    properties:
+      names:
+        description: The hosts, written as in a row.
+        type: array
+        items:
+          type: string
+        default: []
+      secs:
+        description: How long after its last call a host is reported, in seconds, under 14 days.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 0
+    additionalProperties: false
   HealthConfig:
     description: The `health` config section.
     type: object
@@ -2681,6 +3006,7 @@ $defs:
           file_path: /var/spool/dfe/dlq
           file_max_bytes: 33554432
           file_max_files: 29
+          file_durable: null
           kafka_enabled: true
           kafka_send_timeout_ms: null
     additionalProperties: false
@@ -2743,6 +3069,16 @@ $defs:
         format: uint32
         minimum: 0
         default: 29
+      file_durable:
+        description: |-
+          Sync each write to the DLQ file to disk, so a dead letter that was
+          confirmed outlives a power cut. It costs a disk flush a write. Unset is
+          `true` when `wec.enabled` is, because a Windows host forgets what we
+          acknowledge, and `false` otherwise.
+        type:
+        - boolean
+        - "null"
+        default: null
       kafka_enabled:
         description: Kafka backend settings.
         type: boolean

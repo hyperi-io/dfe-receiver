@@ -298,7 +298,7 @@ mod tests {
             kafka_enabled: false,
             ..crate::config::DlqConfig::default()
         }
-        .to_scalo_config();
+        .to_scalo_config(&crate::config::WecConfig::default());
         let record = Bytes::from(vec![b'x'; config.max_payload_bytes.unwrap() + 1]);
         let dlq = scalo::dlq::Dlq::spawn(&config, "receiver", None, CancellationToken::new());
         let rejects = Rejects::new(Some(Arc::new(dlq.unwrap())), None);

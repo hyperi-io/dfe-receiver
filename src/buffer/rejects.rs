@@ -499,7 +499,7 @@ pub(crate) mod test_dlq {
             kafka_enabled: false,
             ..crate::config::DlqConfig::default()
         }
-        .to_scalo_config();
+        .to_scalo_config(&crate::config::WecConfig::default());
         Arc::new(Dlq::spawn(&config, "receiver", None, CancellationToken::new()).unwrap())
     }
 
@@ -522,7 +522,7 @@ pub(crate) mod test_dlq {
             file_enabled: false,
             ..crate::config::DlqConfig::default()
         }
-        .to_scalo_config();
+        .to_scalo_config(&crate::config::WecConfig::default());
         if !capped {
             config.max_payload_bytes = None;
         }
@@ -929,7 +929,7 @@ mod tests {
             kafka_enabled: false,
             ..crate::config::DlqConfig::default()
         }
-        .to_scalo_config();
+        .to_scalo_config(&crate::config::WecConfig::default());
         let dlq = Dlq::spawn(&config, "receiver", None, CancellationToken::new()).unwrap();
         for bytes in [10 * 1024; 100].into_iter().chain([FILE, 4 * FILE]) {
             let payload = Bytes::from(vec![b'x'; bytes]);
@@ -960,7 +960,7 @@ mod tests {
             kafka_enabled: false,
             ..crate::config::DlqConfig::default()
         }
-        .to_scalo_config();
+        .to_scalo_config(&crate::config::WecConfig::default());
         let cap = config.max_payload_bytes.unwrap();
         assert!(cap > DEFAULT_MAX_PAYLOAD_BYTES);
         let dlq = Dlq::spawn(&config, "receiver", None, CancellationToken::new()).unwrap();

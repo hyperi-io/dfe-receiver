@@ -14,7 +14,7 @@ Application-level hardening, and cost-conscious fronting on Kubernetes and AWS.
 | Request timeout (408) | 30s, every HTTP listener, a held answer ending inside it. Both gRPC listeners add the acknowledgement hold, which starts once the body is decoded, and answer `CANCELLED` past the sum | `server.request_timeout_ms` (HTTP, OTLP HTTP, gRPC, OTLP gRPC), `splunk_hec.request_timeout_ms`, `prometheus_rw.request_timeout_ms`, `webhook.request_timeout_ms` |
 | Slowloris protection | 5s header_read_timeout, every HTTP listener (hyper) | `HEADER_READ_TIMEOUT` |
 | Request header limit (431) | 64 KiB on HTTP/1, 16 KiB on HTTP/2, every HTTP listener (hyper) | `HTTP1_BUFFER`, and hyper's default on HTTP/2 |
-| Connections closed for a limit | Counted by transport and reason (`over_limit`, `no_first_byte`, `frame_timeout`, `write_timeout`, `idle`) | `receiver_connections_closed_total` |
+| Connections closed for a limit | Counted by transport and reason (`over_limit`, `no_first_byte`, `frame_timeout`, `write_timeout`, `idle`, and on Windows event collection `not_signed_in` and `host_connections`) | `receiver_connections_closed_total` |
 | First byte timeout | 30s, every TCP listener the receiver accepts on: a connection that sends nothing by then is closed | `server.connections.first_byte_timeout_ms` |
 | Frame timeout | 30s, every raw TCP listener (syslog TCP and TLS, Lumberjack, Fluent Forward, GELF): once a frame's first byte arrives, a frame not whole by then closes its connection and frees its place under the cap. An oversize syslog or GELF frame being skipped is still a frame in progress. Time between whole frames and time a frame waits on the pipeline are not counted. A 32 MiB Lumberjack or Fluent frame needs about 1 MiB/s to arrive in time | `server.connections.frame_timeout_ms` |
 | Connection idle timeout | 300s with no request in flight, every HTTP listener, HTTP/1 keep-alive and HTTP/2 alike (an idle HTTP/1 connection can close sooner, on the header read timeout). A peer that doesn't finish the graceful close is dropped. Lumberjack, Fluent Forward and GELF are in the raw TCP row below. The gRPC and OTLP gRPC listeners aren't covered, so limit who can reach those two ports with `server.ip_filter` or the network | `server.connections.idle_timeout_ms` |
@@ -23,6 +23,7 @@ Application-level hardening, and cost-conscious fronting on Kubernetes and AWS.
 | HTTP/2 keep-alive | Ping every 60s, close after 20s unanswered, every HTTP listener and both gRPC listeners | `server.connections.http2_keep_alive_interval_ms` |
 | HTTP/2 stream cap | 200 open streams per connection, every HTTP listener and both gRPC listeners. The client is told the cap, and a stream past it is refused | `server.connections.http2_max_concurrent_streams` |
 | Connection cap | 10,000 open connections per listener, every TCP listener and both gRPC listeners. One past it is closed as it is accepted. The cap doesn't follow the memory limit, and each connection takes memory ([resources.md](resources.md#what-a-connection-takes)) | `server.connections.max_per_listener` (0 = no cap) |
+| Windows event collection caps | One connection for each 512 KiB of the memory guard's limit. Half of them at most have no signed-in host yet, and one host holds 8. A body is 512,000 bytes at most (413). One batch of a subscription waits at a time, and the next gets the retry fault | `wec.max_connections` |
 | Concurrency limit | 10,000 in-flight requests default, per HTTP listener. A request past it is answered 503 with `Retry-After` at once, never queued | `server.max_concurrent_requests` |
 | Per-IP rate limiting | GCRA via tower-governor, opt-in, per HTTP listener, keyed on the TCP peer (forwarding headers from `server.trusted_proxies` alone). Clients with a refilled budget are dropped from its key map every 5s | `server.rate_limit.*`, `server.trusted_proxies` |
 | Flow per-source rate limiting | Token bucket per UDP source, opt-in. The bucket map never holds more than `cache_size` (default 4096) sources: a further source past it evicts an idle bucket where one is among the first 32 looked at, else the first, counted on `flow_rate_limit_evicted_total`, so spoofed sources cannot grow it | `flow.rate_limit.*` |
@@ -45,7 +46,7 @@ Application-level hardening, and cost-conscious fronting on Kubernetes and AWS.
 | Decoded-size limits | At most 100,000 records a request, with limits on values, nesting and copied text ([Decoded-size limits](#decoded-size-limits)) | Hard-coded |
 | Zip-bomb rejection | Lumberjack nested compression rejected. A compressed frame is decompressed one inner frame at a time and refused past 64 MiB | Hard-coded |
 | Unsettled events per connection | Lumberjack settles and ACKs a window in parts past 16 MiB of events. A window whose client stops short of its count is settled and ACKed as far as it got, once its first event has waited the frame timeout, and the connection goes on | 16 MiB is hard-coded, `server.connections.frame_timeout_ms` |
-| Health/readiness (K8s) | `/readyz`: 503 until every enabled listener serves, once one stops (drain included), under memory pressure, and on the metrics port while every destination's buffer or spool is full. A spool disk past its usage limit counts as full only while records wait in the spool. `/livez` always answers 200 | Metrics port and the HTTP ingest port |
+| Health/readiness (K8s) | `/readyz`: 503 until every enabled listener but `wec`'s serves, once one stops (drain included), under memory pressure, and on the metrics port while every destination's buffer or spool is full. A spool disk past its usage limit counts as full only while records wait in the spool. `/livez` always answers 200 | Metrics port and the HTTP ingest port |
 | Graceful shutdown | CancellationToken + in-flight drain | All handlers |
 | Log spam prevention | Sampled (1/100) + debounced (5s) logging. A raw TCP connection that fails logs 1 in 100 of each kind of failure, with how many there have been, and a message with no room in memory logs once per 1s per listener. A rejected credential logs once per 5s per reason, an IP-filter refusal once per 5s per listener, and a counter has every one | Per-protocol |
 | `#![forbid(unsafe_code)]` | Entire crate | Cargo.toml lints |
@@ -211,6 +212,7 @@ default) makes every client behind one node share its budget: set
 |---|---|---|---|
 | HTTP `/ingest` | yes | yes | `server.auth` |
 | Webhook (separate or shared listener) | yes | yes | per-caller secret |
+| Windows event collection | yes | yes | a Kerberos ticket in every request, or a certificate in the handshake (`wec.listeners[].identities`) |
 | Splunk HEC (TLS and plaintext) | yes | yes | `splunk_hec.auth` |
 | Prometheus remote write | yes | yes | `prometheus_rw.auth` |
 | OTLP HTTP (4318) | yes | yes | `otlp.auth` |
@@ -560,6 +562,7 @@ TCP protocols need different treatment.
 | Splunk HEC | 8088 | HTTP | Cloudflare + NLB/ALB, with an Origin Rule to 8088 |
 | Prometheus RW | 9091 | HTTP | Cloudflare + NLB/ALB, with an Origin Rule to 9091 |
 | Webhook (separate listener) | 8090 | HTTP | Cloudflare + NLB/ALB, with an Origin Rule to 8090 |
+| Windows event collection | 5986, and 5987 for certificates | TLS | NLB that passes TLS through. A host signs in against the certificate the receiver itself gives it |
 | Lumberjack | 5044 | TCP | NLB, no L7 proxy |
 | Syslog UDP | 514 | UDP | NLB, no L7 proxy |
 | Syslog TCP | 514 | TCP | NLB, no L7 proxy |

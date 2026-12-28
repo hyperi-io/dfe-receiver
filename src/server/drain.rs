@@ -53,11 +53,13 @@ impl Connections {
     /// Wait no longer than [`CONNECTION_DRAIN`] for every connection to end,
     /// then cut the rest, counted under `transport` in the log.
     pub(crate) async fn drain(self, transport: &str) {
+        self.drain_within(CONNECTION_DRAIN, transport).await;
+    }
+
+    /// [`drain`](Self::drain), waiting no longer than `limit`.
+    pub(crate) async fn drain_within(self, limit: Duration, transport: &str) {
         self.open.close();
-        if tokio::time::timeout(CONNECTION_DRAIN, self.open.wait())
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout(limit, self.open.wait()).await.is_err() {
             warn!(
                 transport,
                 open = self.open.len(),

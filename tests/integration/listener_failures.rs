@@ -7,7 +7,8 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! A handler whose listener cannot bind must fail its `start()`, and the pod
-//! must not report ready while any enabled listener is missing.
+//! must not report ready while any enabled listener is missing. Windows event
+//! collection is the exception.
 //!
 //! Each failure test holds the port with another socket before the handler
 //! starts, so the bind fails the way it does when another process owns the port.
@@ -25,6 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dfe_receiver::config::AuthMode;
+use dfe_receiver::config::wec::WecListener;
 use dfe_receiver::config::{Config, SharedConfig, SpilloverConfig};
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
@@ -432,6 +434,42 @@ async fn a_listener_that_cannot_bind_keeps_the_pod_not_ready() {
 
     let server = Server::new(pipeline.clone(), metrics());
     assert_never_ready(server, &pipeline, "Fluent Forward unable to bind").await;
+}
+
+/// Windows event collection that can't start leaves every other listener, the
+/// probe and a shutdown as they'd be without it.
+#[tokio::test]
+async fn windows_collection_that_cannot_start_holds_nothing_else_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = dir.path().join("never-ends");
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    // While this is open a read of the pipe waits, and it ends when the test does.
+    let mut both = std::fs::OpenOptions::new();
+    let _writer = both.read(true).write(true).open(&pipe).unwrap();
+    for certificate in [dir.path().join("not-there"), pipe] {
+        let mut config = base_config();
+        config.gelf.enabled = true;
+        config.gelf.bind_address = "127.0.0.1:0".to_string();
+        config.wec.enabled = true;
+        config.wec.bookmarks.file.path = dir.path().join("wec");
+        let mut listener = WecListener::default();
+        listener.tls.enabled = true;
+        listener.tls.cert_file = Some(certificate.to_str().unwrap().to_owned());
+        listener.tls.key_file.clone_from(&listener.tls.cert_file);
+        config.wec.listeners = vec![listener];
+        let pipeline = pipeline_for(&config).await;
+        let shutdown = CancellationToken::new();
+        let server = run(Server::new(pipeline.clone(), metrics()), &shutdown);
+        let case = certificate.display();
+        assert!(eventually(|| pipeline.probe_ready()).await, "{case}");
+        // Long enough for collection to have opened the file.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(pipeline.failed_handlers().is_empty(), "{case}");
+        shutdown.cancel();
+        let stopped = tokio::time::timeout(FAILURE_DEADLINE, server).await;
+        stopped.expect("a shutdown").expect("server task");
+    }
 }
 
 /// A flow handler whose config it refuses keeps the pod not ready.

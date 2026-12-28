@@ -73,6 +73,8 @@ scalo = { version = ">=2.14.86, <3", features = [
     "grippo-record",
     # IpSet: the IP filter and trusted proxy CIDR lists.
     "grippo-field",
+    # Globs: the host names a Windows event collection row takes.
+    "grippo-glob",
 ] }
 
 # Config-schema derivation. Same range as scalo so cargo unifies to one schemars.
@@ -90,7 +92,7 @@ tokio-util = { version = "0.7.20", features = ["rt", "codec"] }
 tokio-stream = "0.1.19"
 
 sonic-rs = "0.5.12"
-serde = { version = "1.0.230", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 
 axum = "0.8.9"
@@ -118,6 +120,8 @@ aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-
 
 memchr = "2.8.4"
 rustc-hash = "2.1.5"
+# Sorted maps of a few entries, for what is kept of each Windows host: a BTreeMap node has room for 11.
+litemap = { version = "0.8.3", features = ["serde"] }
 parking_lot = "0.13.0"
 arc-swap = "1.9.5"
 crossbeam-utils = "0.8.23"
@@ -141,7 +145,19 @@ snap = { version = "1.1.2", optional = true }
 base64 = "0.23.1"
 data-encoding = "2.11.1"
 
-jiff = ">=1.1.1, <2"
+# Windows hosts signing in with Kerberos: the messages, and AES-256 with HMAC-SHA1. Before 1.0 an
+# update can change its calls, so it is pinned.
+picky-krb = "=0.14.0"
+# picky-krb's own types, which it doesn't export again. An older BIT STRING reader can panic.
+picky-asn1 = "0.10.3"
+picky-asn1-der = "0.5.9"
+# RFC 4121 4.1.1.2 fixes the channel binding as an MD5.
+md-5 = "0.11.0"
+zeroize = "1.9.2"
+# The names in a Windows host's certificate. Never its `verify`, which brings in ring.
+x509-parser = "0.18.1"
+
+jiff = { version = ">=1.1.1, <2", features = ["serde"] }
 async-trait = "0.1.92"
 
 netgauze-flow-pkt = { version = ">=0.14.0, <0.15", features = ["serde", "codec"] }

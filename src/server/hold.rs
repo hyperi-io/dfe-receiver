@@ -23,7 +23,7 @@ use tracing::debug;
 
 use crate::error::Result;
 use crate::metrics::{DropReason, Metrics};
-use crate::pipeline::{Acks, Offer, PipelineState, Reservation};
+use crate::pipeline::{Acks, PipelineState, Reservation};
 use crate::tenancy::Ingest;
 
 /// How a hold ended.
@@ -59,12 +59,11 @@ pub(crate) async fn hold(
     let mut pending = payloads;
     let mut rejected = 0;
     let mut failures = 0_u32;
-    let mut offer = Offer::First;
+    pipeline.count_received(payloads.len());
     loop {
         let outcome = pipeline
-            .offer_reserved(reserved, pending, acks, offer, ingest)
+            .offer_reserved(reserved, pending, acks, ingest)
             .await;
-        offer = Offer::Again;
         rejected += outcome.rejected;
         let settled = outcome.settled();
         let Some(e) = outcome.unavailable else {

@@ -436,7 +436,7 @@ fn file_rejects(dir: &std::path::Path) -> Rejects {
             file_path: dir.display().to_string(),
             ..dfe_receiver::config::DlqConfig::default()
         }
-        .to_scalo_config(),
+        .to_scalo_config(&dfe_receiver::config::WecConfig::default()),
         "receiver",
         None,
         CancellationToken::new(),

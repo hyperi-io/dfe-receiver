@@ -60,6 +60,7 @@ pub mod config;
 pub mod deployment;
 pub mod error;
 pub mod metrics;
+mod outage;
 pub mod pipeline;
 pub mod routing;
 pub mod secrets;

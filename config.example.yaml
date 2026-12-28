@@ -369,6 +369,34 @@ webhook:
   #       header: x-webhook-secret           # `authorization` also accepts "Bearer <secret>"
   #     body: single
 
+# Windows event collection: Windows hosts push their event logs here over HTTPS,
+# told to by Group Policy. It needs routing.dlq on, and every destination to
+# confirm what it stores.
+wec:
+  enabled: false
+  listeners:
+    - bind_address: "0.0.0.0:5986"
+      tls:
+        enabled: true
+        cert_file: "/etc/dfe-receiver/wec/tls.crt"   # names each address hosts dial, no wildcard
+        key_file: "/etc/dfe-receiver/wec/tls.key"
+        # Take it out once sum(increase(receiver_wec_sign_ins_total{tls="1.2"}[30d])) is 0.
+        exception: { name: older-windows, reason: "Windows 10 and Server 2019 or older have no TLS 1.3", versions: tls12 }
+      identities:
+        - credential: acme-windows              # needs one org in ingest_bindings.credentials, or its hosts get a 403
+          kerberos: { realm: CORP.ACME.EXAMPLE, account: hyperi-wec, passwords_secret: "vault:secret/wec:passwords" }
+          names: ["*.corp.acme.example"]
+    # Hosts that sign in with a machine certificate need a listener of their own:
+    # - bind_address: "0.0.0.0:5987"
+    #   tls: (as above, with signatures: public_pki in the exception for RSA)
+    #   identities:
+    #     - credential: acme-windows-certificates
+    #       ca_files: ["/etc/dfe-receiver/wec/acme-issuing-ca.pem"]
+    #       names: ["*.corp.acme.example"]
+  # subscriptions:                              # unset, these two. Any of your own replace both
+  #   windows-urgent: { query_set: windows-medium-urgent, max_latency_secs: 300 }
+  #   windows: { query_set: windows-medium, max_latency_secs: 900 }
+
 # Fluent Forward protocol (Fluentd/Fluent Bit, msgpack over TCP)
 #
 # NO application auth on this listener, and no `auth` block to put one in: the
@@ -518,6 +546,7 @@ ingest_bindings:
   #   acme-ingest:                       # the id in a "acme-ingest:<token>" bearer entry
   #     orgs: [acme, acme-lab]
   #     default_org: acme                # unset = the first of orgs
+  #   acme-windows: { orgs: [acme] }     # a credential of wec.listeners
   # listeners:
   #   syslog:
   #     orgs: [acme]

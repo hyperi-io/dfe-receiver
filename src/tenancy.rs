@@ -254,6 +254,12 @@ impl Bindings {
         bound.unwrap_or(&self.unbound)
     }
 
+    /// Whether a binding of its own holds `principal`'s records.
+    #[must_use]
+    pub fn binds(&self, principal: &Principal) -> bool {
+        !std::ptr::eq(self.resolve(principal), &raw const self.unbound)
+    }
+
     /// `name` as the bindings hold it, `None` when no binding names it.
     #[must_use]
     pub fn org(&self, name: &str) -> Option<&str> {

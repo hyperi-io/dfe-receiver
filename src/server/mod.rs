@@ -10,7 +10,7 @@
 //!
 //! Manages pluggable protocol handlers (HTTP, gRPC/Vector, OTLP, etc.).
 //! All enabled handlers are spawned in parallel, and readiness waits on every
-//! listener they bind.
+//! listener they name.
 
 pub mod auth;
 pub mod autoparse;
@@ -48,6 +48,7 @@ mod time_text;
 pub mod tls;
 pub mod traits;
 pub mod webhook;
+pub mod wec;
 pub mod xml;
 
 use std::sync::Arc;
@@ -261,6 +262,14 @@ impl Server {
                     listener: BoundAddr::default(),
                 })),
             }
+        }
+
+        // Windows event collection, which readiness doesn't wait for
+        if config.wec.enabled {
+            handlers.push(Box::new(wec::Collector::new(
+                self.state.clone(),
+                self.metrics.clone(),
+            )));
         }
 
         for (listener, enabled) in [

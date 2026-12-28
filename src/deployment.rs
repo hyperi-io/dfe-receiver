@@ -93,6 +93,14 @@ pub fn contract() -> DeploymentContract {
                 .when_equals("config.webhook.enabled", "true")
                 .bound_from("webhook.bind_address")
                 .public(),
+            // An address of `wec.listeners` for each way to sign in, which no
+            // one path names. A port with no listener takes no connection.
+            PortContract::tcp("wec", 5986)
+                .when_equals("config.wec.enabled", "true")
+                .public(),
+            PortContract::tcp("wec-certificate", 5987)
+                .when_equals("config.wec.enabled", "true")
+                .public(),
             PortContract::tcp("syslog", 514)
                 .when_equals("config.syslog.enabled", "true")
                 .bound_from("syslog.tcp_bind_address")
@@ -128,7 +136,7 @@ pub fn contract() -> DeploymentContract {
                 .bound_from("flow.bind_address")
                 .public(),
         ],
-        // The config reloader rebuilds the router from both, so an edit needs no pod roll.
+        // The config reloader takes an edit to each, so it needs no pod roll.
         hot_paths: vec!["rules".into(), "ingest_bindings".into()],
         entrypoint_args: vec!["--config".into(), "/etc/dfe-receiver/config.yaml".into()],
         secrets: secrets(),
@@ -191,7 +199,7 @@ pub fn contract() -> DeploymentContract {
 
 /// The config keys the contract advertises as the deployment default. Each
 /// value is read from `Config::default()`, so the two cannot drift.
-const DEFAULT_CONFIG_KEYS: [&str; 45] = [
+const DEFAULT_CONFIG_KEYS: [&str; 46] = [
     "/server/bind_address",
     "/server/max_body_size",
     "/server/max_request_memory",
@@ -210,6 +218,7 @@ const DEFAULT_CONFIG_KEYS: [&str; 45] = [
     "/prometheus_rw/enabled",
     "/prometheus_rw/bind_address",
     "/webhook/enabled",
+    "/wec/enabled",
     "/syslog/enabled",
     "/syslog/udp_bind_address",
     "/syslog/tcp_bind_address",
@@ -347,6 +356,7 @@ fn capabilities() -> Vec<scalo::deployment::Capability> {
                 ingest("gelf", "Graylog Extended Log Format."),
                 ingest("flow", "NetFlow v5/v9 + IPFIX + sFlow v5."),
                 ingest("webhook", "Generic authenticated webhook intake: POST /webhook/{caller}, per-caller HMAC or static-header auth, per-caller topic."),
+                ingest("wec", "Windows event collection: Windows hosts push their event logs under Group Policy, signed in with Kerberos or a machine certificate."),
             ]),
         Capability::sink("destinations")
             .description("The named destination set: a match rule sends accepted events to one destination or fans them out to several.")
@@ -498,6 +508,8 @@ mod tests {
                 "hec",
                 "prometheus-rw",
                 "webhook",
+                "wec",
+                "wec-certificate",
                 "syslog",
                 "syslog-udp",
                 "syslog-tls",
@@ -602,7 +614,7 @@ mod tests {
             }
             let read: Config =
                 serde_json::from_value(values.clone()).expect("deserialises into Config");
-            let dlq = read.routing.dlq.to_scalo_config();
+            let dlq = read.routing.dlq.to_scalo_config(&read.wec);
             if !(dlq.enabled && dlq.file.enabled && file_modes.contains(&dlq.mode)) {
                 continue;
             }
@@ -650,12 +662,16 @@ mod tests {
 
     /// Every hot path names a config section the binary reads, or an edit to it reaches nothing.
     #[test]
-    fn hot_paths_are_the_rule_set_and_the_ingest_bindings() {
+    fn hot_paths_are_what_the_reloader_takes() {
         let c = contract();
         assert_eq!(c.hot_paths, ["rules", "ingest_bindings"]);
         let read = serde_json::to_value(Config::default()).expect("config serialises");
         for path in &c.hot_paths {
-            assert!(read.get(path).is_some(), "{path} is not a config section");
+            let pointer = format!("/{}", path.replace('.', "/"));
+            assert!(
+                read.pointer(&pointer).is_some(),
+                "{path} is not a config key"
+            );
         }
     }
 
@@ -698,6 +714,8 @@ mod tests {
                 .bound_from
                 .as_deref()
                 .and_then(|path| path.split('.').next())
+                // Its addresses are a list, which no one path names.
+                .or_else(|| port.name.starts_with("wec").then_some("wec"))
                 .expect("every port names the listener it serves");
             let Some(gate) = port.when.as_ref() else {
                 assert_eq!(

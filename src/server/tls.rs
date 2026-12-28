@@ -73,7 +73,7 @@ impl Handshake {
 }
 
 /// `tls.refresh_interval_secs`, else the interval scalo's `ServerTls` defaults to.
-fn reload_interval_secs(tls: &TlsConfig) -> u64 {
+pub(crate) fn reload_interval_secs(tls: &TlsConfig) -> u64 {
     tls.refresh_interval_secs
         .unwrap_or_else(|| ServerTlsConfig::default().reload_interval_secs)
 }

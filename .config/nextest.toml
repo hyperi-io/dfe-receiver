@@ -1,0 +1,12 @@
+# Project:   dfe-receiver
+# File:      .config/nextest.toml
+# Purpose:   Count the threads tests start for themselves
+# Language:  TOML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+# `share` in the position model runs up to 8 threads.
+[[profile.default.overrides]]
+filter = "test(position::model::)"
+threads-required = 8

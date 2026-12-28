@@ -1,0 +1,90 @@
+# Project:   dfe-receiver
+# File:      .github/workflows/wec-queries.yml
+# Purpose:   Keep the Windows event queries at edge-integration-windows' latest release
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+#
+# The update signs in as the GitHub App, because a PR opened with GITHUB_TOKEN runs no checks.
+
+name: Windows event queries
+
+on:
+  pull_request:
+    paths:
+      - "src/server/wec/queries/**"
+      - "tools/wec_queries.py"
+      - ".github/workflows/wec-queries.yml"
+  schedule:
+    - cron: "41 18 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Every update writes one branch, so they go one at a time.
+  group: wec-queries-${{ github.event_name == 'pull_request' && github.ref || 'update' }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Hold the queries to their list
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 tools/wec_queries.py --check
+
+  update:
+    name: Open or update the query PR
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ${{ fromJSON(vars.HYPERCI_RUNNERS)[github.event.repository.visibility == 'public' && 'public' || 'private']['linux-x64'].light }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Take the latest release's queries
+        run: python3 tools/wec_queries.py
+
+      - name: Mint a token from the GitHub App
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.GH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open or update the PR when a query changed
+        env:
+          BRANCH: fix/wec-queries
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          queries=src/server/wec/queries
+          # Each file names its release, so a release that changed no query still differs there.
+          if git diff --quiet -I '^hyperi-io/edge-integration-windows v' -- "$queries"/*.xml; then
+            echo "No query changed"
+            gh pr close "$BRANCH" --comment "The latest release has the queries main has." || true
+            exit 0
+          fi
+          release="$(jq -r .release "$queries/queries.json")"
+          title="fix(wec): take the event queries of edge-integration-windows $release"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add "$queries"
+          git commit -m "$title"
+          # The branch is rebuilt from main on every run.
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$BRANCH"
+          if [[ -z "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]]; then
+            gh pr create --head "$BRANCH" --base main --title "$title" --body "tools/wec_queries.py wrote these files."
+          else
+            gh pr edit "$BRANCH" --title "$title"
+          fi

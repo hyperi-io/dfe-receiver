@@ -1,0 +1,149 @@
+<!--
+hyperi-io/edge-integration-windows v2.7.34, wef/hyperi-wef-medium.xml and wef/hyperi-wef-overlay-dc.xml. Written by tools/wec_queries.py.
+Copyright (c) HYPERI PTY LIMITED, licensed under the Apache License 2.0.
+
+Built on the sample subscriptions in MicrosoftDocs/windows-itpro-docs:
+
+The MIT License (MIT)
+Copyright (c) Microsoft Corporation
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial
+portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+-->
+<QueryList>
+  <Query Id="0" Path="System">
+    <!-- urgent -->
+    <!-- Anti-malware *old* events, but only detect events (cuts down noise) -->
+    <Select Path="System">*[System[Provider[@Name='Microsoft Antimalware'] and (EventID &gt;= 1116 and EventID &lt;= 1119)]]</Select>
+  </Query>
+  <Query Id="3" Path="Microsoft-Windows-TaskScheduler/Operational">
+    <!-- urgent -->
+    <!-- Task scheduler Task Registered (106),  Task Registration Deleted (141), Task Deleted (142) -->
+    <Select Path="Microsoft-Windows-TaskScheduler/Operational">*[System[Provider[@Name='Microsoft-Windows-TaskScheduler'] and (EventID=106 or EventID=141 or EventID=142 )]]</Select>
+    <Select Path="System">*[System[Provider[@Name='Microsoft-Windows-TaskScheduler'] and (EventID=106 or EventID=141 or EventID=142 )]]</Select>
+  </Query>
+  <Query Id="5" Path="System">
+    <!-- urgent -->
+    <!-- Service start failure (7000), service install (7045), new service (4697) -->
+    <Select Path="System">*[System[Provider[@Name='Service Control Manager'] and (EventID = 7000 or EventID=7045)]]</Select>
+    <Select Path="Security">*[System[(EventID=4697)]]</Select>
+  </Query>
+  <Query Id="8" Path="Security">
+    <!-- urgent -->
+    <!-- System Time Change (4616)  -->
+    <Select Path="Security">*[System[(EventID=4616)]]</Select>
+  </Query>
+  <Query Id="13" Path="System">
+    <!-- urgent -->
+    <!-- Event log service events -->
+    <Select Path="System">*[System[Provider[@Name='Microsoft-Windows-Eventlog']]]</Select>
+  </Query>
+  <Query Id="16" Path="Security">
+    <!-- urgent -->
+    <!-- Security Log cleared events (1102), EventLog Service shutdown (1100)-->
+    <Select Path="Security">*[System[(EventID=1102 or EventID = 1100)]]</Select>
+  </Query>
+  <Query Id="17" Path="System">
+    <!-- urgent -->
+    <!-- Other Log cleared events (104)-->
+    <Select Path="System">*[System[(EventID=104)]]</Select>
+  </Query>
+  <Query Id="23" Path="Security">
+    <!-- urgent -->
+    <!-- Event log service events specific to Security channel -->
+    <Select Path="Security">*[System[Provider[@Name='Microsoft-Windows-Eventlog']]]</Select>
+  </Query>
+  <Query Id="25" Path="Security">
+    <!-- urgent -->
+    <!-- New user added to local security group-->
+    <Select Path="Security">*[System[(EventID=4732)]]</Select>
+  </Query>
+  <Query Id="26" Path="Security">
+    <!-- urgent -->
+    <!-- New user added to global security group-->
+    <Select Path="Security">*[System[(EventID=4728)]]</Select>
+  </Query>
+  <Query Id="27" Path="Security">
+    <!-- urgent -->
+    <!-- New user added to universal security group-->
+    <Select Path="Security">*[System[(EventID=4756)]]</Select>
+  </Query>
+  <Query Id="28" Path="Security">
+    <!-- urgent -->
+    <!-- User removed from local Administrators group-->
+    <Select Path="Security">*[System[(EventID=4733)]] and (*[EventData[Data[@Name="TargetUserName"]="Administrators"]])</Select>
+  </Query>
+  <Query Id="31" Path="Security">
+    <!-- urgent -->
+    <!-- New User Account Created(4720), User Account Enabled (4722), User Account Disabled (4725), User Account Deleted (4726) -->
+    <Select Path="Security">*[System[(EventID=4720 or EventID=4722 or EventID=4725 or EventID=4726)]]</Select>
+  </Query>
+  <Query Id="37" Path="Microsoft-Windows-Windows Defender/Operational">
+    <!-- urgent -->
+    <!-- Modern Windows Defender event provider Detection events (1006-1009) and (1116-1119) -->
+    <Select Path="Microsoft-Windows-Windows Defender/Operational">*[System[( (EventID &gt;= 1006 and EventID &lt;= 1009) )]]</Select>
+    <Select Path="Microsoft-Windows-Windows Defender/Operational">*[System[( (EventID &gt;= 1116 and EventID &lt;= 1119) )]]</Select>
+  </Query>
+  <Query Id="42" Path="Security">
+    <!-- urgent -->
+    <!-- CA stop/Start events CA Service Stopped (4880), CA Service Started (4881), CA DB row(s) deleted (4896), CA Template loaded (4898) -->
+    <Select Path="Security">*[System[(EventID=4880 or EventID = 4881 or EventID = 4896 or EventID = 4898)]]</Select>
+  </Query>
+  <Query Id="49" Path="Security">
+    <!-- urgent -->
+    <!-- Registry modified events for Operations: New Registry Value created (%%1904), Existing Registry Value modified (%%1905), Registry Value Deleted (%%1906) -->
+    <Select Path="Security">*[System[(EventID=4657)]] and ((*[EventData[Data[@Name="OperationType"] = "%%1904"]]) or (*[EventData[Data[@Name="OperationType"] = "%%1905"]]) or (*[EventData[Data[@Name="OperationType"] = "%%1906"]]))</Select>
+  </Query>
+  <Query Id="51" Path="Microsoft-Windows-DriverFrameworks-UserMode/Operational">
+    <!-- urgent -->
+    <!-- Detect User-Mode drivers loaded - for potential BadUSB detection. -->
+    <Select Path="Microsoft-Windows-DriverFrameworks-UserMode/Operational">*[System[(EventID=2004)]]</Select>
+  </Query>
+  <Query Id="55" Path="Security">
+    <!-- urgent -->
+    <!-- Domain controllers: control access on a directory object (4662), which covers DCSync replication requests. Needs a SACL on the domain root -->
+    <Select Path="Security">*[System[(EventID=4662)]] and *[EventData[Data[@Name="AccessMask"]="0x100"]]</Select>
+  </Query>
+  <Query Id="57" Path="Security">
+    <!-- urgent -->
+    <!-- Domain controllers: Directory Services Restore Mode administrator password set (4794) -->
+    <Select Path="Security">*[System[(EventID=4794)]]</Select>
+  </Query>
+  <Query Id="58" Path="Application">
+    <!-- urgent -->
+    <!-- WEF flow test: the marker event Test-HyperiWefFlow.ps1 writes on a pilot host -->
+    <Select Path="Application">*[System[Provider[@Name='HyperI-WEF-Test']]]</Select>
+  </Query>
+  <Query Id="59" Path="Security">
+    <!-- urgent -->
+    <!-- Audit policy changed (4719) -->
+    <Select Path="Security">*[System[(EventID=4719)]]</Select>
+  </Query>
+  <Query Id="63" Path="Microsoft-Windows-Windows Firewall With Advanced Security/Firewall">
+    <!-- urgent -->
+    <!-- Firewall rule added, changed or deleted: 2004-2006 and 2033, and 2097, 2099 and 2052 on Windows 11 and Server 2022 onwards -->
+    <Select Path="Microsoft-Windows-Windows Firewall With Advanced Security/Firewall">*[System[(EventID=2004 or EventID=2005 or EventID=2006 or EventID=2033 or EventID=2052 or EventID=2097 or EventID=2099)]]</Select>
+  </Query>
+  <Query Id="65" Path="Microsoft-Windows-DNSServer/Audit">
+    <!-- urgent -->
+    <!-- DNS Server Audit: zones and records created, changed and deleted through the DNS server -->
+    <Select Path="Microsoft-Windows-DNSServer/Audit">*</Select>
+  </Query>
+  <Query Id="66" Path="Security">
+    <!-- urgent -->
+    <!-- Certificate Services changes: pending request denied (4868), certificate revoked (4870), CA permissions (4882), audit filter (4885), certificate manager settings (4890), CA property (4892), role separation (4897). Query 42 has database rows deleted (4896) -->
+    <Select Path="Security">*[System[(EventID=4868 or EventID=4870 or EventID=4882 or EventID=4885 or EventID=4890 or EventID=4892 or EventID=4897)]]</Select>
+  </Query>
+</QueryList>

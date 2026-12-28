@@ -6,6 +6,8 @@ How dfe-receiver is built, hardened and tuned, and how to point a caller at it.
 - [Protocol handlers](protocol-handlers.md)
 - [Webhook intake](webhook-setup.md)
 - [NXLog](nxlog.md) -- CE and EE configs for the HTTP, syslog and GELF listeners
+- [Windows event collection](windows-events.md) -- Windows computers push their logs over HTTPS by Group Policy, with no agent
+- [Running Windows event collection](windows-events-running.md) -- what to watch, renew and do when a computer goes quiet
 - [Zeek](zeek.md) -- Filebeat to lumberjack, Fluent Bit to fluent
 - [Suricata](suricata.md) -- Filebeat to lumberjack, Fluent Bit to fluent
 - [SNMP](snmp.md) -- polling and traps through Telegraf to the HTTP listener

@@ -1,0 +1,8 @@
+{
+  "source": "hyperi-io/edge-integration-windows",
+  "release": "v2.7.34",
+  "files": {
+    "windows-medium-urgent.xml": "2e9f600d959b6a6b2fdf583a2decddfdb8a9b81e921f4a9ca902144d1838c99d",
+    "windows-medium.xml": "11cce777e575f16fa7fdcb1ecdc2b02aa2cb769f0d4af3712c80226f7f09e1dc"
+  }
+}

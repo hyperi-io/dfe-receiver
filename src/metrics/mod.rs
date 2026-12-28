@@ -992,6 +992,11 @@ impl Metrics {
         }
     }
 
+    /// How badly Windows event collection wants another replica, from 0 to 1.
+    pub(crate) fn set_wec_pressure(&self, pressure: f64) {
+        self.scaling.set_component("wec", pressure);
+    }
+
     /// Calculate scaling pressure (0.0-100.0).
     ///
     /// Delegates to the `ScalingPressure` engine from scalo.
@@ -1295,6 +1300,106 @@ const RECEIVER_SERIES: &[SeriesSpec] = &[
          are answered unavailable until a reload builds it",
     ),
     (
+        "receiver_wec_sign_ins_total",
+        MetricType::Counter,
+        &["method", "tls", "key_exchange", "signature"],
+        "Requests Windows hosts signed in with, by method (kerberos, certificate) and what \
+         their TLS connection agreed on",
+    ),
+    (
+        "receiver_wec_sign_in_refused_total",
+        MetricType::Counter,
+        &["method", "reason"],
+        "Requests whose sign-in was refused, by method and reason",
+    ),
+    (
+        "receiver_wec_faults_total",
+        MetricType::Counter,
+        &["fault"],
+        "Faults Windows hosts were answered, by kind; retry is a batch or a request the host \
+         has to make again",
+    ),
+    (
+        "receiver_wec_characters_replaced_total",
+        MetricType::Counter,
+        &[],
+        "Characters XML forbids, replaced with U+FFFD in what Windows hosts sent",
+    ),
+    (
+        "receiver_wec_unparsed_events_total",
+        MetricType::Counter,
+        &["subscription"],
+        "Windows events with no System element that can be read, sent on as they came",
+    ),
+    (
+        "receiver_wec_dropped_events_total",
+        MetricType::Counter,
+        &["subscription"],
+        "Notices from Windows hosts that they dropped an event, one for each. A log line, at \
+         most one an hour for each host, has Windows' own running total where it sent one",
+    ),
+    (
+        "receiver_wec_host_certificates_expiring",
+        MetricType::Gauge,
+        &[],
+        "Windows hosts seen by this replica whose certificate ends within 14 days",
+    ),
+    (
+        "receiver_wec_ca_expiry_seconds",
+        MetricType::Gauge,
+        &["credential"],
+        "Seconds until the first of a row's CAs ends",
+    ),
+    (
+        "receiver_wec_kerberos_passwords_loaded",
+        MetricType::Gauge,
+        &["credential"],
+        "Passwords a Kerberos row has loaded: 0 until its secret is read, 2 during a change",
+    ),
+    (
+        "receiver_wec_kerberos_last_use_seconds",
+        MetricType::Gauge,
+        &["credential", "password"],
+        "Unix time a password last opened a ticket, by password (current, previous)",
+    ),
+    (
+        "receiver_wec_reload_failed",
+        MetricType::Gauge,
+        &["credential"],
+        "1 while a row's secret or CA files can't be read again",
+    ),
+    (
+        "receiver_wec_hosts_silent",
+        MetricType::Gauge,
+        &[],
+        "Windows hosts not heard from for longer than wec.silent_after allows, each counted for \
+         up to 14 days or until it expires. It stays as it was while the bookmark store can't be read. Every \
+         replica on Kafka counts them all",
+    ),
+    (
+        "receiver_wec_hosts_without_security",
+        MetricType::Gauge,
+        &[],
+        "Windows hosts that call and have sent no Security event, a day or more after they \
+         were asked for them. Every replica on Kafka counts them all",
+    ),
+    (
+        "receiver_wec_store_ready",
+        MetricType::Gauge,
+        &[],
+        "1 while Windows event collection runs, its bookmark store can be read and every \
+         host's writes land. At 0, hosts that start or come back wait. It is 0 where \
+         wec.enabled is off as well",
+    ),
+    (
+        "receiver_wec_bookmarks_damaged_total",
+        MetricType::Counter,
+        &[],
+        "Bookmark records that can't be read. The host sends events again, or misses the first \
+         ones of a log that began again if that is what the record said. Every replica on \
+         Kafka counts each one",
+    ),
+    (
         "receiver_retired_records_total",
         MetricType::Counter,
         &["outcome"],
@@ -1427,6 +1532,7 @@ pub(crate) mod testing {
         INSTALLED.get_or_init(|| {
             let subscriber = tracing_subscriber::fmt()
                 .with_writer(Routed)
+                .with_ansi(false)
                 .with_max_level(tracing::Level::INFO)
                 .finish();
             // Another global subscriber would already see every thread's events.

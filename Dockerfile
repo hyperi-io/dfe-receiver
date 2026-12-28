@@ -45,6 +45,8 @@ EXPOSE 9090 8080
 #   8088/tcp hec -- when config.splunk_hec.enabled is "true"
 #   9091/tcp prometheus-rw -- when config.prometheus_rw.enabled is "true"
 #   8090/tcp webhook -- when config.webhook.enabled is "true"
+#   5986/tcp wec -- when config.wec.enabled is "true"
+#   5987/tcp wec-certificate -- when config.wec.enabled is "true"
 #   514/tcp syslog -- when config.syslog.enabled is "true"
 #   514/udp syslog-udp -- when config.syslog.enabled is "true"
 #   6514/tcp syslog-tls -- when config.syslog.enabled is "true"
