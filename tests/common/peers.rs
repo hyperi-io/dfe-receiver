@@ -72,6 +72,12 @@ pub const PEER_DIR: &str = "/dfe-test";
 /// How long a container image may take to pull.
 const PEER_START_DEADLINE: Duration = Duration::from_secs(300);
 
+/// How many times a peer's container is created before the test fails.
+const CREATE_ATTEMPTS: usize = 3;
+
+/// How long to wait before creating it again.
+const CREATE_RETRY_DELAY: Duration = Duration::from_secs(5);
+
 /// How long one command in a peer may run before the test fails it.
 const EXEC_DEADLINE: Duration = Duration::from_secs(90);
 
@@ -339,7 +345,19 @@ impl Peer {
         create.extend(spec.args);
 
         let refs: Vec<&str> = create.iter().map(String::as_str).collect();
-        let created = tokio::time::timeout(PEER_START_DEADLINE, docker(&refs))
+        // `create` pulls a missing image, and a registry can fail one request with a 5xx.
+        let create_retried = async {
+            let mut created = docker(&refs).await?;
+            for _ in 1..CREATE_ATTEMPTS {
+                if created.status.success() {
+                    break;
+                }
+                tokio::time::sleep(CREATE_RETRY_DELAY).await;
+                created = docker(&refs).await?;
+            }
+            Ok::<_, String>(created)
+        };
+        let created = tokio::time::timeout(PEER_START_DEADLINE, create_retried)
             .await
             .map_err(|_| format!("{} did not pull within {PEER_START_DEADLINE:?}", spec.image))??;
         if !created.status.success() {
