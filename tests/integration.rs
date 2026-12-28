@@ -15,6 +15,9 @@
 #[allow(dead_code)]
 mod common;
 
+#[cfg(all(target_os = "linux", feature = "jemalloc"))]
+#[path = "integration/allocator.rs"]
+mod allocator;
 #[path = "integration/auth_reload.rs"]
 mod auth_reload;
 #[path = "integration/config_dotenv.rs"]
@@ -68,6 +71,8 @@ mod logstash;
 mod lumberjack;
 #[path = "integration/named_destinations.rs"]
 mod named_destinations;
+#[path = "integration/one_line.rs"]
+mod one_line;
 #[path = "integration/original_event.rs"]
 mod original_event;
 #[cfg(feature = "otlp")]

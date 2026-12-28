@@ -18,7 +18,7 @@ use axum::http::{HeaderMap, StatusCode, header::CONTENT_ENCODING};
 use bytes::Bytes;
 use scalo::compression::{Codec, Compression, CompressionError, CompressorPool};
 
-use crate::error::Error;
+use crate::error::{Error, brief};
 use crate::metrics::Metrics;
 use crate::server::charged::{GZIP_RATIO, hold_here};
 use crate::server::rows::exact;
@@ -58,11 +58,13 @@ impl EncodingError {
     }
 
     /// Count the refusal on `transport`: an unsupported encoding in
-    /// `receiver_unsupported_encoding_total`, the rest as parse failures.
-    pub fn count(&self, metrics: &Metrics, transport: &str) {
+    /// `receiver_unsupported_encoding_total`, bad gzip as a parse failure. The
+    /// layer that counts every 413 counts a body over the limit.
+    pub fn count(&self, metrics: &Metrics, transport: &'static str) {
         match self {
             Self::Unsupported(_) => metrics.inc_unsupported_encoding(transport),
-            Self::Invalid(_) | Self::TooLarge(_) => metrics.inc_parse_failure(transport),
+            Self::Invalid(_) => metrics.inc_parse_failure(transport),
+            Self::TooLarge(_) => {}
         }
     }
 }
@@ -71,7 +73,8 @@ impl From<EncodingError> for Error {
     fn from(e: EncodingError) -> Self {
         match e {
             EncodingError::Unsupported(_) => Error::UnsupportedMedia(e.to_string()),
-            _ => Error::Validation(e.to_string()),
+            EncodingError::TooLarge(_) => Error::TooLarge(e.to_string()),
+            EncodingError::Invalid(_) => Error::Validation(e.to_string()),
         }
     }
 }
@@ -95,7 +98,7 @@ pub fn decode<'a>(
         return Ok(Cow::Borrowed(body));
     }
     if !encoding.eq_ignore_ascii_case("gzip") {
-        return Err(EncodingError::Unsupported(encoding.to_string()));
+        return Err(EncodingError::Unsupported(brief(encoding)));
     }
     gunzip(body, limit)
         .map(Cow::Owned)

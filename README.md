@@ -9,7 +9,7 @@ The front door of a DFE deployment: takes events in the protocols agents already
 
 - One service for HTTP(S) JSON, Vector's gRPC sink, OTLP, Beats, Splunk HEC, syslog, Fluent Forward, GELF, Prometheus Remote Write and webhooks, so an agent keeps the protocol it speaks. Every handler normalises to JSON and hands the record to Kafka or straight to dfe-loader over gRPC.
 - Ordered routing rules that set each record's source and org from fields it has, such as `data_stream.dataset`, and pick its Kafka topic from the source.
-- A sender answered once every destination has confirmed its records, on by default for each listener that can hold its answer. `POST /ingest` answers 202 when the batch is accepted, 503 with `Retry-After` when it cannot take it, and 413 over the body limit, 10,485,760 bytes by default.
+- A sender answered once every destination has confirmed its records, on by default for each listener that can hold its answer. `POST /ingest` answers 200 once the batch is confirmed, or taken where acknowledgements are off, 503 with `Retry-After` when it cannot take it, and 413 over the body limit, 10,485,760 bytes by default.
 - Each record's org held to what its sender may use. A credential or listener bound in `ingest_bindings` lands in its bound orgs alone, and an unbound sender in the deployment's default org.
 - Header, bearer token and mTLS authentication.
 - Built on [scalo](https://github.com/hyperi-io/scalo-rs), so config, logs, metrics, health probes and memory backpressure work the way they do in every DFE Rust service.

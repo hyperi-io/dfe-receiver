@@ -5,9 +5,9 @@ How the published binary is optimised, the dials that change throughput at run t
 It also holds the `instr` bench's instruction counts for the ingest paths. Every count table shares this provenance:
 
 - CPU: x86_64. The bench host is a 12th-generation Intel Core mobile CPU with performance and efficiency cores, the run pinned to one logical CPU on each of two performance cores, their SMT siblings idle. DFE's default nodes are arm64 and there is no arm64 bench host, so there are no arm64 counts.
-- Host for the current rows: a build VM on an AMD EPYC 7302 (Zen 2, one thread a vCPU), unpinned. They are provisional, instruction counts only, and stay out of the TSV until the bench host counts them. Each is one read of one build, with no noise floor or build floor measured.
+- Host for the current rows: a 13th-generation Intel Core mobile CPU, pinned as above under the bench lease, each the median of three or more runs. They stay provisional and out of the TSV, because no reading shows the host was free of other jobs throughout.
 - Build: the `bench` profile, which is the release profile's opt-level 3 and one codegen unit with thin LTO and unwinding panics. The shipped release build adds fat LTO, PGO and BOLT and aborts on panic, so a count here is not the shipped binary's.
-- Allocator: jemalloc, through the `jemalloc` feature, as shipped.
+- Allocator: jemalloc, through the `jemalloc` feature, as shipped but for its background thread, which the bench turns off.
 - Runner: Gungraun and `gungraun-runner` at the version `Cargo.lock` resolves, recorded with each row.
 - Backend and event: Gungraun's perf backend in direct mode, counting `instructions:u`. That is every userspace instruction any thread of the process runs between the start and the end of an arm's iterations.
 
@@ -57,12 +57,14 @@ W1 is one HTTP POST body of B = 100 NDJSON records, cycled from 4 Elastic Agent 
 
 | Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint | Standing | Cold | Runs |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `control_copy_batch_b100` | A copy of each record, the drift check no receiver change touches | control | 20,000 | 100 | batch | 26,224 | - | 71787d5 | 11377643564894113087 | provisional (#1613) | no | none |
-| `split_batch_b100` | The NDJSON split, one payload a record | ndjson | 20,000 | 100 | batch | 463,520 | - | 71787d5 | 11377643564894113087 | provisional (#1613) | no | none |
-| `depth_batch_b100` | The nesting-depth check | ndjson | 20,000 | 100 | batch | 558,669 | - | 71787d5 | 11377643564894113087 | provisional (#1613) | no | none |
-| `validate_batch_b100` | Validation as a JSON object | ndjson | 20,000 | 100 | batch | 1,084,785 | - | 71787d5 | 11377643564894113087 | provisional (#1613) | no | none |
-| `route_batch_b100` | The `_org_id` and original-event strips, the rules, the org clamp and the header fields | ndjson, sent | 20,000 | 100 | batch | 4,196,386 | - | 71787d5 | 11377643564894113087 | provisional (#1613) | no | none |
-| `pipeline_batch_b100` | The pipeline's own batch handling and dispatch to the discard destination | ndjson, sent, discard | 20,000 | 100 | batch | 4,303,882 | - | 71787d5 | 11377643564894113087 | provisional (#1613, #1751) | no | none |
+| `control_copy_batch_b100` | A copy of each record, the drift check no receiver change touches | control | 20,000 | 100 | batch | 25,579 | - | 5e36b7e | 11377643564894113087 | provisional (#1751) | no | none |
+| `split_batch_b100` | The NDJSON split, one payload a record | ndjson | 20,000 | 100 | batch | 463,805 | - | 5e36b7e | 11377643564894113087 | provisional (#1751) | no | none |
+| `split_events_batch_b100` | The split of the same records in an object of `events` | events | 20,000 | 100 | batch | 997,887 | - | 979b329 | 11377643564894113087 | provisional (#1751) | no | none |
+| `depth_batch_b100` | The nesting-depth check | ndjson | 20,000 | 100 | batch | 558,953 | - | 979b329 | 11377643564894113087 | provisional (#1751) | no | none |
+| `validate_batch_b100` | Validation as a JSON object | ndjson | 20,000 | 100 | batch | 1,108,171 | - | 979b329 | 11377643564894113087 | provisional (#1751) | no | none |
+| `route_batch_b100` | The `_org_id` and original-event strips, the rules, the org clamp and the header fields | ndjson, sent | 20,000 | 100 | batch | 3,040,656 | - | 979b329 | 11377643564894113087 | provisional (#1751) | no | none |
+| `route_lines_batch_b100` | The same stages on records printed over several lines, each made one line | events, printed, sent | 20,000 | 100 | batch | 3,932,184 | - | 979b329 | 11377643564894113087 | provisional (#1751) | no | none |
+| `pipeline_batch_b100` | The pipeline's own batch handling and dispatch to the discard destination | ndjson, sent, discard | 20,000 | 100 | batch | 3,149,183 | - | 979b329 | 11377643564894113087 | provisional (#1751) | no | none |
 
 The pipeline arm runs the pipeline on a current-thread Tokio runtime, one `block_on` a batch, with `loader.transport: memory`. The receiver maps that to an in-process sink that drops each routed record at dispatch, with no buffer and no scalo transport behind it. That sink has no tap and the pipeline stamps each record with the clock, so the pipeline arms check their count with no digest. The HTTP listener holds its answer, so each batch runs under a timeout on the runtime's timer: the arm is interference-sensitive and every verdict on it stays provisional. Outside every arm: the socket, the HTTP handler's admission check, its request metrics, the gzip decode and the gRPC or Kafka wire framing.
 
@@ -72,26 +74,26 @@ W2 is a syslog TCP stream: B = 100 lines off one TCP read, cycled from 8 lines (
 
 | Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint | Standing | Cold | Runs |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `control_copy_batch_b100` | A copy of each line, the drift check no receiver change touches | control | 20,000 | 100 | batch | 17,077 | - | 71787d5 | 10103384585704683555 | provisional (#1613) | no | none |
-| `frame_lf_batch_b100` | RFC 6587 framing of an LF-delimited stream | lf | 20,000 | 100 | batch | 42,793 | - | 71787d5 | 10103384585704683555 | provisional (#1613) | no | none |
-| `frame_octet_batch_b100` | RFC 6587 framing of an octet-counted stream | octet | 20,000 | 100 | batch | 40,779 | - | 71787d5 | 10103384585704683555 | provisional (#1613) | no | none |
-| `convert_batch_b100` | The text decode and the RFC 3164 or RFC 5424 parse to JSON | lf, 3164 and 5424 | 20,000 | 100 | batch | 1,118,798 | - | 71787d5 | 10103384585704683555 | provisional (#1613) | no | none |
-| `route_batch_b100` | The depth check, validation, the strips, the rules, the org clamp and the header fields | lf, 3164 and 5424, built | 20,000 | 100 | batch | 3,283,970 | - | 71787d5 | 10103384585704683555 | provisional (#1613) | no | none |
-| `pipeline_batch_b100` | The pipeline's own batch handling and dispatch to the discard destination | lf, 3164 and 5424, built, discard | 20,000 | 100 | batch | 3,384,139 | - | 71787d5 | 10103384585704683555 | provisional (#1613) | no | none |
+| `control_copy_batch_b100` | A copy of each line, the drift check no receiver change touches | control | 20,000 | 100 | batch | 17,308 | - | 979b329 | 10103384585704683555 | provisional (#1751) | no | none |
+| `frame_lf_batch_b100` | RFC 6587 framing of an LF-delimited stream | lf | 20,000 | 100 | batch | 40,493 | - | 979b329 | 10103384585704683555 | provisional (#1751) | no | none |
+| `frame_octet_batch_b100` | RFC 6587 framing of an octet-counted stream | octet | 20,000 | 100 | batch | 38,156 | - | 979b329 | 10103384585704683555 | provisional (#1751) | no | none |
+| `convert_batch_b100` | The text decode and the RFC 3164 or RFC 5424 parse to JSON | lf, 3164 and 5424 | 20,000 | 100 | batch | 1,126,057 | - | 979b329 | 10103384585704683555 | provisional (#1751) | no | none |
+| `route_batch_b100` | The depth check, validation, the strips, the rules, the org clamp and the header fields | lf, 3164 and 5424, built | 20,000 | 100 | batch | 2,978,153 | - | 979b329 | 10103384585704683555 | provisional (#1751) | no | none |
+| `pipeline_batch_b100` | The pipeline's own batch handling and dispatch to the discard destination | lf, 3164 and 5424, built, discard | 20,000 | 100 | batch | 3,079,482 | - | 979b329 | 10103384585704683555 | provisional (#1751) | no | none |
 
 The pipeline arm runs as W1's does and checks its count alone, but syslog answers at enqueue, so no batch waits on the timer and the arm isn't interference-sensitive. Outside every arm: the socket read, the listener's per-frame metrics and the hold loop around the pipeline.
 
 W2 path files: `src/server/syslog/framing.rs`, `src/server/frame_scan.rs`, `src/server/syslog/mod.rs` (the text decode), `src/server/syslog/convert.rs`, `src/server/time_text.rs`, `src/server/raw_capture.rs`, and W1's `src/validation/`, `src/routing/`, `src/tenancy.rs`, `src/pipeline/` and `src/metrics/mod.rs`.
 
-W3 is one HTTP POST body of B = 100 records dfe-fetcher relayed, cycled from 4 (`benches/instr/fixtures/w3/events.ndjson`). Each holds a `_timestamp_received`, a `_source` or an `_org_id` of its own, so the header write replaces it and parks the sender's value. One takes the byte swap and three the parse fallback, which `receiver_header_replaced_total{path}` counts.
+W3 is one HTTP POST body of B = 100 records dfe-fetcher relayed, cycled from 4 (`benches/instr/fixtures/w3/events.ndjson`). Each holds a `_timestamp_received`, a `_source` or an `_org_id` of its own, so the header write replaces it and parks the sender's value. One takes the byte swap and three the splice, which `receiver_header_replaced_total{path}` counts.
 
 | Arm | Adds | Path | N | B | Unit | Instructions a batch | CPU time | Revision | Fixture fingerprint | Standing | Cold | Runs |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `control_copy_batch_b100` | A copy of each record, the drift check no receiver change touches | control | 20,000 | 100 | batch | - | - | - | - | none | no | none |
-| `split_batch_b100` | The NDJSON split, one payload a record | ndjson | 20,000 | 100 | batch | - | - | - | - | none | no | none |
-| `route_batch_b100` | The strips, the rules, the org clamp and the header fields, the sender's values replaced | ndjson, relayed, replaced | 20,000 | 100 | batch | - | - | - | - | none | no | none |
+| `control_copy_batch_b100` | A copy of each record, the drift check no receiver change touches | control | 20,000 | 100 | batch | 14,888 | - | 979b329 | 3933362418750683004 | provisional (#1751) | no | none |
+| `split_batch_b100` | The NDJSON split, one payload a record | ndjson | 20,000 | 100 | batch | 106,307 | - | 979b329 | 3933362418750683004 | provisional (#1751) | no | none |
+| `route_batch_b100` | The strips, the rules, the org clamp and the header fields, the sender's values replaced | ndjson, relayed, replaced | 20,000 | 100 | batch | 2,640,436 | - | 979b329 | 3933362418750683004 | provisional (#1751) | no | none |
 
-W3 runs W1's stages on other records, so its path files are W1's, and `src/routing/header.rs` (`Header::write`, `swap` and `rewrite`) is the code it exists for. The rows have no counts yet, as no quiet-host `table` run has read them.
+W3 runs W1's stages on other records, so its path files are W1's, and `src/routing/header.rs` (`Header::write`, `swap` and `rewrite`) is the code it exists for.
 
 ## The build
 

@@ -401,8 +401,8 @@ async fn remote_write_answers_503_when_part_of_a_write_is_not_taken() {
     assert_eq!(metrics.get_requests_success(), 0);
 }
 
-/// The webhook answers 503 when part of an array body was not taken. It used
-/// to answer 202 once any record landed.
+/// The webhook answers 503 when part of an array body was not taken, though
+/// other records of it landed.
 #[tokio::test]
 async fn webhook_answers_503_when_part_of_a_body_is_not_taken() {
     const SECRET: &str = "a-static-shared-secret";
@@ -636,6 +636,39 @@ async fn grpc_push_answers_invalid_argument_for_a_record_refused_for_good() {
 
     assert_eq!(code, tonic::Code::InvalidArgument);
     assert_eq!(metrics.get_requests_success(), 0);
+}
+
+/// The gRPC push listener counts a push in an encoding it doesn't read, which
+/// tonic answers `UNIMPLEMENTED`, and no other.
+#[tokio::test]
+async fn grpc_push_counts_an_encoding_it_does_not_read() {
+    let config = requiring_config();
+    let pipeline = pipeline_for(&config).await;
+    let (addr, shutdown, metrics) = grpc_listener(config, pipeline).await;
+
+    let client = reqwest::Client::builder().http2_prior_knowledge().build();
+    let client = client.unwrap();
+    for (name, status, counted) in [
+        ("identity", "0", 0),
+        ("gzip", "0", 0),
+        ("zstd", "12", 1),
+        ("GZIP", "12", 2),
+    ] {
+        let answer = client
+            .post(format!("http://{addr}/vector.Vector/PushEvents"))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .header("grpc-encoding", name)
+            .body(vec![0_u8; 5])
+            .send()
+            .await
+            .unwrap();
+        // A status that follows an answer is in trailers, which reqwest drops.
+        let got = answer.headers().get("grpc-status");
+        assert_eq!(got.map_or("0", |v| v.to_str().unwrap()), status, "{name}");
+        assert_eq!(metrics.get_unsupported_encoding_total(), counted, "{name}");
+    }
+    shutdown.cancel();
 }
 
 // ---------------------------------------------------------------------------

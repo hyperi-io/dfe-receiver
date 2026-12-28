@@ -15,8 +15,10 @@
 //! the loader's ClickHouse JSON column reject the whole record. Every other
 //! member keeps its bytes.
 
+use std::fmt::NumBuffer;
+
 use bytes::Bytes;
-use scalo::grippo::json::{Edit, KeyError, KeyIndex, Park, Spliced, Text};
+use scalo::grippo::json::{Edit, KeyError, KeyIndex, Members, Park, Spliced, Text};
 use scalo::rules::Lookup;
 use sonic_rs::get_from_slice;
 
@@ -168,7 +170,7 @@ pub(super) fn value_span(raw: &[u8], field: &str) -> Option<(usize, usize)> {
 
 /// Swap the value at `at` for `ms` in the record's bytes, keep the value it
 /// held as `_timestamp_received_original`, and append the rest. Falls back to
-/// the parse when `at` is not a value inside the record's braces.
+/// [`rewrite`] when `at` is not a value inside the record's braces.
 fn swap(raw: &Bytes, header: &Header<'_>, ms: u128, (start, end): (usize, usize)) -> Result<Bytes> {
     let close = raw.iter().rposition(|&b| b == b'}');
     let (Some(close), Some(held)) = (close, raw.get(start..end)) else {
@@ -177,16 +179,16 @@ fn swap(raw: &Bytes, header: &Header<'_>, ms: u128, (start, end): (usize, usize)
     if start == 0 || end > close {
         return rewrite(raw, header);
     }
-    let mut own = Vec::with_capacity(39);
-    push_decimal(&mut own, ms);
+    let mut digits = NumBuffer::new();
+    let own = ms.format_into(&mut digits).as_bytes();
     let mut out = Appender {
         buf: Vec::with_capacity(raw.len() + held.len() + APPEND_RESERVE * 2),
         comma: true,
     };
     out.buf.extend_from_slice(&raw[..start]);
-    out.buf.extend_from_slice(&own);
+    out.buf.extend_from_slice(own);
     out.buf.extend_from_slice(&raw[end..close]);
-    if held != own.as_slice() {
+    if held != own {
         out.key(RECEIVED_ORIGINAL);
         out.buf.extend_from_slice(held);
     }
@@ -229,7 +231,9 @@ fn append(payload: Bytes, header: &Header<'_>) -> Bytes {
     out.buf.extend_from_slice(&raw[..close]);
     if let Some(ms) = received {
         out.key(RECEIVED_FIELD);
-        push_decimal(&mut out.buf, ms);
+        let mut digits = NumBuffer::new();
+        out.buf
+            .extend_from_slice(ms.format_into(&mut digits).as_bytes());
     }
     if let Some(source) = source {
         out.key(SOURCE_FIELD);
@@ -263,15 +267,11 @@ impl Appender {
 
 /// Splice the fields into a record that holds one with another value.
 fn rewrite(payload: &Bytes, header: &Header<'_>) -> Result<Bytes> {
-    let failed = |e: KeyError| Error::Validation(format!("record header cannot be rewritten: {e}"));
-    let mut received = Vec::new();
-    if let Some(ms) = header.received.ms() {
-        push_decimal(&mut received, ms);
-    }
+    let failed = |e| unspliced("record header cannot be rewritten", &e);
+    let mut digits = NumBuffer::new();
     let mut edits = Vec::with_capacity(3);
-    if !received.is_empty() {
-        let digits = std::str::from_utf8(&received).unwrap_or_default();
-        let value = Text::json(digits).map_err(failed)?;
+    if let Some(ms) = header.received.ms() {
+        let value = Text::json(ms.format_into(&mut digits)).map_err(failed)?;
         edits.push(Edit::set(RECEIVED_FIELD, value, Park::IfChanged(PARK)));
     }
     for (field, write) in [(SOURCE_FIELD, header.source), (ORG_FIELD, header.org)] {
@@ -284,9 +284,14 @@ fn rewrite(payload: &Bytes, header: &Header<'_>) -> Result<Bytes> {
         };
         edits.push(Edit::set(field, Text::string(value), park));
     }
-    splice(payload, &edits).map_err(|e| match e {
-        KeyError::NotAnObject(_) => Error::Validation(NOT_AN_OBJECT.into()),
-        e => failed(e),
+    splice(payload, &edits).map_err(failed)
+}
+
+/// The error for a record `why` applies to, by what stopped its splice.
+pub(super) fn unspliced(why: &str, e: &KeyError) -> Error {
+    Error::Validation(match e {
+        KeyError::NotAnObject(_) => NOT_AN_OBJECT.into(),
+        e => format!("{why}: {e}"),
     })
 }
 
@@ -297,26 +302,19 @@ pub(super) fn splice(payload: &Bytes, edits: &[Edit<'_>]) -> std::result::Result
     let mut members = index.read(payload)?;
     // A read checks a value's extent only, and a record that does not parse is rejected.
     members.check()?;
-    let mut out = Vec::new();
-    Ok(match members.splice(edits, &mut out)? {
-        Spliced::Unchanged(_) => payload.clone(),
-        Spliced::Written(_) => Bytes::from(out),
-    })
+    Ok(written(&mut members, edits)?.map_or_else(|| payload.clone(), Bytes::from))
 }
 
-/// Append `n` in decimal, with no allocation.
-fn push_decimal(buf: &mut Vec<u8>, mut n: u128) {
-    let mut digits = [0u8; 39];
-    let mut at = digits.len();
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    buf.extend_from_slice(&digits[at..]);
+/// The object with `edits` made, `None` where they change nothing.
+pub(super) fn written(
+    members: &mut Members<'_, '_>,
+    edits: &[Edit<'_>],
+) -> std::result::Result<Option<Vec<u8>>, KeyError> {
+    let mut out = Vec::new();
+    Ok(match members.splice(edits, &mut out)? {
+        Spliced::Unchanged(_) => None,
+        Spliced::Written(_) => Some(out),
+    })
 }
 
 /// Append `s` as a quoted JSON string literal.
@@ -470,7 +468,7 @@ mod tests {
         );
     }
 
-    /// A span that is not a value inside the braces falls back to the parse.
+    /// A span that is not a value inside the braces falls back to the splice.
     #[test]
     fn a_swap_at_no_value_falls_back_to_the_parse() {
         let record = r#"{"_timestamp_received":5}"#;
@@ -587,15 +585,6 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(value["_org_id"], "acme");
         assert!(value.get("_source_original").is_none(), "{out}");
-    }
-
-    #[test]
-    fn the_received_time_is_written_in_decimal() {
-        let mut buf = Vec::new();
-        push_decimal(&mut buf, 0);
-        buf.push(b' ');
-        push_decimal(&mut buf, 1_760_000_000_123);
-        assert_eq!(buf, b"0 1760000000123");
     }
 
     /// A replaced field is spliced: every other member keeps its bytes, so a

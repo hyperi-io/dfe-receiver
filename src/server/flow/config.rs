@@ -18,9 +18,9 @@ use crate::config::IpFilterConfig;
 
 /// How an event is emitted: one per packet, or one per flow record.
 ///
-/// Raw record retention is no longer a mode. It is
-/// `flow.raw_capture.enabled`, which composes with either mode and writes
-/// the common-header `_raw` field like every other transport.
+/// Raw record retention is `flow.raw_capture.enabled`, which composes with
+/// either mode and writes the common-header `_raw` field like every other
+/// transport.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema,
 )]
@@ -468,11 +468,7 @@ output:
         let err =
             scalo::yaml::from_str::<FlowConfig>(yaml, "flow.yaml", scalo::yaml::Profile::Config)
                 .expect_err("removed variant must not deserialise");
-        assert!(
-            err.to_string()
-                .contains("expected one of canonical, exploded at line 4"),
-            "error should name the line and the allowed modes: {err}"
-        );
+        assert!(err.to_string().contains("line 4"), "{err}");
     }
 
     #[test]

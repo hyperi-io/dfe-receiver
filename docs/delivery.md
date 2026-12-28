@@ -111,7 +111,7 @@ Each listener's answer, and the protocol rule behind it, is in [internals.md](in
 
 A listener with an answer in its protocol holds it until every destination confirmed the request's records: a Kafka delivery report, a gRPC destination's answer, or a dead-letter write the DLQ confirmed. That is `acknowledgements.enabled`, default on, per listener: `server`, `grpc`, `otlp`, `splunk_hec`, `lumberjack`, `fluent`, `webhook`, `prometheus_rw`. Syslog, GELF and flow have no answer to hold.
 
-A held answer waits for the destination and bypasses the buffer, and an enqueue answer is given at once. At shutdown, a request still held 2 s after it started is answered with the retryable refusal. Each HTTP, gRPC and raw TCP listener gives its connections 3 s to finish, then closes the rest unanswered.
+A held answer waits for the destination and bypasses the buffer, and an enqueue answer is given at once. Once shutdown starts, a request still held 2 s later gets the retryable answer. Each HTTP, gRPC and raw TCP listener gives its connections 3 s to finish, then closes the rest unanswered.
 
 ```mermaid
 ---
@@ -217,11 +217,11 @@ The hold sits short of the listener's request timeout or a gRPC sender's `grpc-t
 
 | Bound | Default | Source |
 |---|---|---|
-| The hold | 25 s | `MAX_HOLD`, `src/pipeline/acks.rs` |
+| The hold | 25 s | `max_hold`, `src/pipeline/acks.rs` |
 | The hold for OTLP HTTP exports | 9 s, under the OTel exporters' 10 s | `otlp.http_max_hold_ms` |
-| `message.timeout.ms` of the producer for held answers, unless the operator set one | 20 s | `HELD_MESSAGE_TIMEOUT`, `src/pipeline/acks.rs` |
+| `message.timeout.ms` of the producer for held answers, unless the operator set one | 20 s | `next_hop_deadline`, `src/pipeline/acks.rs` |
 | `topic.metadata.propagation.max.ms` of the producer for held answers, unless the operator set one: how long a topic the cluster does not serve is waited for | 2 s | `HELD_TOPIC_PROPAGATION`, `src/sink/kafka/mod.rs` |
-| A gRPC destination's send deadline | 20 s | `NEXT_HOP_DEADLINE_MS`, and `loader.timeout_ms` for the loader |
+| A gRPC destination's send deadline | 20 s | `next_hop_deadline`, `src/pipeline/acks.rs`, and `loader.timeout_ms` for the loader |
 
 A listener holds at most a quarter of the memory limit in unanswered bytes, 256 MiB when the guard reports no limit, and answers a request past it with the retry signal. Admission, that ceiling and the `transport_ack_*` metrics are scalo's `Tickets`, behind the pipeline's pressure brake and memory lease. The lease answers the retry signal to a request the brake let through whose bytes would take the memory guard's usage reading past the memory limit.
 
@@ -229,15 +229,29 @@ A listener holds at most a quarter of the memory limit in unanswered bytes, 256 
 
 No listener answers success for a record the pipeline did not take: a sender that reads a false success discards the record, and nothing downstream can recover it. A failure is final only when the record itself is at fault -- malformed, over a destination's size ceiling, or sent without valid credentials. Anything else tells the sender to retry, in its protocol's terms, and a batch stops at the first record not taken. The sender resends the whole request, so the records taken before it arrive twice: duplicates, never loss.
 
-A delivery report that rejects the record itself for good -- the same codes that take a spooled record off the spool, below -- is answered exactly as librdkafka refusing it at enqueue is: accepted once the DLQ holds it, refused for good (400 on HTTP) where no DLQ can, and retryable where the DLQ rejects the write. Neither path is retried forever. A listener answering at enqueue gives the same answer for a record librdkafka rejects at enqueue. A dead-lettered record adds nothing to `usage_ingested_bytes_total`, unless its sender was answered before the destination rejected it.
+A delivery report that rejects the record itself for good -- the same codes that take a spooled record off the spool, below -- is answered exactly as librdkafka refusing it at enqueue is. The sender is told it was accepted once the DLQ holds it, that it was rejected (400 on HTTP) where no DLQ can, and to retry where the DLQ rejects the write. Neither path is retried forever. A listener answering at enqueue gives the same answer for a record librdkafka rejects at enqueue. A dead-lettered record adds nothing to `usage_ingested_bytes_total`, unless its sender was answered before the destination rejected it.
 
 ## Answers given at enqueue
 
-With `acknowledgements.enabled: false` a listener answers once the record is queued. `receiver_kafka_sends_total` is what librdkafka queued, `receiver_kafka_delivered_total` what a broker acknowledged, and `receiver_kafka_delivery_failures_total{reason}` what no broker confirmed. `pipeline_delivery_guarantee{listener,guarantee,reason}` reports what each listener gives: its weakest reachable leg, so a gRPC destination declared `confirms_delivery: false` (the archiver's direct listener answers on receipt) makes every held listener `best_effort`.
+With `acknowledgements.enabled: false` a listener answers once the record is queued, so a 200 from `/ingest` or a webhook says it was taken, not confirmed. `receiver_kafka_sends_total` is what librdkafka queued, `receiver_kafka_delivered_total` what a broker acknowledged, and `receiver_kafka_delivery_failures_total{reason}` what no broker confirmed. `pipeline_delivery_guarantee{listener,guarantee,reason}` reports what each listener gives: its weakest reachable leg, so a gRPC destination declared `confirms_delivery: false` (the archiver's direct listener answers on receipt) makes every held listener `best_effort`.
 
-Records answered at enqueue have no resend behind them, so beside a held listener they get a separate producer on librdkafka's default timeout. The sink queues again every one librdkafka gives up on with a message timeout, a topic the cluster does not serve or an authorisation failure (`receiver_kafka_resends_total`), and later records wait in the buffer in front. Any other broker refusal is final: the record goes to the DLQ, or is dropped and counted where there is none. While the DLQ rejects the write the record is kept and later records wait in the buffer. What is still queued at exit is lost.
+Records answered at enqueue have no resend behind them, so beside a held listener they get a separate producer on librdkafka's default timeout. The sink queues again every one librdkafka gives up on with a message timeout, a topic the cluster doesn't serve or an authorisation failure (`receiver_kafka_resends_total`), and later records wait in the buffer in front.
 
-The sink builds a `ThreadedProducer` instead of using scalo's `KafkaProducer`, because scalo hard-codes a `ProducerContext` with no injection point and a delivery report needs one. Its librdkafka config still comes from scalo's `producer_client_config`, over the `PRODUCER_HIGH_THROUGHPUT` profile, so the precedence is scalo's -- profile defaults, then the sizing surface, then `librdkafka_overrides`, which wins.
+After a size refusal each record of the batch is sent once more on its own. Any other broker refusal is final: the record goes to the DLQ, or is dropped and counted where there is none. While the DLQ rejects the write the record is kept, and later records wait once 1,000 records or 16 MiB are kept that way. The DLQ closes after the sinks flush at shutdown. What is still queued at exit is lost.
+
+## The dead-letter queue
+
+The file DLQ keeps a record whole up to just under three quarters of `routing.dlq.file_max_bytes`, 24 MiB by default, and never less than 1 KiB. A Kafka-only DLQ keeps 512 KiB of a payload. A longer record is cut to that where its sender was already answered, or sends on a protocol with no refusal (syslog, GELF, Lumberjack, Fluent Forward). Any other sender hears it rejected.
+
+A Fluent Forward message that isn't one, and an entry that isn't a time and a map, go to the DLQ as they came. An entry past the memory one request may take goes as its first 4 KiB. The ack follows once the DLQ has them, or once they count in `receiver_records_dropped_total{reason="rejected"}` where no DLQ can hold them. The connection closes on a value that isn't an array, once that one is kept. It closes on bytes that aren't MessagePack too, and those aren't kept.
+
+The DLQ file rotates each day, and before a write that would take it past `routing.dlq.file_max_bytes` (32 MiB). Rotated files past `routing.dlq.file_max_files` (29) are deleted, the oldest first, and so is any over 30 days old when the file next rotates. So the directory holds up to 30 files, 960 MiB, inside the 1 GiB limit of the volume the chart mounts, past which Kubernetes evicts the pod. A busy DLQ gets there before 30 days, so raise the two together with the volume's limit to keep more.
+
+What a Kafka DLQ can't deliver comes back to the file in one write, and `mode: fan_out` writes each batch the broker gets to the file in one. Either may pass `file_max_bytes`. The DLQ's Kafka producer queues half of `file_max_bytes`, at most 64 MiB and whatever `kafka.librdkafka_overrides` says, so what comes back fits a file at the defaults.
+
+## The Kafka producer
+
+The sink builds a `ThreadedProducer` instead of using scalo's `KafkaProducer`, because a delivery report has to settle the record it is for, and a report through scalo's `ProducerContext` doesn't say which that is. Its librdkafka config still comes from scalo's `producer_client_config`, over the `PRODUCER_HIGH_THROUGHPUT` profile, so the precedence is scalo's -- profile defaults, then the sizing surface, then `librdkafka_overrides`, which wins.
 
 ## Buffering is for answers given at enqueue
 
@@ -253,4 +267,4 @@ A spooled record stays on the spool until its destination confirms it: for the b
 
 A delivery report that rejects the record itself for good (invalid record or timestamp, invalid topic, unknown partition) takes it off the spool through the DLQ like any other refused record, and any other failed report keeps it spooled. A topic or cluster authorisation failure is the receiver's ACL, not the record, so it keeps the record as well. A topic the cluster does not serve is not refused for good either, because a just-created or unpropagated topic reads the same as one that never exists. Its records stay spooled, and a record answered at enqueue is queued again, until the topic is served. A topic that never exists shows as a sampled ERROR log and `receiver_kafka_delivery_failures_total{reason="UnknownTopicOrPartition"}`, with no give-up. A held record for it is answered retryable, and for 5 s after each such report the next ones are refused unsent, so a sender hears at once and other topics' records are not held up. The sink as a whole stays healthy.
 
-A broker's size refusal fails the whole batch librdkafka sent, records that fit included, so each record of that batch is produced again in its own request. One refused alone is rejected for good. librdkafka rejects a record over its `message.max.bytes` at enqueue. A buffered record a destination rejects for good leaves once the DLQ confirms the write. Until the DLQ takes it, it stays at the front and holds up the records behind it: its sender was answered at enqueue, so dropping it would be loss.
+A broker's size refusal fails the whole batch librdkafka sent, records that fit included, so each record of that batch is produced again in its own request. A record the broker refuses on its own is final. librdkafka rejects a record over its `message.max.bytes` at enqueue. A topic or broker limit below that shows as a steady flow of dead letters, or of drops where there is no DLQ, until the two agree. A buffered record a destination rejects for good leaves once the DLQ confirms the write. Until the DLQ takes it, it stays at the front and holds up the records behind it: its sender was answered at enqueue, so dropping it would be loss.

@@ -28,13 +28,32 @@ A syslog line on HEC `/raw` or `/ingest` is taken as `syslog`, and its body is d
 
 ## Syslog parsing
 
-An RFC 3164 token is the app name when it reads `name:` or `name[pid]:`, with the name drawn from ASCII alphanumerics and `-_./`. Anything else stays at the front of `message`, so a tagless PAN-OS line keeps its whole CSV body and FortiGate keeps its leading `date=`. A Cisco sequence number (`123456:`) is kept in `sequence`, and the zone name a stamp ends with (`EST:`) in `timezone`. A `*` or `.` clock marker is read past. A `UTC` or `GMT` stamp is read as UTC. Any other zone name is read in `syslog.timezone`, because `EST`, `CST` and `IST` each name more than one offset, so a device stamping its own zone needs `syslog.timezone` set to that zone's current offset. A fixed offset does not follow daylight saving. Compare `timezone` with the setting to spot a mismatch. With no fractional seconds, a zone name is recognised when it is `UTC`, `MSK` or three to five capitals ending in `T`, and a `%` mnemonic follows it. Fractional seconds are kept on any 3164 stamp, host or no host. A stamp with no zone is read in `syslog.timezone` (default `UTC`), never the receiver's local zone. A PRI with no parseable header after it still gives the facility and severity, and stays out of `message`.
+An RFC 3164 token is the app name when it reads `name:` or `name[pid]:`, with the name drawn from ASCII alphanumerics and `-_./`. Anything else stays at the front of `message`, so a tagless PAN-OS line keeps its whole CSV body and FortiGate keeps its leading `date=`. A Cisco sequence number (`123456:`) is kept in `sequence`, and the zone name a stamp ends with (`EST:`) in `timezone`. A `*` or `.` clock marker is read past.
+
+A `UTC` or `GMT` stamp is read as UTC. Any other zone name is read in `syslog.timezone`, because `EST`, `CST` and `IST` each name more than one offset, so a device stamping its own zone needs `syslog.timezone` set to that zone's current offset. A fixed offset doesn't follow daylight saving. Compare `timezone` with the setting to spot a mismatch.
+
+A name before a colon is a zone when two of three hold: the stamp has fractional seconds, the name is `UTC`, `MSK` or three to five capitals ending in `T`, and a `%` mnemonic follows it. Otherwise it is the host. Fractional seconds are kept on any 3164 stamp, host or no host. A stamp with no zone is read in `syslog.timezone` (default `UTC`), never the receiver's local zone. A PRI with no parseable header after it still gives the facility and severity, and stays out of `message`.
 
 RFC 5424 structured data that does not parse, like `[x@1 k=v]`, stays in `message` as sent, and the elements that did parse still land in `structured_data`. A byte order mark at the start of the message and NUL bytes at its end are dropped.
 
+## Syslog over TCP and UDP
+
 On TCP and TLS a frame is octet-counted (RFC 6587) when it opens with a count, one space and the `<` of a PRI. Anything else is an LF-terminated line, so a line opening with digits, like `2026 Oct 11 ...`, is never read as a count. A message over `syslog.max_message_size` is skipped and counted as dropped (reason `oversize`), and the connection goes on: an octet-counted one by its count, a line up to its LF. A count over `syslog.max_frame_size` (default 256 KiB) is not trusted as a count, and that frame is read as a line.
 
-Syslog UDP reads every datagram ready on a wake, up to `syslog.udp_batch_size` (default 64), in batched receive calls, and hands them to the pipeline as one batch. Up to `syslog.udp_queue_size` bytes of datagrams (default 16 MiB) wait for the pipeline, per UDP listener, on top of the pod's other memory, and a read that finds the queue full is counted as dropped, reason `queue_full`. Its socket asks for a `syslog.udp_recv_buffer_size` receive buffer (default 8 MiB), and logs a warning when `net.core.rmem_max` grants less. Datagrams the kernel drops for a full buffer are read from `/proc/net/udp` every 10 seconds and counted as dropped, reason `kernel`. Syslog TCP settles every frame one read brought in with a single hold on the pipeline.
+Syslog UDP reads every datagram ready on a wake, up to `syslog.udp_batch_size` (default 64), in batched receive calls, and hands them to the pipeline as one batch. The queue for the pipeline takes up to `syslog.udp_queue_size` bytes of memory (default 16 MiB) for each UDP listener, on top of the pod's other memory. A read that doesn't fit is counted as dropped, reason `queue_full`, but for one bigger than the whole queue, which an empty queue takes.
+
+Its socket asks for a `syslog.udp_recv_buffer_size` receive buffer (default 8 MiB), and logs a warning when `net.core.rmem_max` grants less. Datagrams the kernel drops for a full buffer are read from `/proc/net/udp` every 10 seconds and counted as dropped, reason `kernel`. Syslog TCP settles every frame one read brought in with a single hold on the pipeline.
+
+## HTTP bodies
+
+`/ingest` takes these bodies, gzipped or not, and splits a batch without rewriting its records, but for a line break between two members, which becomes a space:
+
+- A JSON object is one record.
+- A JSON array is one record an element.
+- An object whose only key is `events`, holding an array of objects, is one record a member. hyperi-agent sends this by default. With another key beside `events`, or a member that isn't an object, the body is one record.
+- NDJSON is one record a line.
+
+A batch over 100,000 records is rejected with a 400. An XML body is split as below, and lines of text need [autoparse](#autoparse).
 
 ## XML bodies
 
@@ -64,7 +83,7 @@ The gRPC listener speaks Vector's sink protocol. A Vector metric becomes a recor
 
 Each OTLP data point is one record. An exponential histogram has its buckets either side of zero as `positive_offset` and `positive_bucket_counts` and the `negative_` pair (`PositiveOffset`, `PositiveBucketCounts` and so on in `hyperdx` mode), with `zero_threshold` in `generic`. A data point's exemplars ride on its record: `exemplars` in `generic`, the `Exemplars.*` arrays in `hyperdx`, trace and span ids as hex. Remote write builds its records the same way, and both modes hold every OTLP exemplar and bucket.
 
-A record also has its start time, flags, description and unit, and a sum or histogram its aggregation temporality (1 delta, 2 cumulative), a sum its monotonicity too. In `hyperdx` mode the keys are the columns of the `otel_metrics_*` tables, with the service name, scope and schema URLs. An unset value is left out, so the column default applies.
+A record also has its start time, flags, description and unit, and a sum or histogram its aggregation temporality (1 delta, 2 cumulative), a sum its monotonicity too. In `hyperdx` mode the keys are the columns of the `otel_metrics_*` tables, with the service name, scope and schema URLs. An empty text, a zero start time and zero flags are left out, so the column default applies.
 
 ## Prometheus Remote Write records
 

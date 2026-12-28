@@ -16,9 +16,11 @@
 #![allow(clippy::unwrap_used)]
 #![cfg(feature = "otlp")]
 
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::http::header::CONTENT_ENCODING;
 use bytes::Bytes;
 use dfe_receiver::config::raw_capture::{OversizePolicy, RawCaptureConfig};
 use dfe_receiver::config::{Config, SharedConfig, autoparse};
@@ -28,15 +30,20 @@ use dfe_receiver::pipeline::PipelineState;
 use dfe_receiver::pipeline::reserve::DEFAULT_CAP;
 use dfe_receiver::server::autoparse::Autoparser;
 use dfe_receiver::server::budget::{self, Budgeted, MAX_RECORDS};
+use dfe_receiver::server::content_encoding;
 use dfe_receiver::server::estimate::{self, Tally};
+use dfe_receiver::server::flow::decoder::FlowDecoder;
+use dfe_receiver::server::flow::dispatch::ProtocolKind;
 use dfe_receiver::server::fluent::convert::fluent_to_json;
 use dfe_receiver::server::gelf::convert::gelf_to_json;
 use dfe_receiver::server::http::{autoparse_lines, split_batch_body};
+use dfe_receiver::server::lumberjack::codec::{CompressedFrames, read_frame};
 use dfe_receiver::server::otlp::convert::{
     OtlpMode, convert_logs, convert_metrics, convert_traces,
 };
 use dfe_receiver::server::prometheus_rw::convert::{PrometheusRwMode, write_request_to_json};
 use dfe_receiver::server::prometheus_rw::{self, proto};
+use dfe_receiver::server::sflow::decoder::SflowDecoder;
 use dfe_receiver::server::splunk_hec::convert::{
     RawMetadata, hec_event_to_json, parse_hec_events, raw_lines, raw_to_json,
 };
@@ -50,6 +57,7 @@ use otlp::pb::common::v1::{
 use otlp::pb::resource::v1::Resource;
 use otlp::pb::{logs::v1 as logs, metrics::v1 as metrics, trace::v1 as trace};
 use prost::Message;
+use prost::encoding::WireType;
 use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
 use tokio_util::sync::CancellationToken;
 
@@ -428,14 +436,31 @@ impl Maker {
                     let (positive_spans, positive_deltas) = m.spans();
                     let (negative_spans, negative_deltas) = m.spans();
                     let custom = m.one_in(4);
+                    let float = m.one_in(2);
+                    // A float histogram writes each bucket's count, a whole one its change.
+                    let written = |deltas: Vec<i64>| {
+                        if float {
+                            (vec![], vec![2.5; deltas.len()])
+                        } else {
+                            (deltas, vec![])
+                        }
+                    };
+                    let (positive_deltas, positive_counts) = written(positive_deltas);
+                    let (negative_deltas, negative_counts) = written(negative_deltas);
                     proto::Histogram {
-                        count: Some(proto::histogram::Count::CountInt(m.whole())),
+                        count: Some(if float {
+                            proto::histogram::Count::CountFloat(m.number())
+                        } else {
+                            proto::histogram::Count::CountInt(m.whole())
+                        }),
                         sum: m.number(),
                         schema: if custom { -53 } else { 3 },
                         positive_spans,
                         positive_deltas,
+                        positive_counts,
                         negative_spans,
                         negative_deltas,
+                        negative_counts,
                         custom_values: if custom { vec![1.5; 5000] } else { vec![] },
                         timestamp: 1_771_459_200_000,
                         ..Default::default()
@@ -453,7 +478,7 @@ impl Maker {
 
     fn event_value(&mut self, depth: usize) -> grpc::pb::event::Value {
         use grpc::pb::event::{ValueArray, ValueMap, value::Kind};
-        let nested = if depth < 4 { 8 } else { 6 };
+        let nested = if depth < 4 { 9 } else { 7 };
         let kind = match self.below(nested) {
             0 => None,
             1 => Some(Kind::Boolean(false)),
@@ -461,7 +486,11 @@ impl Maker {
             3 => Some(Kind::Float(self.number())),
             4 => Some(Kind::RawBytes(vec![0xff; self.below(400)])),
             5 => Some(Kind::RawBytes(self.string().into_bytes())),
-            6 => Some(Kind::Array(ValueArray {
+            6 => Some(Kind::Timestamp(prost_types::Timestamp {
+                seconds: 1_771_459_200,
+                nanos: 123_456_789,
+            })),
+            7 => Some(Kind::Array(ValueArray {
                 items: self.list(|m| m.event_value(depth + 1)),
             })),
             _ => Some(Kind::Map(ValueMap {
@@ -822,7 +851,9 @@ fn share<T: Message + Default>(
 /// Run `case`, the share of its estimate one request held, on each seed. A
 /// request past the cap is never decoded, so it has none.
 fn cases(name: &str, case: impl Fn(u64) -> Option<f64>) {
-    let cases = std::env::var("REQUEST_MEMORY_CASES").map_or(16, |n| n.parse().unwrap());
+    let nightly = std::env::var("GITHUB_EVENT_NAME").is_ok_and(|event| event == "schedule");
+    let cases = if nightly { 256 } else { 16 };
+    let cases = std::env::var("REQUEST_MEMORY_CASES").map_or(cases, |n| n.parse().unwrap());
     let mut held: Vec<(f64, u64)> = (0..cases)
         .filter_map(|seed| Some((case(seed)?, seed)))
         .collect();
@@ -834,6 +865,11 @@ fn cases(name: &str, case: impl Fn(u64) -> Option<f64>) {
         over.len(),
         held.len(),
         &over[..over.len().min(8)]
+    );
+    assert!(
+        held.len() * 2 >= cases as usize,
+        "{name}: {} of {cases} admitted, too few to say anything",
+        held.len()
     );
     println!(
         "{name}: {} of {cases} requests admitted, closest {:.3?}",
@@ -915,6 +951,36 @@ fn a_metrics_export_holds_no_more_than_its_estimate() {
     }
 }
 
+/// What a resource says is written once for each data point and never copied
+/// for a scope.
+#[test]
+fn a_scope_does_not_copy_its_resource() {
+    let large = "x".repeat(1 << 20);
+    let resource = Resource {
+        attributes: vec![KeyValue {
+            key: "key".into(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::StringValue(large.clone())),
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let request = ExportMetricsServiceRequest {
+        resource_metrics: vec![metrics::ResourceMetrics {
+            resource: Some(resource),
+            scope_metrics: vec![metrics::ScopeMetrics::default(); 100],
+            schema_url: large,
+        }],
+    };
+    for mode in [OtlpMode::HyperDx, OtlpMode::Generic] {
+        let info = allocation_counter::measure(|| {
+            assert_eq!(convert_metrics(&request, mode).unwrap().len(), 0);
+        });
+        assert!(info.bytes_total < 4 << 20, "{mode:?}: {info:?}");
+    }
+}
+
 #[test]
 fn a_write_request_holds_no_more_than_its_estimate() {
     for mode in [
@@ -935,11 +1001,15 @@ fn a_vector_push_holds_no_more_than_its_estimate() {
     cases("vector push", |seed| {
         let body = Maker::new(seed).push().encode_to_vec();
         let estimate = estimate_of::<grpc::pb::vector::PushEventsRequest>(&body).ok()?;
-        Some(share(
-            &body,
-            estimate,
-            |r: grpc::pb::vector::PushEventsRequest| push_to_json(&r),
-        ))
+        let convert = |r: grpc::pb::vector::PushEventsRequest| push_to_json(&r);
+        let share = share(&body, estimate, convert);
+        if share > 1.0 {
+            // A map is written in random order, so the seed alone can't rebuild it.
+            let kept = format!("{}/push-{seed}.pb", env!("CARGO_TARGET_TMPDIR"));
+            std::fs::write(&kept, &body).unwrap();
+            println!("seed {seed} is kept at {kept}");
+        }
+        Some(share)
     });
 }
 
@@ -963,6 +1033,9 @@ fn a_json_batch_holds_no_more_than_its_estimate() {
         let body = if maker.one_in(2) {
             let mut body = String::new();
             maker.write_all(['[', ']'], &mut body, |m, out| m.write_object(0, out));
+            if maker.one_in(2) {
+                body = format!(r#"{{"events":{body}}}"#);
+            }
             body.into()
         } else {
             maker.lines("\n", |m| {
@@ -972,7 +1045,7 @@ fn a_json_batch_holds_no_more_than_its_estimate() {
             })
         };
         let body = Bytes::from(body);
-        share_of(&body, estimate::json_rows(&body), split_batch_body)
+        share_of(&body, estimate::batch_rows(&body), split_batch_body)
     });
 }
 
@@ -1107,61 +1180,242 @@ fn a_fluent_message_holds_no_more_than_its_estimate() {
     }
 }
 
-/// Two requests under way at once, the second weighed after the guard has read
-/// its usage again and before the first has allocated anything: where both are
-/// taken, what the two hold at most fits the limit.
-#[tokio::test]
-async fn two_requests_taken_together_hold_no_more_than_the_limit() {
-    let peak = |seed: u64| {
-        let body = Maker::new(seed).logs().encode_to_vec();
-        let estimate = estimate_of::<ExportLogsServiceRequest>(&body).ok()?;
-        let share = share(&body, estimate, |r| convert_logs(&r, OtlpMode::HyperDx));
-        Some((estimate, share))
-    };
-    let (mut both, mut one) = (0, 0);
-    for seed in 0..8 {
-        let (Some(first), Some(second)) = (peak(2 * seed), peak(2 * seed + 1)) else {
-            continue;
-        };
-        let sum = first.0 + second.0;
-        for limit in [sum, sum - 1] {
-            let usage = tempfile::tempdir().unwrap();
-            std::fs::write(usage.path().join("memory.current"), "0").unwrap();
-            let guard = MemoryGuard::with_usage_source(
-                MemoryGuardConfig {
-                    limit_bytes: limit as u64,
-                    pressure_threshold: 1.0,
-                    ..Default::default()
-                },
-                UsageSource::CgroupV2(usage.path().to_path_buf()),
-            );
-            let mut config = Config::default();
-            config.destinations.default = "loader".into();
-            config.loader.transport = "memory".into();
-            let pipeline = PipelineState::with_governor(
-                SharedConfig::new(config),
-                CancellationToken::new(),
-                None,
-                Some(Arc::new(guard)),
-            )
-            .await
-            .unwrap();
+/// A request with one part of it `LONG` is refused in a short text, and in no
+/// more memory than `copies` of that part.
+#[allow(clippy::cast_precision_loss)]
+fn refused_briefly(what: &str, copies: f64, read: impl Fn() -> std::result::Result<(), String>) {
+    let mut refused = Ok(());
+    let info = allocation_counter::measure(|| refused = read());
+    let text = refused.expect_err(what);
+    let start: String = text.chars().take(80).collect();
+    assert!(
+        text.len() < 1024,
+        "{what}: {} bytes of `{start}`",
+        text.len()
+    );
+    let held = info.bytes_total as f64 / LONG as f64;
+    assert!(held < copies, "{what}: {held:.1} copies for `{start}`");
+}
 
-            let _under_way = pipeline.reserve(first.0).unwrap();
-            // Past the guard's own cache of its reading.
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            if pipeline.reserve(second.0).is_ok() {
-                both += 1;
-                #[allow(clippy::cast_precision_loss)]
-                let held = first.0 as f64 * first.1 + second.0 as f64 * second.1;
-                #[allow(clippy::cast_precision_loss)]
-                let most = limit as f64;
-                assert!(held <= most, "seed {seed}: {held} of {limit}");
-            } else {
-                one += 1;
+const LONG: usize = 1 << 20;
+
+/// A refusal costs the listener next to nothing, whichever part of the request
+/// is at fault and however long that part is.
+#[test]
+fn a_refusal_does_not_repeat_the_request() {
+    use rmpv::Value;
+    let text = "x".repeat(LONG);
+
+    let bare = serde_json::Value::from(text.as_str()).to_string();
+    refused_briefly("gelf", 0.1, || {
+        gelf_to_json(bare.as_bytes())
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    let list = format!("[1{}]", ",1".repeat(LONG / 2));
+    let escaped = format!(r#""\n{text}""#);
+    let after_one = format!(r#"{{"event":"e"}}{bare}"#);
+    let mut hec = vec![bare.clone(), escaped.clone(), after_one];
+    for field in ["time", "fields"] {
+        let wrong = [&bare, &escaped, &list];
+        hec.extend(wrong.map(|long| format!(r#"{{"event":"e","{field}":{long}}}"#)));
+    }
+    refused_briefly("gelf escaped", 0.1, || {
+        gelf_to_json(escaped.as_bytes())
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    for (at, body) in hec.iter().enumerate() {
+        refused_briefly(&format!("hec {at}"), 0.1, || {
+            parse_hec_events(body.as_bytes())
+                .map(drop)
+                .map_err(|e| e.to_string())
+        });
+    }
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(CONTENT_ENCODING, text.parse().unwrap());
+    refused_briefly("content encoding", 0.1, || {
+        content_encoding::decode(&headers, &[], LONG)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+
+    let unreadable = vec![0xff; LONG];
+    refused_briefly("otlp", 0.1, || {
+        estimate_of::<ExportLogsServiceRequest>(&unreadable).unwrap();
+        ExportLogsServiceRequest::decode(&unreadable[..])
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    refused_briefly("remote write", 0.1, || {
+        prometheus_rw::decompress(&unreadable)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    refused_briefly("lumberjack", 0.1, || {
+        runtime
+            .block_on(read_frame(&mut &unreadable[..]))
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    // Past the first frame, or the first field, of a request that begins well.
+    let mut block = b"2J\0\0\0\x01\0\0\0\x02{}2?".to_vec();
+    block.extend_from_slice(&unreadable);
+    let mut deflated = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::none());
+    std::io::Write::write_all(&mut deflated, &block).unwrap();
+    let block = deflated.finish().unwrap();
+    refused_briefly("lumberjack block", 0.1, || {
+        CompressedFrames::new(&block)
+            .collect::<Result<Vec<_>>>()
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    // A string field that isn't UTF-8, inside the messages named.
+    let not_text = |field: u32, inside: &[u32]| {
+        let mut wire = unreadable.clone();
+        for &tag in std::iter::once(&field).chain(inside) {
+            let mut outer = Vec::new();
+            prost::encoding::encode_key(tag, WireType::LengthDelimited, &mut outer);
+            prost::encoding::encode_varint(wire.len() as u64, &mut outer);
+            outer.append(&mut wire);
+            wire = outer;
+        }
+        wire
+    };
+    // A scope's schema URL, and a label's value.
+    let export = not_text(3, &[2, 1]);
+    refused_briefly("otlp text", 1.5, || {
+        ExportLogsServiceRequest::decode(&export[..])
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    let write = not_text(2, &[1, 1]);
+    refused_briefly("remote write text", 1.5, || {
+        proto::WriteRequest::decode(&write[..])
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+    refused_briefly("sflow", 0.1, || {
+        SflowDecoder::new()
+            .decode(
+                &unreadable,
+                Ipv4Addr::LOCALHOST.into(),
+                ProtocolKind::SflowV5,
+            )
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+
+    let options = |codec: Value| Value::Map(vec![("compressed".into(), codec)]);
+    let valid = [
+        Value::from("tag"),
+        Value::Binary(Vec::new()),
+        options("text".into()),
+    ];
+    for long in [
+        Value::from(text.as_str()),
+        Value::Binary(text.clone().into_bytes()),
+        Value::Array(vec![text.as_str().into()]),
+        Value::Map(vec![(text.as_str().into(), text.as_str().into())]),
+    ] {
+        if !matches!(long, Value::Map(_)) {
+            let message = Value::Array(vec!["tag".into(), 1.into(), long.clone()]);
+            refused_briefly("fluent record", 0.1, || {
+                fluent_to_json(&message, 32 << 20)
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            });
+        }
+        for at in 0..=valid.len() {
+            // A long tag, a list of entries, a record and unread options are all taken.
+            if matches!(
+                (at, &long),
+                (0, Value::String(_)) | (1, Value::Array(_) | Value::Map(_)) | (2, _)
+            ) {
+                continue;
             }
+            let mut message = valid.to_vec();
+            if let Some(part) = message.get_mut(at) {
+                *part = long.clone();
+            } else {
+                message[2] = options(long.clone());
+            }
+            let message = Value::Array(message);
+            refused_briefly(&format!("fluent {at}"), 0.1, || {
+                fluent_to_json(&message, 32 << 20)
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            });
         }
     }
-    assert_eq!(both, one, "both fit at their sum, and only one below it");
-    assert!(both > 0);
+
+    let metric = grpc::pb::event::EventWrapper {
+        event: Some(grpc::pb::event::event_wrapper::Event::Metric(
+            grpc::pb::event::Metric {
+                name: text.clone(),
+                ..Default::default()
+            },
+        )),
+    };
+    refused_briefly("vector", 0.1, || {
+        grpc::convert::event_wrapper_to_json(&metric)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    });
+
+    // What the reader itself holds of a record is in this figure too.
+    let reader = Arc::new(xml::reader(&Config::default().server.xml, 8 << 20));
+    let whole = format!(r#"<r><{text} a="{text}">{text}</{text}></r>"#);
+    for parts in 1..8 {
+        let cut = &whole.as_bytes()[..whole.len() * parts / 8];
+        refused_briefly(&format!("xml {parts}"), 32.0, || {
+            xml::records(cut, &reader, MAX_RECORDS, "http", &Metrics::default())
+                .map(drop)
+                .map_err(|e| e.to_string())
+        });
+    }
+}
+
+/// The second of two requests is weighed against what the kernel says is used
+/// and all that the first has still to allocate.
+#[tokio::test]
+async fn two_requests_are_both_taken_only_where_both_fit() {
+    const FIRST: usize = 40 << 20;
+    const SECOND: usize = 30 << 20;
+    const USED: usize = 20 << 20;
+    let both = USED + FIRST + SECOND;
+    for (limit, taken) in [(both, true), (both - 1, false)] {
+        let usage = tempfile::tempdir().unwrap();
+        let current = usage.path().join("memory.current");
+        std::fs::write(&current, "0").unwrap();
+        let guard = MemoryGuard::with_usage_source(
+            MemoryGuardConfig {
+                limit_bytes: limit as u64,
+                pressure_threshold: 1.0,
+                ..Default::default()
+            },
+            UsageSource::CgroupV2(usage.path().to_path_buf()),
+        );
+        let mut config = Config::default();
+        config.destinations.default = "loader".into();
+        config.loader.transport = "memory".into();
+        let pipeline = PipelineState::with_governor(
+            SharedConfig::new(config),
+            CancellationToken::new(),
+            None,
+            Some(Arc::new(guard)),
+        )
+        .await
+        .unwrap();
+
+        let _under_way = pipeline.reserve(FIRST).unwrap();
+        std::fs::write(&current, USED.to_string()).unwrap();
+        // Past the guard's own cache of its reading.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(pipeline.reserve(SECOND).is_ok(), taken, "limit {limit}");
+    }
 }

@@ -12,28 +12,29 @@ The receiver serves Prometheus metrics on its metrics listener (`metrics.address
 | `receiver_bytes_received_total` | Counter | `transport` | Bytes ingested |
 | `receiver_active_connections` | Gauge | `transport` | Open inbound connections |
 | `receiver_messages_waiting` | Gauge | `transport` | GELF and Fluent Forward messages read whole that wait for memory ([hardening.md](hardening.md)) |
-| `receiver_connections_closed_total` | Counter | `transport`, `reason` | Connections closed for a limit: `over_limit`, `no_first_byte`, `frame_timeout`, `idle` |
+| `receiver_connections_closed_total` | Counter | `transport`, `reason` | Connections closed for a limit: `over_limit`, `no_first_byte`, `frame_timeout`, `write_timeout`, `idle` |
 | `receiver_autoparse_hits_total` | Counter | `transport`, `format` | Records [autoparse](protocols.md#autoparse) sent as the fields of the format that took them |
 | `receiver_autoparse_misses_total` | Counter | `transport` | Records autoparse offered that no format took, sent as they came |
-| `receiver_parse_failures_total` | Counter | `transport` | Bodies a protocol decoder could not read, an XML `/ingest` body the reader refuses, and a syslog message `syslog.message_xml` could not read |
+| `receiver_parse_failures_total` | Counter | `transport` | Bodies and frames a protocol decoder could not read, a Fluent Forward entry that isn't a time and a map, an XML `/ingest` body the reader refuses, and a syslog message `syslog.message_xml` could not read. An HTTP body or Fluent Forward message over a size limit counts on `receiver_body_size_rejected_total` instead |
 | `receiver_empty_decodes_total` | Counter | `transport` | Non-empty bodies that decoded to no records, answered as accepted |
 | `receiver_lossy_decodes_total` | Counter | `transport` | Syslog messages and Fluent Forward records kept with invalid UTF-8 replaced by U+FFFD |
 | `receiver_validation_failures_total` | Counter | `reason` | Records refused by validation: `invalid_json`, `missing_field`, `nesting_too_deep`, `not_an_object` |
 | `receiver_auth_failures_total` | Counter | `reason` | Refused credentials |
-| `receiver_request_timeouts_total`, `receiver_body_size_rejected_total` | Counter | `transport` | 408s and 413s |
+| `receiver_request_timeouts_total`, `receiver_body_size_rejected_total` | Counter | `transport` | 408s and 413s, the second with gRPC messages over their size limit and Fluent Forward messages over a size, entry or memory limit |
+| `backpressure_events_total` | Counter | | Requests and frames told to retry, and each try of a message that waits for room |
 | `receiver_rate_limited_total` | Counter | `transport` | 429s from `server.rate_limit` |
 | `receiver_ip_filter_rejected_total` | Counter | `transport` | Connections and datagrams the IP filter refused |
-| `receiver_unsupported_encoding_total` | Counter | `transport` | 415s for a `Content-Encoding` or media type the receiver does not read |
+| `receiver_unsupported_encoding_total` | Counter | `transport` | 415s for a `Content-Encoding` or media type the receiver does not read, and gRPC calls in an encoding other than gzip |
 | `receiver_tls_handshake_failures_total` | Counter | | Handshakes that failed or timed out |
-| `receiver_header_replaced_total` | Counter | `path` | Records whose `_timestamp_received`, `_source` or `_org_id` a sender wrote and the receiver replaced: `swap` for the byte swap, `parse` for the parse fallback |
-| `receiver_records_dropped_total` | Counter | `transport`, `reason` | Records dropped with no way to tell the sender: `unavailable` (the pipeline couldn't take a UDP record, or a GELF or Fluent Forward message had no room in memory), `rejected`, `shutdown`, `oversize`, `kernel`, `incomplete` (part of a frame in hand when a syslog TCP or GELF connection ended), `queue_full` (syslog UDP read while `syslog.udp_queue_size` bytes of datagrams already waited for the pipeline) |
+| `receiver_header_replaced_total` | Counter | `path` | Records whose `_timestamp_received`, `_source` or `_org_id` a sender wrote and the receiver replaced: `swap` where only the time was swapped in place, `parse` where the record was read for every key first |
+| `receiver_records_dropped_total` | Counter | `transport`, `reason` | Records dropped with no way to tell the sender: `unavailable` (the pipeline couldn't take a UDP record, or a GELF or Fluent Forward message had no room in memory), `rejected` (it can never be taken, or read), `shutdown`, `oversize`, `kernel`, `incomplete` (part of a frame in hand when a syslog TCP, GELF or Fluent Forward connection ended), `queue_full` (a syslog UDP read that didn't fit in `syslog.udp_queue_size`) |
 | `records_received_total` | Counter | | Records, counted once when a listener first offers each to the pipeline |
 | `records_processed_total` / `records_delivered_total` | Counter | | Records the pipeline took |
 | `records_error_total` | Counter | | Records refused for good |
 | `usage_ingested_bytes_total` | Counter | `org_id` | Payload bytes accepted, by the org each record was stamped with |
 | `rules_hits_total`, `rules_clamped_total` | Counter | `rule_set`, `rule` | Rows that set a target, and clamped values the binding's default replaced |
 | `receiver_source_org_id_stripped_total` | Counter | | Records with a sender-supplied `_org_id` removed under `routing.source_org_id: disallow` (the default) |
-| `receiver_original_stripped_total` | Counter | | Records with the `event.original` and `log.original` copy of the raw line removed because `message` has it. A record tagged `preserve_original_event`, or with no `message`, keeps it |
+| `receiver_original_stripped_total` | Counter | | Records with the `event.original` and `log.original` copy of the raw line removed because `message` holds the same text. One that says anything else stays, and so does one in a record tagged `preserve_original_event` |
 
 ## Kafka
 

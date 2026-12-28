@@ -12,7 +12,7 @@
 //!
 //! - `control_copy_batch_b100`: a copy of each record, which no receiver change touches. A copied record.
 //! - `split_batch_b100`: the NDJSON split of the body, one payload a record. A split payload.
-//! - `route_batch_b100`: the strips, the rules, the org clamp and the header fields, written by the byte swap or the parse fallback. A routed record.
+//! - `route_batch_b100`: the strips, the rules, the org clamp and the header fields, written by the byte swap or the splice. A routed record.
 
 use bench_harness::Arm;
 

@@ -117,7 +117,7 @@ async fn a_posted_json_array_becomes_one_event_per_element() {
 #[tokio::test]
 async fn a_posted_ndjson_body_becomes_one_event_per_line() {
     // The deployment contract advertises NDJSON on this endpoint; unsplit it
-    // fails validation whole and lands in the DLQ, so the client sees 202 and
+    // fails validation whole and lands in the DLQ, so the client sees 200 and
     // no data.
     let (endpoint, loader) = crate::common::grpc_destination().await;
     let (url, shutdown) = start_receiver(&endpoint).await;
@@ -170,10 +170,12 @@ fn gzip(data: &[u8]) -> Vec<u8> {
 #[tokio::test]
 async fn ingest_reads_gzip_and_refuses_other_encodings() {
     let array = br#"[{"event_category":"a"},{"event_category":"b"}]"#;
+    let events = [br#"{"events":"#.as_slice(), array, b"}"].concat();
     // (Content-Encoding, body, status, records stored)
     let cases = vec![
-        (Some("gzip"), gzip(array), 202, 2),
-        (None, array.to_vec(), 202, 2),
+        (Some("gzip"), gzip(array), 200, 2),
+        (Some("gzip"), gzip(&events), 200, 2),
+        (None, array.to_vec(), 200, 2),
         (Some("zstd"), gzip(array), 415, 0),
         (Some("br"), array.to_vec(), 415, 0),
         (Some("gzip"), b"not gzip".to_vec(), 400, 0),
@@ -243,11 +245,11 @@ async fn an_xml_body_becomes_events_by_its_media_type_and_a_bad_one_is_a_400() {
     let past_the_cap = format!("<r>{}</r>", "<e/>".repeat(100_001));
     // (Content-Type, body, status, records stored, text each record or the refusal holds)
     let cases: Vec<(&str, &str, u16, usize, &str)> = vec![
-        ("application/xml", XML_FEED, 202, 2, "_xml"),
-        ("text/xml; charset=utf-8", XML_FEED, 202, 2, "_xml"),
-        ("application/soap+xml", XML_FEED, 202, 2, "_xml"),
-        ("application/atom+xml", XML_FEED, 202, 2, "_xml"),
-        ("text/xml", XML_FAULT, 202, 1, "no such order"),
+        ("application/xml", XML_FEED, 200, 2, "_xml"),
+        ("text/xml; charset=utf-8", XML_FEED, 200, 2, "_xml"),
+        ("application/soap+xml", XML_FEED, 200, 2, "_xml"),
+        ("application/atom+xml", XML_FEED, 200, 2, "_xml"),
+        ("text/xml", XML_FAULT, 200, 1, "no such order"),
         (
             "application/xml",
             deep.as_str(),
@@ -308,7 +310,7 @@ async fn an_xml_body_becomes_events_by_its_media_type_and_a_bad_one_is_a_400() {
 #[tokio::test]
 async fn an_xml_body_is_held_to_the_json_depth_cap_after_it_is_read() {
     // (element levels, status, records stored)
-    let cases = [(10, 202, 1), (40, 400, 0)];
+    let cases = [(10, 200, 1), (40, 400, 0)];
     for (levels, status, stored) in cases {
         let (endpoint, loader) = crate::common::grpc_destination().await;
         let mut config = receiver_config(&endpoint);
@@ -375,7 +377,7 @@ async fn autoparse_sends_each_text_line_as_its_fields() {
          <134>1 2026-12-12T10:00:00Z fw01 app - - - CEF:0|Acme|Router|2.0|7|up|3|act=allow\n",
     )
     .await;
-    assert_eq!(status, reqwest::StatusCode::ACCEPTED);
+    assert_eq!(status, reqwest::StatusCode::OK);
     let records: Vec<serde_json::Value> = collect(&loader, 2)
         .await
         .iter()
@@ -395,7 +397,7 @@ async fn autoparse_sends_each_text_line_as_its_fields() {
     );
     assert_eq!(
         post(&url, r#"{"still":"json"}"#).await,
-        reqwest::StatusCode::ACCEPTED
+        reqwest::StatusCode::OK
     );
     let records = collect(&loader, 1).await;
     assert_eq!(records.len(), 1);

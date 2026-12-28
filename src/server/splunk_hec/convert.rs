@@ -13,14 +13,20 @@
 //! `/services/collector/raw` (plain text) formats.
 
 use bytes::Bytes;
-use serde::Deserialize;
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
 
 use crate::config::RawCapture;
 use crate::error::{Error, Result};
 use crate::server::autoparse::{self, Autoparser, Place};
 use crate::server::budget::{MAX_COPIED_BYTES, MAX_RECORDS, json_len};
+use crate::server::json;
 use crate::server::raw_capture;
 use crate::server::rows::exact;
+
+/// The members of a JSON object.
+type Members = serde_json::Map<String, serde_json::Value>;
 
 /// A single Splunk HEC event as sent to `/services/collector/event`.
 ///
@@ -28,31 +34,61 @@ use crate::server::rows::exact;
 #[derive(Debug, Deserialize)]
 pub struct HecEvent {
     /// Event payload -- can be a JSON object, string, or number.
+    #[serde(deserialize_with = "json::plain")]
     pub event: serde_json::Value,
 
     /// Epoch timestamp with optional millisecond precision (e.g. 1447828325.123).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "number")]
     pub time: Option<f64>,
 
     /// Hostname of the event source.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string")]
     pub host: Option<String>,
 
     /// Data source identifier.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string")]
     pub source: Option<String>,
 
     /// Event classification for parsing rules.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string")]
     pub sourcetype: Option<String>,
 
     /// Target index name.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string")]
     pub index: Option<String>,
 
     /// Extra indexed fields (flat key-value map).
-    #[serde(default)]
-    pub fields: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, deserialize_with = "object")]
+    pub fields: Option<Members>,
+}
+
+/// Read null, or the value `wanted` names, which begins with a byte that
+/// `begins` takes. The error for the wrong type names what was wanted.
+fn typed<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    value: D,
+    wanted: &str,
+    begins: fn(u8) -> bool,
+) -> std::result::Result<Option<T>, D::Error> {
+    let raw = <&RawValue>::deserialize(value)?.get();
+    match raw.bytes().next() {
+        Some(b'n') => Ok(None),
+        Some(first) if begins(first) => serde_json::from_str(raw).map(Some),
+        _ => Err(serde_json::Error::custom("the wrong type")),
+    }
+    .map_err(|_| D::Error::custom(format_args!("a field is not {wanted}")))
+}
+
+fn number<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<f64>, D::Error> {
+    typed(value, "a number", |b| b == b'-' || b.is_ascii_digit())
+}
+
+fn string<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<String>, D::Error> {
+    typed(value, "a string", |b| b == b'"')
+}
+
+fn object<'de, D: Deserializer<'de>>(value: D) -> std::result::Result<Option<Members>, D::Error> {
+    let members = typed(value, "an object", |b| b == b'{')?;
+    Ok(members.map(|json::Members(members)| members))
 }
 
 /// Parse an HEC request body into individual events.
@@ -62,10 +98,20 @@ pub struct HecEvent {
 /// without newline separators. A body of more than [`MAX_RECORDS`] events is
 /// refused, as a batched `/ingest` request is.
 pub fn parse_hec_events(body: &[u8]) -> Result<Vec<HecEvent>> {
-    let stream = serde_json::Deserializer::from_slice(body).into_iter::<HecEvent>();
+    let mut stream = serde_json::Deserializer::from_slice(body).into_iter::<HecEvent>();
 
     let mut events = Vec::new();
-    for result in stream {
+    loop {
+        // Looked at here, so that the error names no part of it.
+        let first = body[stream.byte_offset()..].trim_ascii_start().first();
+        if first.is_some_and(|&first| first != b'{') {
+            return Err(Error::Validation(
+                "HEC event parse error: an event is not an object".into(),
+            ));
+        }
+        let Some(result) = stream.next() else {
+            break;
+        };
         if events.len() == MAX_RECORDS {
             return Err(Error::Validation(format!(
                 "HEC request carries more than {MAX_RECORDS} events, send smaller batches"
@@ -412,6 +458,40 @@ mod tests {
     fn test_invalid_json() {
         let err = parse_hec_events(b"not json at all").unwrap_err();
         assert!(err.to_string().contains("parse error"));
+    }
+
+    /// A field of the wrong type is named by what it isn't, and never quoted.
+    #[test]
+    fn a_wrong_value_is_not_in_the_error() {
+        for wrong in [
+            "4242",
+            "-4242.5",
+            r#""4242""#,
+            r#""\u00344242""#,
+            "[4242]",
+            r#"{"4242":1}"#,
+        ] {
+            for field in ["time", "host", "source", "sourcetype", "index", "fields"] {
+                let body = format!(r#"{{"event":"e","{field}":{wrong}}}"#);
+                match parse_hec_events(body.as_bytes()) {
+                    Ok(_) => {
+                        let first = wrong.as_bytes()[0];
+                        let right = match field {
+                            "time" => first == b'-' || first.is_ascii_digit(),
+                            "fields" => first == b'{',
+                            _ => first == b'"',
+                        };
+                        assert!(right, "{field} took {wrong}");
+                    }
+                    Err(e) => assert!(!e.to_string().contains("4242"), "{field}: {e}"),
+                }
+            }
+            let bare = parse_hec_events(wrong.as_bytes()).unwrap_err().to_string();
+            assert!(!bare.contains("4242"), "{bare}");
+        }
+        assert!(
+            parse_hec_events(br#"{"event":"e","time":null,"host":null,"fields":null}"#).is_ok()
+        );
     }
 
     /// Each body against the decode budget: events and raw lines at and past

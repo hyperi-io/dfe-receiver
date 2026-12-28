@@ -106,18 +106,6 @@ impl Vector for VectorService {
         &self,
         request: Request<PushEventsRequest>,
     ) -> std::result::Result<Response<PushEventsResponse>, Status> {
-        // Shed load under memory pressure.
-        if !self.pipeline.is_ready() {
-            debug!(
-                transport = "grpc",
-                "gRPC push_events rejected -- pipeline not ready (backpressure)"
-            );
-            self.metrics.inc_requests_total("grpc");
-            self.metrics.inc_requests_error("grpc");
-            self.metrics.record_backpressure();
-            return Err(Status::unavailable(OVERLOADED));
-        }
-
         let deadline = sender_deadline(request.metadata());
         let ingest = Ingest::sent(principal_or_listener(request.extensions().get(), TRANSPORT));
         let req = request.into_inner();
@@ -485,19 +473,14 @@ pub(crate) fn count_oversize(
 /// tonic answers those `UNIMPLEMENTED` with `grpc-accept-encoding` listing what
 /// it does read (gzip), before any handler runs, so a request-side check is the
 /// only place the refusal is seen.
-#[cfg(feature = "otlp")]
 pub(crate) fn count_unsupported_encoding<B>(
     metrics: Arc<Metrics>,
     transport: &'static str,
 ) -> tower::util::MapRequestLayer<impl Fn(http::Request<B>) -> http::Request<B> + Clone> {
     tower::util::MapRequestLayer::new(move |request: http::Request<B>| {
-        let encoding = request
-            .headers()
-            .get("grpc-encoding")
-            .and_then(|v| v.to_str().ok());
-        if encoding
-            .is_some_and(|e| !e.eq_ignore_ascii_case("gzip") && !e.eq_ignore_ascii_case("identity"))
-        {
+        // tonic takes the names in lower case alone.
+        let encoding = request.headers().get("grpc-encoding");
+        if encoding.is_some_and(|name| name != "gzip" && name != "identity") {
             metrics.inc_unsupported_encoding(transport);
         }
         request
@@ -636,6 +619,7 @@ async fn serve(
         request_timeout,
     )
     .layer(count_oversize(metrics.clone(), TRANSPORT))
+    .layer(count_unsupported_encoding(metrics.clone(), TRANSPORT))
     .layer(reserve);
 
     // Gzip on both directions: scalo's VectorCompatClient compresses

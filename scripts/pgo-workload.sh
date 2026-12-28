@@ -17,12 +17,13 @@
 #
 # Preconditions:
 #   - Docker daemon running + user has access
-#   - The binary passed in $1 must be built with --features jemalloc (or similar
-#     instrumented build); it does NOT need the pgo-driver feature
+#   - The binary passed in $1 must be built with --features jemalloc, instrumented
+#     or not; it does NOT need the pgo-driver feature
 #   - The pgo-driver binary must exist at target/release/pgo-driver OR at
 #     $PGO_DRIVER_PATH
 #
 # Behaviour:
+#   - Fails unless the binary runs jemalloc with the options the build sets
 #   - Starts a single-node Redpanda broker (Kafka wire protocol) via docker run
 #   - Writes an ephemeral config: the listeners the driver feeds, source rules
 #     on data_stream.dataset as a deployment compiles them, delivery to Kafka
@@ -153,7 +154,9 @@ cleanup() {
     fi
     exit $rc
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ----------------------------------------------------------------------------
 # Start Kafka (KRaft mode, single-node, auto-create topics)
@@ -421,4 +424,4 @@ for topic in cisco_ios_land cylance_land panw_land main_land; do
     echo "pgo-workload: topic $topic has records"
 done
 
-echo "pgo-workload: done (receiver logs: $CONFIG_DIR/receiver.log)"
+echo "pgo-workload: done"

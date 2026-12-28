@@ -2,9 +2,8 @@
 # Copy to config.yaml and customise for your environment
 #
 # Environment variables: DFE_RECEIVER_* prefix
-# Nesting: DFE_RECEIVER_SERVER__BIND_ADDRESS=0.0.0.0:8080, only when no
-#   --config file is given. Under --config the flat names apply, e.g.
-#   DFE_RECEIVER_BIND_ADDRESS.
+# Nesting: DFE_RECEIVER_SERVER__BIND_ADDRESS=0.0.0.0:8080. The flat names, e.g.
+#   DFE_RECEIVER_BIND_ADDRESS, apply too. Both override a --config file.
 # .env: read from the working directory only, never a parent's, and only when
 #   no --config file is given.
 # Config reload: send SIGHUP to reload routing/validation/enrichment
@@ -12,7 +11,7 @@
 server:
   bind_address: "0.0.0.0:8080"
   max_body_size: 10485760  # 10MB
-  max_request_memory: 0    # most memory one request or Fluent message may take; 0 = three quarters of the memory guard's limit
+  max_request_memory: 0    # most memory one request, or one Fluent Forward or GELF message, may take; 0 = three quarters of the memory guard's limit
   request_timeout_ms: 30000       # HTTP and OTLP HTTP, and the gRPC listeners add their ack hold
   max_concurrent_requests: 10000  # in-flight requests per HTTP listener, past it 503; 0 = unlimited
 
@@ -82,12 +81,8 @@ server:
   # and OTLP on 4317), lumberjack, fluent, gelf, and syslog (per connection on
   # TCP and TLS, per datagram on UDP). flow has its own optional flow.ip_filter.
   #
-  # UPGRADE: that list used to be /ingest and the webhook intake alone. ONE
-  # filter now governs every listener, so an allowlist written for the /ingest
-  # senders also decides which sources syslog, lumberjack, fluent, gelf,
-  # splunk_hec, prometheus_rw, OTLP HTTP and the gRPC ports are accepted from.
-  # Widen cidrs to cover every sender, or those events are dropped in the
-  # accept loop.
+  # ONE filter governs every listener above. Widen cidrs to cover every sender,
+  # or its events are dropped in the accept loop.
   #
   # Startup is refused for an unknown mode, an entry in cidrs that is not a
   # CIDR, or an allowlist with no cidrs -- none of them filters what it reads as
@@ -545,6 +540,10 @@ routing:
     # How long a DLQ flush or shutdown waits for Kafka to ack queued entries, in
     # milliseconds. Unset keeps scalo's default.
     # kafka_send_timeout_ms: 10000
+    # The file DLQ keeps this many rotated files of this many bytes, and one more
+    # it writes to. Keep the total under the volume's size limit.
+    file_max_bytes: 33554432
+    file_max_files: 29
 
 # Which transport carries records out, the same two values dfe-loader and dfe-archiver read. DFE_RECEIVER_TRANSPORT overrides it.
 #   kafka   the bus, under the topic the record's source resolves to (the default)
@@ -650,6 +649,11 @@ file_sink:
 metrics:
   address: "0.0.0.0:9090"
 
+# Components whose failure never fails /readyz, read at startup. The default
+# keeps a pod in its Service while its buffer or spool still takes records.
+health:
+  report_only: [circuit_breaker]   # [] fails /readyz while a sink's breaker is open
+
 # --- Horizontal scaling pressure ---
 # /scaling/pressure on the metrics port serves a weighted score (0-100), also
 # emitted as the scaling_pressure gauge, for an autoscaler to act on. The
@@ -662,11 +666,6 @@ metrics:
 #
 # These are every key the receiver reads here: anything else under
 # `scaling:` is ignored.
-# Components whose failure never fails /readyz, read at startup. The default
-# keeps a pod in its Service while its buffer or spool still takes records.
-health:
-  report_only: [circuit_breaker]   # [] fails /readyz while a sink's breaker is open
-
 scaling:
   enabled: true
   memory_gate_threshold: 0.8
@@ -692,8 +691,7 @@ flow:
   output:
     mode: canonical           # canonical (one event per packet) | exploded (one per record)
     max_records_per_packet: 200   # records past this in one packet are dropped and counted
-  # BREAKING (was `output.mode: canonical_with_raw`, removed): raw record
-  # retention is now a raw_capture override, and composes with either mode.
+  # Raw record retention, which composes with either mode.
   # raw_capture:
   #   enabled: true
   recv_buffer_bytes: 8388608  # 8 MiB SO_RCVBUF

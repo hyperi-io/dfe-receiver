@@ -34,14 +34,15 @@ use super::{TRANSPORT, decode_lossy, listener_ingest};
 use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::{Acks, PipelineState, trim};
-use crate::server::drain::Connections;
-use crate::server::frame_clock::{Clocked, ClockedDecoder, Framing, keep_alive, next_frame};
+use crate::server::frame_clock::{Clocked, ClockedDecoder, Framing, next_frame};
 use crate::server::hold::{Held, hold};
 use crate::server::http::{Accept, ConnectionLimits};
 use crate::server::ip_filter::IpFilter;
-use crate::server::listen::listen;
-use crate::server::tls::handshake;
+use crate::server::listen::{Sampled, listen};
+use crate::server::raw_tcp::{RawTcp, Serve};
 use crate::server::traits::BoundAddr;
+
+static READ_FAILED: Sampled = Sampled::new();
 
 /// The idle timer's period with idle closing off, when it is never polled.
 const NEVER: Duration = Duration::from_hours(24);
@@ -49,6 +50,7 @@ const NEVER: Duration = Duration::from_hours(24);
 /// How every connection of one listener reads and settles its frames.
 #[derive(Clone)]
 pub(super) struct Connection {
+    pub(super) pipeline: Arc<PipelineState>,
     pub(super) converter: Converter,
     pub(super) max_message_size: usize,
     pub(super) max_frame_size: usize,
@@ -59,7 +61,6 @@ pub(super) struct Connection {
 /// One TCP or TLS listener.
 pub(super) struct TcpListenerTask {
     pub(super) bind_addr: SocketAddr,
-    pub(super) pipeline: Arc<PipelineState>,
     pub(super) metrics: Arc<Metrics>,
     pub(super) tls: Option<ServerTls>,
     pub(super) connection: Connection,
@@ -78,67 +79,39 @@ impl TcpListenerTask {
         info!(addr = %self.bind_addr, tls = self.tls.is_some(), "Syslog {label} listener started");
 
         let accept = Accept {
-            ip_filter: self.ip_filter.clone(),
-            metrics: self.metrics.clone(),
+            ip_filter: self.ip_filter,
+            metrics: self.metrics,
             transport: TRANSPORT,
-            limits: ConnectionLimits::new(&self.pipeline.config().server.connections),
+            limits: ConnectionLimits::new(&self.connection.pipeline.config().server.connections),
         };
-
-        let connections = Connections::default();
-        loop {
-            let (stream, peer_addr) = tokio::select! {
-                () = shutdown.cancelled() => break,
-                result = listener.accept() => match result {
-                    Ok(conn) => conn,
-                    Err(e) => {
-                        accept.failed(&e).await;
-                        continue;
-                    }
-                },
-            };
-
-            // Reject before the TLS handshake and before any framing.
-            let Some(open) = accept.admit(peer_addr) else {
-                drop(stream);
-                continue;
-            };
-            if let Some(idle) = self.connection.keepalive
-                && let Err(e) = keep_alive(&stream, idle)
-            {
-                debug!(peer = %peer_addr, error = %e, "Syslog {label}: keepalive not set");
-            }
-
-            let reader = Reader {
-                pipeline: self.pipeline.clone(),
-                metrics: self.metrics.clone(),
-                shutdown: shutdown.clone(),
-                peer_addr,
-                connection: self.connection.clone(),
-            };
-            let accept = accept.clone();
-            let tls = self.tls.clone();
-            let stopping = shutdown.clone();
-            connections.spawn(async move {
-                let _open = open;
-                if !accept.first_byte(&stream, &stopping).await {
-                    return;
-                }
-                let Some(tls) = tls else {
-                    reader.read(accept.clock(stream)).await;
-                    return;
-                };
-                let secured = handshake(&tls, stream, peer_addr, &reader.metrics);
-                let Some(Some(tls_stream)) = stopping.run_until_cancelled(secured).await else {
-                    return;
-                };
-                reader.read(accept.clock(tls_stream)).await;
-            });
-        }
-
-        info!("Syslog {label} listener stopping");
-        drop(listener);
-        connections.drain(TRANSPORT).await;
+        let listening = RawTcp {
+            name: format!("Syslog {label} listener"),
+            accept,
+            tls: self.tls,
+            keepalive: self.connection.keepalive,
+        };
+        listening.run(listener, self.connection, shutdown).await;
         Ok(())
+    }
+}
+
+impl Serve for Connection {
+    async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        self,
+        stream: S,
+        peer: SocketAddr,
+        accept: Accept,
+        shutdown: CancellationToken,
+    ) {
+        let stream = accept.clock(stream);
+        let reader = Reader {
+            pipeline: self.pipeline.clone(),
+            metrics: accept.metrics,
+            shutdown,
+            peer_addr: peer,
+            connection: self,
+        };
+        reader.read(stream).await;
     }
 }
 
@@ -177,6 +150,7 @@ impl Reader {
             if !crate::server::hold::until_ready(&self.pipeline, &self.metrics, &self.shutdown)
                 .await
             {
+                self.count_cut(&mut framed);
                 return;
             }
             let first = tokio::select! {
@@ -189,9 +163,7 @@ impl Reader {
                 () = &mut idle, if c.idle.is_some() => {
                     // A frame part way in is the frame timeout's to close.
                     if framed.read_buffer().is_empty() && !framed.decoder().get_ref().mid_frame() {
-                        let oversize = framed.decoder_mut().get_mut().take_discarded();
-                        self.metrics
-                            .add_records_dropped(TRANSPORT, DropReason::Oversize, oversize);
+                        self.count_oversize(&mut framed);
                         self.metrics.inc_connection_closed(TRANSPORT, "idle");
                         debug!(peer = %self.peer_addr, "Syslog TCP connection closing (idle)");
                         return;
@@ -211,9 +183,7 @@ impl Reader {
                 None => Some(End::Closed),
             };
 
-            let oversize = framed.decoder_mut().get_mut().take_discarded();
-            self.metrics
-                .add_records_dropped(TRANSPORT, DropReason::Oversize, oversize);
+            self.count_oversize(&mut framed);
             if !payloads.is_empty() {
                 let held = hold(
                     &self.pipeline,
@@ -227,20 +197,16 @@ impl Reader {
                 )
                 .await;
                 // A frame is a request, as a datagram is on UDP.
-                let (taken, refused) = match held {
-                    Held::Settled { rejected } => (payloads.len() - rejected, rejected),
-                    Held::Shutdown => (0, payloads.len()),
-                };
-                for _ in 0..taken {
-                    self.metrics.inc_requests_success(TRANSPORT);
-                }
-                for _ in 0..refused {
-                    self.metrics.inc_requests_error(TRANSPORT);
-                }
+                let (Held::Settled { rejected: failed } | Held::Shutdown { dropped: failed }) =
+                    held;
+                let taken = payloads.len() - failed;
+                self.metrics.add_requests_success(TRANSPORT, taken as u64);
+                self.metrics.add_requests_error(TRANSPORT, failed as u64);
                 payloads.clear();
                 trim(&mut payloads);
-                if held == Held::Shutdown {
+                if matches!(held, Held::Shutdown { .. }) {
                     debug!(peer = %self.peer_addr, "Syslog TCP connection closing (shutdown during a hold)");
+                    self.count_cut(&mut framed);
                     return;
                 }
             }
@@ -255,7 +221,12 @@ impl Reader {
                     if e.kind() == std::io::ErrorKind::OutOfMemory {
                         self.metrics.record_backpressure();
                     }
-                    warn!(peer = %self.peer_addr, error = %e, "Syslog TCP read error");
+                    // A TLS client that left without a `close_notify` is no failure.
+                    if e.kind() != std::io::ErrorKind::UnexpectedEof
+                        && let Some(total) = READ_FAILED.due()
+                    {
+                        warn!(peer = %self.peer_addr, error = %e, total, "Syslog TCP read error (1 in 100)");
+                    }
                     self.count_cut(&mut framed);
                     return;
                 }
@@ -263,10 +234,18 @@ impl Reader {
         }
     }
 
-    /// Count the part of a frame a connection ends with: left in the buffer,
-    /// or given up by the decoder at the end of the stream. The rest of an
-    /// oversize message is already counted.
+    /// Count the oversize messages discarded since they were last counted.
+    fn count_oversize<S>(&self, framed: &mut FramedRead<S, ClockedDecoder<SyslogFrameDecoder>>) {
+        let oversize = framed.decoder_mut().get_mut().take_discarded();
+        self.metrics
+            .add_records_dropped(TRANSPORT, DropReason::Oversize, oversize);
+    }
+
+    /// Count what a connection ends with: oversize messages, and the part of a
+    /// frame left in the buffer or given up by the decoder at the end of the
+    /// stream.
     fn count_cut<S>(&self, framed: &mut FramedRead<S, ClockedDecoder<SyslogFrameDecoder>>) {
+        self.count_oversize(framed);
         let held = !framed.read_buffer().trim_ascii().is_empty()
             && !framed.decoder().get_ref().mid_frame();
         let cut = framed.decoder_mut().get_mut().take_cut() + u64::from(held);
@@ -309,6 +288,8 @@ impl Reader {
                 debug!(peer = %self.peer_addr, error = %e, "Syslog TCP parse error");
                 self.metrics.inc_parse_failure(TRANSPORT);
                 self.metrics.inc_requests_error(TRANSPORT);
+                self.metrics
+                    .add_records_dropped(TRANSPORT, DropReason::Rejected, 1);
             }
         }
     }
@@ -321,6 +302,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
+    use crate::server::frame_clock::keep_alive;
 
     #[cfg(target_os = "linux")]
     #[tokio::test]

@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use scalo::tiered_sink::{CircuitBreaker, CircuitState};
 use tracing::{debug, warn};
 
-use crate::buffer::{Disposal, Rejects};
+use crate::buffer::{Disposal, Keep, Rejects};
 use crate::config::{BufferConfig, QueueBound};
 use crate::error::{Error, Result};
 use crate::sink::{Sent, Sink};
@@ -52,20 +52,34 @@ impl SpillMessage {
     }
 }
 
+/// What `messages` weigh together.
+fn weight<'a>(messages: impl IntoIterator<Item = &'a SpillMessage>) -> usize {
+    messages.into_iter().map(SpillMessage::weight).sum()
+}
+
 /// The spill queue and the bytes it holds, under one lock.
 #[derive(Default)]
 struct SpillQueue {
     messages: VecDeque<SpillMessage>,
+    /// Messages a drain has out, which can all come back, so they count
+    /// against the bound until it ends.
+    draining: usize,
+    /// What `messages` and those out on a drain weigh.
     bytes: usize,
     /// Set while the queue's last offer did not fit and nothing has left since.
     refusing: bool,
 }
 
 impl SpillQueue {
+    /// Messages not delivered yet, those out on a drain among them.
+    fn len(&self) -> usize {
+        self.messages.len() + self.draining
+    }
+
     /// Whether one more message fits under `bound`.
     fn accepts(&self, bound: QueueBound, weight: usize) -> bool {
         match bound {
-            QueueBound::Records(max) => self.messages.len() < max,
+            QueueBound::Records(max) => self.len() < max,
             QueueBound::Bytes(max) => self.bytes + weight <= max,
         }
     }
@@ -80,18 +94,27 @@ impl SpillQueue {
         self.messages.push_back(msg);
     }
 
-    /// Return undelivered messages to the front, so drain order is preserved.
-    fn push_front_all(&mut self, msgs: impl DoubleEndedIterator<Item = SpillMessage>) {
-        for msg in msgs.rev() {
+    /// Hand a drain the first `count` messages, until it calls
+    /// [`end_drain`](Self::end_drain).
+    fn begin_drain(&mut self, count: usize) -> Vec<SpillMessage> {
+        self.draining += count;
+        self.messages.drain(0..count).collect()
+    }
+
+    /// Settle a drain of `count` messages that weighed `weight`, with the
+    /// `undelivered` ones back at the front, in the order they left.
+    fn end_drain(&mut self, count: usize, weight: usize, undelivered: Vec<SpillMessage>) {
+        self.draining -= count;
+        self.bytes -= weight;
+        for msg in undelivered.into_iter().rev() {
             self.bytes += msg.weight();
             self.messages.push_front(msg);
         }
     }
 
-    fn take(&mut self, count: usize) -> Vec<SpillMessage> {
-        let taken: Vec<SpillMessage> = self.messages.drain(0..count).collect();
-        self.bytes -= taken.iter().map(SpillMessage::weight).sum::<usize>();
-        taken
+    fn take_all(&mut self) -> VecDeque<SpillMessage> {
+        self.bytes -= weight(&self.messages);
+        std::mem::take(&mut self.messages)
     }
 }
 
@@ -105,6 +128,9 @@ pub struct InMemoryBuffer<S: Sink> {
     primary: Arc<S>,
     /// In-memory spillover queue.
     spill_queue: Mutex<SpillQueue>,
+    /// Held by the one drain that runs at a time, so a flush waits for the
+    /// messages another has out.
+    turn: tokio::sync::Mutex<()>,
     /// What the queue refuses at, from `buffer.memory_limit` and
     /// `buffer.pressure_threshold`.
     bound: QueueBound,
@@ -126,6 +152,7 @@ impl<S: Sink + Send + Sync + 'static> InMemoryBuffer<S> {
         Self {
             primary,
             spill_queue: Mutex::new(SpillQueue::default()),
+            turn: tokio::sync::Mutex::default(),
             bound,
             // Use scalo CircuitBreaker with proper half-open state
             circuit: CircuitBreaker::new(5, Duration::from_secs(30)),
@@ -169,13 +196,13 @@ impl<S: Sink + Send + Sync + 'static> InMemoryBuffer<S> {
         let mut queue = self.spill_queue.lock();
         if !queue.accepts(self.bound, weight) {
             warn!(
-                queue_size = queue.messages.len(),
+                queue_size = queue.len(),
                 queue_bytes = queue.bytes,
                 bound = ?self.bound,
                 "In-memory queue full, rejecting message"
             );
             // A record too big for an empty queue says nothing about room.
-            queue.refusing = !queue.messages.is_empty();
+            queue.refusing = queue.len() > 0;
             return false;
         }
         queue.refusing = false;
@@ -200,10 +227,10 @@ impl<S: Sink + Send + Sync + 'static> InMemoryBuffer<S> {
             if count == 0 {
                 return 0;
             }
-            queue.take(count)
+            queue.begin_drain(count)
         };
 
-        let count = messages.len();
+        let (count, weight) = (messages.len(), weight(&messages));
         let mut drained = 0;
         let mut rejected = 0;
         let mut pending = messages.into_iter().peekable();
@@ -234,14 +261,12 @@ impl<S: Sink + Send + Sync + 'static> InMemoryBuffer<S> {
                             drained += 1;
                             self.circuit.record_success().await;
                         }
-                        // Requeued, a record refused for good would hold up every
-                        // record behind it, so it leaves once settled; its sender
-                        // was answered when it was queued, so a DLQ refusal keeps
-                        // it at the front.
+                        // It leaves once the DLQ has it. Its sender was answered
+                        // when it was queued, so nobody else holds a copy.
                         Err(Error::Rejected(reason)) => {
                             match self
                                 .rejects
-                                .dispose(&msg.topic, &msg.payload, &reason)
+                                .dispose(&msg.topic, &msg.payload, &reason, Keep::Start)
                                 .await
                             {
                                 Disposal::DeadLettered | Disposal::Dropped => rejected += 1,
@@ -262,13 +287,16 @@ impl<S: Sink + Send + Sync + 'static> InMemoryBuffer<S> {
 
         // The failed message and everything behind it go back at the front, so a
         // mid-batch failure loses nothing.
-        if !restore.is_empty() {
-            restore.extend(pending);
-            self.spill_queue.lock().push_front_all(restore.into_iter());
+        restore.extend(pending);
+        {
+            let mut queue = self.spill_queue.lock();
+            queue.end_drain(count, weight, restore);
+            if drained > 0 || rejected > 0 {
+                queue.refusing = false;
+            }
         }
 
         if drained > 0 || rejected > 0 {
-            self.spill_queue.lock().refusing = false;
             self.drained_count
                 .fetch_add(drained as u64, Ordering::Relaxed);
             debug!(
@@ -292,7 +320,7 @@ impl<S: Sink + Send + Sync + 'static> InMemoryBuffer<S> {
 
     /// Get statistics.
     pub async fn stats(&self) -> InMemoryBufferStats {
-        let queue_size = self.spill_queue.lock().messages.len();
+        let queue_size = self.spill_queue.lock().len();
         InMemoryBufferStats {
             circuit_state: self.circuit.state().await,
             consecutive_failures: self.circuit.consecutive_failures(),
@@ -306,16 +334,14 @@ impl<S: Sink + Send + Sync + 'static> InMemoryBuffer<S> {
     /// stops making progress, or the deadline passes.
     async fn drain_until_idle(&self) {
         let deadline = tokio::time::Instant::now() + FLUSH_DEADLINE;
+        let turn = tokio::time::timeout_at(deadline, self.turn.lock()).await;
         loop {
-            let queued = self.spill_queue.lock().messages.len();
-            if queued == 0 {
-                break;
-            }
-            if self.try_drain().await == 0 {
+            // Nothing left, or nothing the destination or the circuit takes.
+            if turn.is_ok() && self.try_drain().await == 0 {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
-                let remaining = self.spill_queue.lock().messages.len();
+                let remaining = self.spill_queue.lock().len();
                 warn!(remaining, "Drain deadline reached, records still queued");
                 break;
             }
@@ -336,10 +362,8 @@ impl<S: Sink + Send + Sync + 'static> InMemoryBuffer<S> {
     /// `(topic, payload)`, for a caller that delivers or dead-letters them
     /// itself.
     pub(crate) fn take_queued(&self) -> Vec<(String, Bytes)> {
-        let mut queue = self.spill_queue.lock();
-        let count = queue.messages.len();
-        queue
-            .take(count)
+        let queued = self.spill_queue.lock().take_all();
+        queued
             .into_iter()
             .map(|msg| (msg.topic, msg.payload))
             .collect()
@@ -373,10 +397,10 @@ impl InMemoryBufferStats {
 impl<S: Sink + Send + Sync + 'static> Sink for InMemoryBuffer<S> {
     /// Send a message, queuing on failure.
     async fn send(&self, topic: &str, payload: Bytes) -> Result<()> {
-        self.offer(topic, payload).await.map(drop)
+        self.offer(topic, payload, Keep::Start).await.map(drop)
     }
 
-    async fn offer(&self, topic: &str, payload: Bytes) -> Result<Sent> {
+    async fn offer(&self, topic: &str, payload: Bytes, keep: Keep) -> Result<Sent> {
         // Fast path: if circuit is open, queue immediately
         if !self.should_use_hot_path().await {
             return self
@@ -393,7 +417,7 @@ impl<S: Sink + Send + Sync + 'static> Sink for InMemoryBuffer<S> {
             // Queued, a record refused for good would hold up every record behind it.
             Err(Error::Rejected(reason)) => self
                 .rejects
-                .dispose(topic, &payload, &reason)
+                .dispose(topic, &payload, &reason, keep)
                 .await
                 .answer(reason),
             Err(e) => {
@@ -414,6 +438,18 @@ impl<S: Sink + Send + Sync + 'static> Sink for InMemoryBuffer<S> {
         match self.primary.send_batch(topic, payloads).await {
             Ok(()) => {
                 self.circuit.record_success().await;
+                Ok(())
+            }
+            // The destination is up and refuses some of them, so each gets its
+            // own answer and the rest still go.
+            Err(Error::Rejected(_)) => {
+                for payload in payloads {
+                    match self.offer(topic, payload.clone(), Keep::Start).await {
+                        // `Rejects` has settled and counted it.
+                        Ok(_) | Err(Error::Rejected(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 Ok(())
             }
             Err(e) => {
@@ -445,7 +481,7 @@ impl<S: Sink + Send + Sync + 'static> Sink for InMemoryBuffer<S> {
 
         let flushed = self.primary.flush().await;
 
-        let remaining = self.spill_queue.lock().messages.len();
+        let remaining = self.spill_queue.lock().len();
         if remaining > 0 {
             return Err(Error::Buffer(format!(
                 "{remaining} queued records were not delivered"
@@ -823,6 +859,24 @@ mod tests {
         assert!(full.send_batch("t", &batch).await.is_err());
     }
 
+    /// A batch refused for good costs the refused records alone, however often
+    /// it comes: the destination is up, so the breaker stays shut.
+    #[tokio::test]
+    async fn a_refused_batch_is_settled_a_record_at_a_time() {
+        let sink = RefusingSink::down();
+        sink.up.store(true, Ordering::Relaxed);
+        let buffer = InMemoryBuffer::new(Arc::new(sink), &test_config());
+        let batch = [Bytes::from_static(b"bad"), Bytes::from_static(b"good")];
+
+        for _ in 0..10 {
+            buffer.send_batch("t", &batch).await.unwrap();
+        }
+
+        let stats = buffer.stats().await;
+        assert_eq!((stats.queued_total, stats.circuit_open()), (0, false));
+        assert_eq!(*buffer.primary.taken.lock(), vec![batch[1].clone(); 10]);
+    }
+
     /// Sink that is down until `up` is set, then refuses a `bad` payload for
     /// good, fails `flaky` once as a transient error, answers `fatal` with a
     /// scalo `Fatal` through the gRPC sink's own mapping until it is cleared,
@@ -892,6 +946,79 @@ mod tests {
         buffer.primary.up.store(true, Ordering::Relaxed);
         buffer.circuit.reset().await;
         buffer
+    }
+
+    /// Fails every send but those a permit lets through, which it holds until
+    /// then.
+    struct Gated {
+        answering: AtomicBool,
+        gate: tokio::sync::Semaphore,
+    }
+
+    #[async_trait]
+    impl Sink for Gated {
+        async fn send(&self, _topic: &str, payload: Bytes) -> Result<()> {
+            if self.answering.load(Ordering::Relaxed) {
+                self.gate.acquire().await.unwrap().forget();
+                if payload.as_ref() == b"lost" {
+                    return Err(Error::Transport("destination down".into()));
+                }
+                return Ok(());
+            }
+            Err(Error::Transport("destination down".into()))
+        }
+
+        async fn flush(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn is_healthy(&self) -> bool {
+            true
+        }
+    }
+
+    /// Records out on a drain can all come back, so they count against the
+    /// queue's bound, and a flush waits for the drain that has them.
+    #[tokio::test]
+    async fn records_out_on_a_drain_are_still_the_queues() {
+        // Three records of a 1-byte topic and 4 bytes.
+        let config = BufferConfig {
+            memory_limit: 15,
+            pressure_threshold: 1.0,
+            ..Default::default()
+        };
+        for first in ["kept", "lost"] {
+            let gated = Gated {
+                answering: AtomicBool::new(false),
+                gate: tokio::sync::Semaphore::new(0),
+            };
+            let buffer = Arc::new(InMemoryBuffer::new(Arc::new(gated), &config));
+            for payload in [first, "more", "last"] {
+                let payload = Bytes::from_static(payload.as_bytes());
+                buffer.send("t", payload).await.unwrap();
+            }
+            buffer.primary.answering.store(true, Ordering::Relaxed);
+            let draining = Arc::clone(&buffer);
+            let drain = tokio::spawn(async move { draining.drain_queued().await });
+            while buffer.spill_queue.lock().draining == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert!(buffer.is_full(), "{first}");
+            assert!(!buffer.queue_message("t".into(), Bytes::from_static(b"over")));
+            assert_eq!(buffer.stats().await.queue_size, 3, "{first}");
+
+            let flushing = Arc::clone(&buffer);
+            let flush = tokio::spawn(async move { flushing.flush().await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!flush.is_finished(), "{first}: called the queue empty");
+            buffer.primary.gate.add_permits(100);
+            drain.await.unwrap();
+            let flushed = flush.await.unwrap();
+            assert_eq!(flushed.is_ok(), first == "kept", "{first}");
+            let queue = buffer.spill_queue.lock();
+            let left = if first == "kept" { 0 } else { 3 };
+            assert_eq!((queue.len(), queue.bytes), (left, left * 5), "{first}");
+        }
     }
 
     /// A whole drain batch of refusals is still progress, so the flush carries

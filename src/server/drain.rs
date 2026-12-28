@@ -28,7 +28,8 @@ use crate::pipeline::acks;
 
 /// How long the connections still open at shutdown get to finish: past the
 /// hold a held answer keeps, with time to write it.
-const CONNECTION_DRAIN: Duration = acks::SHUTDOWN_HOLD.saturating_add(Duration::from_secs(1));
+pub(crate) const CONNECTION_DRAIN: Duration =
+    acks::SHUTDOWN_HOLD.saturating_add(Duration::from_secs(1));
 
 /// The connection tasks of one listener.
 #[derive(Default)]
@@ -142,15 +143,14 @@ pub(crate) async fn drain_or_cut<F: Future>(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpStream;
-    use tokio::net::tcp::OwnedWriteHalf;
 
     use super::*;
     #[cfg(feature = "otlp")]
     use crate::config::OtlpConfig;
     use crate::config::{Config, FluentConfig, GelfConfig, LumberjackConfig, SharedConfig};
-    use crate::config::{GrpcConfig, RawCapture, SyslogConfig};
+    use crate::config::{GrpcConfig, RawCapture, SyslogConfig, TlsConfig};
     use crate::metrics::Metrics;
     use crate::pipeline::PipelineState;
     use crate::server::fluent::FluentHandler;
@@ -160,6 +160,7 @@ mod tests {
     #[cfg(feature = "otlp")]
     use crate::server::otlp::OtlpHandler;
     use crate::server::syslog::SyslogHandler;
+    use crate::server::tls::tests::Localhost;
     use crate::server::traits::{BoundAddr, ProtocolHandler};
 
     /// A Lumberjack window of one event.
@@ -190,10 +191,15 @@ mod tests {
         frame
     }
 
+    /// Either end of a plain or a TLS connection.
+    trait Client: AsyncRead + AsyncWrite + Unpin + Send {}
+    impl<T: AsyncRead + AsyncWrite + Unpin + Send> Client for T {}
+
     /// The listener `name` asks for: `-idle` closes after 200 ms, `-small`
-    /// takes messages under 40 bytes.
+    /// takes messages under 40 bytes, and `lumberjack-tls` serves `tls`.
     fn listener(
         name: &str,
+        tls: TlsConfig,
         pipeline: Arc<PipelineState>,
         metrics: Arc<Metrics>,
     ) -> (Box<dyn ProtocolHandler>, BoundAddr) {
@@ -260,6 +266,11 @@ mod tests {
                 let config = LumberjackConfig {
                     bind_address: any,
                     idle_timeout_ms,
+                    tls: if variant == "tls" {
+                        tls
+                    } else {
+                        TlsConfig::default()
+                    },
                     ..LumberjackConfig::default()
                 };
                 let handler = LumberjackHandler::new(config, pipeline, metrics);
@@ -289,7 +300,7 @@ mod tests {
 
     /// Send frames of a type HTTP/2 ignores until the socket fails, so the
     /// listener always has something to read.
-    async fn stream_without_pause(mut client: OwnedWriteHalf) {
+    async fn stream_without_pause(mut client: impl AsyncWrite + Unpin) {
         let mut frame = vec![0, 0x40, 0, 0xfa, 0, 0, 0, 0, 0];
         frame.resize(9 + 0x4000, 0);
         while client.write_all(&frame).await.is_ok() {}
@@ -319,7 +330,11 @@ mod tests {
             ("lumberjack", "silent", Vec::new()),
             ("fluent", "held", fluent_chunk()),
             ("lumberjack", "held", lumberjack_window()),
+            ("lumberjack-tls", "silent", Vec::new()),
+            ("lumberjack-tls", "part handshake", vec![0x16, 3, 1]),
+            ("lumberjack-tls", "held", lumberjack_window()),
         ];
+        let localhost = Localhost::new();
         let tonic: &[&str] = if cfg!(feature = "otlp") {
             &["grpc", "otlp"]
         } else {
@@ -341,14 +356,20 @@ mod tests {
                     .await
                     .unwrap(),
             );
-            let (handler, bound) = listener(name, pipeline, Arc::default());
+            let (handler, bound) = listener(name, localhost.block(), pipeline, Arc::default());
             let server = tokio::spawn({
                 let shutdown = shutdown.clone();
                 async move { handler.start(shutdown).await }
             });
-            let mut client = TcpStream::connect(bound.wait().await).await.unwrap();
+            let client = TcpStream::connect(bound.wait().await).await.unwrap();
+            let mut client: Box<dyn Client> = if (name, state) == ("lumberjack-tls", "held") {
+                let secured = localhost.connect(client, &rustls::version::TLS13);
+                Box::new(secured.await.unwrap())
+            } else {
+                Box::new(client)
+            };
             client.write_all(&sent).await.unwrap();
-            let (mut client, writer) = client.into_split();
+            let (mut client, writer) = tokio::io::split(client);
             // Kept while it is not streaming: a dropped half ends the client's side.
             let (_writer, streaming) = if state == "streaming" {
                 (None, Some(tokio::spawn(stream_without_pause(writer))))
@@ -359,7 +380,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(500)).await;
             shutdown.cancel();
             // A silent connection has nothing to finish, so it takes none of the drain.
-            let within = if state == "silent" {
+            let within = if ["silent", "part handshake"].contains(&state) {
                 CONNECTION_DRAIN
             } else {
                 Duration::from_secs(10)
@@ -417,7 +438,8 @@ mod tests {
             .unwrap(),
         );
         let metrics = Arc::new(Metrics::default());
-        let (handler, bound) = listener(name, pipeline, Arc::clone(&metrics));
+        let tls = TlsConfig::default();
+        let (handler, bound) = listener(name, tls, pipeline, Arc::clone(&metrics));
         tokio::spawn({
             let shutdown = shutdown.clone();
             async move { handler.start(shutdown).await }
@@ -438,25 +460,51 @@ mod tests {
         Some(answer)
     }
 
-    /// A frame its connection ends part way through is counted as dropped.
+    /// A frame its connection ends part way through is counted as dropped,
+    /// whether the client or a shutdown ends it.
     #[tokio::test]
     async fn a_cut_frame_is_counted_as_dropped() {
-        let cases: [(&str, &[u8]); 4] = [
-            ("syslog", b"40 <14>cut short"),
-            ("syslog", b"<14>no newline yet"),
-            ("gelf", br#"{"short_message":"no delimiter"}"#),
-            ("fluent", b"\x93\xa3tag"),
+        let fluent_cut = [fluent_chunk(), b"\x93\xa3tag".to_vec()].concat();
+        let cases: [(&str, bool, &[u8], u64); 7] = [
+            ("syslog", false, b"40 <14>cut short", 1),
+            // A line with no newline is still a record.
+            ("syslog", false, b"<14>no newline yet", 0),
+            ("gelf", false, br#"{"short_message":"no delimiter"}"#, 1),
+            ("fluent", false, b"\x93\xa3tag", 1),
+            ("syslog", true, b"<14>whole\n40 <14>cut short", 1),
+            (
+                "gelf",
+                true,
+                b"{\"version\":\"1.1\",\"host\":\"h\",\"short_message\":\"a\"}\0{\"cut",
+                1,
+            ),
+            ("fluent", true, &fluent_cut, 1),
         ];
-        let mut got = Vec::new();
-        for (name, sent) in cases {
-            let (mut client, metrics, _shutdown) = serving(name, 1_000_000).await;
+        let mut wrong = Vec::new();
+        for (name, by_shutdown, sent, dropped) in cases {
+            let (mut client, metrics, shutdown) = serving(name, 1_000_000).await;
             client.write_all(sent).await.unwrap();
-            client.shutdown().await.unwrap();
+            if by_shutdown {
+                // The whole frame ahead of the cut one shows both were read.
+                let read = async {
+                    while metrics.get_requests_success() == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(5), read)
+                    .await
+                    .unwrap();
+                shutdown.cancel();
+            } else {
+                client.shutdown().await.unwrap();
+            }
             closed(&mut client).await;
-            got.push(metrics.get_records_dropped());
+            let got = metrics.get_records_dropped();
+            if got != dropped {
+                wrong.push((name, by_shutdown, got, dropped));
+            }
         }
-        // The line with no newline is still a record.
-        assert_eq!(got, [1, 0, 1, 1]);
+        assert_eq!(wrong, [], "listener, ended by shutdown, got, want");
     }
 
     /// Whole messages read along with another are not held against the limit.
@@ -472,6 +520,22 @@ mod tests {
             .await
             .expect("both chunks acknowledged")
             .unwrap();
+    }
+
+    /// A whole message past the limit closes its connection with no ack, as a
+    /// part of one does, and what is lost with it is counted.
+    #[tokio::test]
+    async fn a_whole_fluent_message_is_held_to_the_limit() {
+        let (mut client, metrics, _shutdown) = serving("fluent-small", 1_000_000).await;
+        let long = fluent_message("x".repeat(40).into());
+        // The rest of a message with no chunk id is nobody's to send again.
+        let bare = b"\x93\xa3tag\x01\x81\xa1a\x01";
+        let sent = [fluent_chunk().as_slice(), &long, bare].concat();
+        client.write_all(&sent).await.unwrap();
+        let answer = closed(&mut client).await;
+        assert_eq!(answer.as_deref(), Some(b"\x81\xa3ack\xa2c1".as_slice()));
+        assert_eq!(metrics.get_body_size_rejected_total(), 1);
+        assert_eq!(metrics.get_records_dropped(), 1);
     }
 
     /// A window of five events with three sent whole and part of the fourth,

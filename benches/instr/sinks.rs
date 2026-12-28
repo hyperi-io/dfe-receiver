@@ -146,7 +146,7 @@ impl Stages {
             } else {
                 record
             };
-            let record = routing::strip_original(record);
+            let record = routing::one_line(routing::strip_original(record));
             if let Ok(routed) = self.router.route(record, ingest, NOW_MS, &mut tally) {
                 out.push(routed.payload);
             }
@@ -264,7 +264,7 @@ pub fn check(arm: &str, out: &[Bytes], expected: &[Vec<u8>]) {
 }
 
 /// Check the warm-up step of `arm` made `expected`, record for record, each equal as JSON whatever
-/// the order of its keys, because the receiver's byte swap and its parse fallback write members
+/// the order of its keys, because the receiver's byte swap and its splice write members
 /// in different places.
 ///
 /// # Panics

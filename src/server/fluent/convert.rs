@@ -86,6 +86,20 @@ pub(super) fn hold(bytes: usize) -> std::result::Result<(), Refused> {
     })
 }
 
+/// Hold what it takes to dead-letter `unread`, a copy of it and the entry the
+/// DLQ writes, beside the `held` bytes its message already takes.
+pub(super) fn hold_aside(held: usize, unread: &[u8]) -> std::result::Result<(), Refused> {
+    if unread.len() <= UNCOUNTED {
+        return Ok(());
+    }
+    hold(held + aside(unread))
+}
+
+/// What dead-lettering `unread` takes.
+pub(super) fn aside(unread: &[u8]) -> usize {
+    unread.len() * 4
+}
+
 /// A msgpack string as text. Bytes that are not UTF-8 become U+FFFD and set `lossy`.
 fn text<'a>(s: &'a rmpv::Utf8String, lossy: &mut bool) -> Cow<'a, str> {
     s.as_str().map_or_else(
@@ -156,14 +170,14 @@ fn is_blank(value: &serde_json::Value) -> bool {
 
 /// Convert a single entry (timestamp + record) to pipeline JSON.
 fn entry_to_json(tag: &str, timestamp: f64, record: &Value) -> Result<Bytes> {
+    let not_a_map = || Error::Validation("Fluent Forward record is not a map".into());
+    // Before the copy, which can be as large as the message.
+    if !record.is_map() {
+        return Err(not_a_map());
+    }
     let mut lossy = false;
-    let mut obj = match msgpack_to_json(record, &mut lossy) {
-        serde_json::Value::Object(map) => map,
-        _ => {
-            return Err(Error::Validation(
-                "Fluent Forward record is not a map".into(),
-            ));
-        }
+    let serde_json::Value::Object(mut obj) = msgpack_to_json(record, &mut lossy) else {
+        return Err(not_a_map());
     };
 
     if lossy {
@@ -211,7 +225,8 @@ enum Compression {
     /// No option, or `text`.
     None,
     Gzip,
-    /// Any other codec, named as the sender wrote it.
+    /// Any other codec: the start of the name the sender wrote, or the type of
+    /// a value that is no name.
     Other(String),
 }
 
@@ -231,7 +246,22 @@ fn compression(arr: &[Value]) -> Compression {
         Some("gzip") => Compression::Gzip,
         // The name is the sender's, so it is cut short before it reaches a log line.
         Some(other) => Compression::Other(other.chars().take(32).collect()),
-        None => Compression::Other(format!("{codec}").chars().take(32).collect()),
+        None => Compression::Other(type_name(codec).to_owned()),
+    }
+}
+
+/// What a value is, for an error to name in place of the value.
+const fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Nil => "nil",
+        Value::Boolean(_) => "a boolean",
+        Value::Integer(_) => "an integer",
+        Value::F32(_) | Value::F64(_) => "a float",
+        Value::String(_) => "a string that is not UTF-8",
+        Value::Binary(_) => "binary",
+        Value::Array(_) => "an array",
+        Value::Map(_) => "a map",
+        Value::Ext(..) => "an extension",
     }
 }
 
@@ -293,17 +323,58 @@ pub fn fluent_to_json(
     msg: &Value,
     max_decompressed: usize,
 ) -> std::result::Result<Vec<Bytes>, Refused> {
-    records(msg, None, max_decompressed)
+    records(msg, None, max_decompressed).map(|converted| converted.payloads)
 }
 
-/// [`fluent_to_json`], holding the memory the records take before it makes
-/// them. `tally` is of the message on the wire, `None` for one too small to
-/// count.
+/// What a message's entries came to.
+#[derive(Debug, Default)]
+pub(super) struct Converted {
+    pub(super) payloads: Vec<Bytes>,
+    /// The entries that aren't `[time, record]`, one after another as they were
+    /// on the wire, so one bad entry costs only itself.
+    pub(super) skipped: Vec<u8>,
+    /// How many of them there are.
+    pub(super) skips: u64,
+    /// `skipped` is only the start of them.
+    pub(super) cut: bool,
+}
+
+impl Converted {
+    /// [`hold_aside`] the entries skipped. Where a copy of them would take the
+    /// message past the most one may, their start is kept, so the records beside
+    /// them aren't refused too.
+    fn hold_skipped(&mut self, held: usize) -> std::result::Result<(), Refused> {
+        match hold_aside(held, &self.skipped) {
+            Err(Refused::TooBig(_)) => {
+                self.skipped.truncate(UNCOUNTED);
+                self.skipped.shrink_to_fit();
+                self.cut = true;
+                Ok(())
+            }
+            held => held,
+        }
+    }
+
+    /// Add `entry` as a record, or as `wire` writes it where it isn't one.
+    fn add(&mut self, tag: &str, entry: &Value, wire: impl FnOnce(&mut Vec<u8>)) {
+        match entry_json(tag, entry) {
+            Some(payload) => self.payloads.push(payload),
+            None => {
+                wire(&mut self.skipped);
+                self.skips += 1;
+            }
+        }
+    }
+}
+
+/// [`fluent_to_json`] with the entries it skips, holding the memory the records
+/// take before it makes them. `tally` is of the message on the wire, `None` for
+/// one too small to count.
 pub(super) fn records(
     msg: &Value,
     tally: Option<&Tally>,
     max_decompressed: usize,
-) -> std::result::Result<Vec<Bytes>, Refused> {
+) -> std::result::Result<Converted, Refused> {
     let decoded = tally.map_or(0, |tally| tally.decoded);
     let arr = msg
         .as_array()
@@ -331,19 +402,20 @@ pub(super) fn records(
         // Message-mode time is never an array, so a bad first entry is still Forward.
         Value::Array(entries) => {
             within_budget(tag, entries.len())?;
-            if let Some(tally) = tally {
-                hold(tally.forward(tag.as_bytes(), entries.len()))?;
-            }
-            let mut payloads = Vec::with_capacity(entries.len());
-            let mut skipped = 0;
+            let held = tally.map_or(0, |tally| tally.forward(tag.as_bytes(), entries.len()));
+            hold(held)?;
+            let mut converted = Converted {
+                payloads: Vec::with_capacity(entries.len()),
+                ..Converted::default()
+            };
             for entry in entries {
-                match entry_json(tag, entry) {
-                    Some(payload) => payloads.push(payload),
-                    None => skipped += 1,
-                }
+                converted.add(tag, entry, |skipped| {
+                    // A write to memory doesn't fail.
+                    let _ = rmpv::encode::write_value(skipped, entry);
+                });
             }
-            crate::metrics::count_parse_failures("fluent", skipped);
-            Ok(payloads)
+            converted.hold_skipped(held)?;
+            Ok(converted)
         }
 
         // PackedForward mode: second element is the packed msgpack entries, bin or str
@@ -361,23 +433,24 @@ pub(super) fn records(
             };
             let entries = packed_entries(&packed)?;
             within_budget(tag, entries)?;
-            if tally.is_some() || packed.len() > UNCOUNTED {
-                hold(Tally::packed(decoded, &packed, tag.as_bytes(), entries))?;
-            }
-            let mut payloads = Vec::new();
-            let mut skipped = 0;
+            let held = if tally.is_some() || packed.len() > UNCOUNTED {
+                Tally::packed(decoded, &packed, tag.as_bytes(), entries)
+            } else {
+                0
+            };
+            hold(held)?;
+            let mut converted = Converted::default();
             let mut cursor = &packed[..];
             while !cursor.is_empty() {
+                let rest = cursor;
                 let entry = rmpv::decode::read_value(&mut cursor).map_err(|e| {
                     Error::Validation(format!("Fluent PackedForward decode failed: {e}"))
                 })?;
-                match entry_json(tag, &entry) {
-                    Some(payload) => payloads.push(payload),
-                    None => skipped += 1,
-                }
+                let wire = &rest[..rest.len() - cursor.len()];
+                converted.add(tag, &entry, |skipped| skipped.extend_from_slice(wire));
             }
-            crate::metrics::count_parse_failures("fluent", skipped);
-            Ok(payloads)
+            converted.hold_skipped(held)?;
+            Ok(converted)
         }
 
         // Message mode: [tag, time, record, option?]
@@ -393,7 +466,10 @@ pub(super) fn records(
             }
             let ts = extract_timestamp(&arr[1]);
             let payload = entry_to_json(tag, ts, &arr[2])?;
-            Ok(vec![payload])
+            Ok(Converted {
+                payloads: vec![payload],
+                ..Converted::default()
+            })
         }
     }
 }
@@ -493,9 +569,9 @@ impl<'a> Wire<'a> {
         }
     }
 
-    /// Whether [`extract_chunk_id`] finds one.
-    pub(super) fn names_chunk(&self) -> bool {
-        self.option("chunk").and_then(wire_text).is_some()
+    /// What [`extract_chunk_id`] finds.
+    pub(super) fn chunk(&self) -> Option<&'a str> {
+        self.option("chunk").and_then(wire_text)
     }
 
     /// The records in it, one for a message that doesn't show how many.
@@ -531,6 +607,14 @@ impl<'a> Wire<'a> {
 
 fn marker(value: &[u8]) -> Option<Marker> {
     value.first().map(|&first| Marker::from_u8(first))
+}
+
+/// Whether `value` is an array, as every Forward message is.
+pub(super) fn is_array(value: &[u8]) -> bool {
+    matches!(
+        marker(value),
+        Some(Marker::FixArray(_) | Marker::Array16 | Marker::Array32)
+    )
 }
 
 fn is_text(marker: Marker) -> bool {
@@ -731,7 +815,7 @@ mod tests {
             (Value::String("gzip".into()), None),
             (Value::String("text".into()), None),
             (Value::String("zstd".into()), Some("zstd")),
-            (Value::Integer(1.into()), Some("1")),
+            (Value::Integer(1.into()), Some("an integer")),
         ] {
             let msg = with_options(packed.clone(), codec.clone());
             assert_eq!(unsupported_compression(&msg).as_deref(), want, "{codec}");
@@ -893,12 +977,10 @@ mod tests {
     }
 
     /// An entry that is not `[time, record]`, or whose record is not a map,
-    /// is skipped and counted, and the good entries beside it are kept, in
-    /// Forward and PackedForward mode alike.
+    /// is skipped and kept as it was, and the good entries beside it are taken,
+    /// in Forward and PackedForward mode alike.
     #[test]
     fn a_bad_entry_costs_only_itself() {
-        let totals = crate::metrics::testing::CounterTotals::default();
-        let _recorder = metrics::set_default_local_recorder(&totals);
         let good = || Value::Array(vec![Value::Integer(1.into()), make_record("k", "v")]);
         let entries = vec![
             Value::String("not an entry".into()),
@@ -910,17 +992,22 @@ mod tests {
             ]),
             good(),
         ];
-        let mut packed = Vec::new();
-        for entry in &entries {
-            rmpv::encode::write_value(&mut packed, entry).unwrap();
-        }
+        let wire = |entries: &[&Value]| {
+            let mut wire = Vec::new();
+            for entry in entries {
+                rmpv::encode::write_value(&mut wire, entry).unwrap();
+            }
+            wire
+        };
+        let packed = wire(&entries.iter().collect::<Vec<_>>());
+        let bad = wire(&[&entries[0], &entries[2], &entries[3]]);
         let forward = Value::Array(vec![Value::String("t".into()), Value::Array(entries)]);
         let packed = Value::Array(vec![Value::String("t".into()), Value::Binary(packed)]);
         for (mode, msg) in [("forward", forward), ("packed", packed)] {
-            let payloads = fluent_to_json(&msg, TEST_LIMIT).unwrap();
-            assert_eq!(payloads.len(), 2, "{mode}");
+            let converted = records(&msg, None, TEST_LIMIT).unwrap();
+            assert_eq!(converted.payloads.len(), 2, "{mode}");
+            assert_eq!((converted.skips, converted.skipped), (3, bad.clone()));
         }
-        assert_eq!(totals.total("receiver_parse_failures_total"), 6);
     }
 
     /// A string that is not UTF-8 keeps its other bytes, in a key or a value.
@@ -1254,7 +1341,7 @@ mod tests {
             let msg = Value::Array(msg);
             assert_eq!(extract_chunk_id(&msg).as_deref(), want, "{case}");
             let wire = wire(&msg);
-            assert_eq!(Wire::of(&wire).names_chunk(), want.is_some(), "{case}");
+            assert_eq!(Wire::of(&wire).chunk(), want, "{case}");
         }
     }
 

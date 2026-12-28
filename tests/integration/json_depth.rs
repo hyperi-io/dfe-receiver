@@ -166,7 +166,7 @@ fn a_deeply_nested_body_is_refused_and_the_listener_keeps_serving() {
 
         let (status, text) = post(&started.url, r#"{"ok":true}"#.to_string()).await;
         assert_eq!(
-            status, 202,
+            status, 200,
             "the same process must still take a record: {text}"
         );
 
@@ -188,7 +188,7 @@ fn a_deep_sibling_ahead_of_the_routing_field_is_refused() {
 
         let shallow = format!(r#"{{"sibling":{},"event_type":"auth"}}"#, nested_array(3));
         let (status, text) = post(&started.url, shallow).await;
-        assert_eq!(status, 202, "a shallow sibling routes: {text}");
+        assert_eq!(status, 200, "a shallow sibling routes: {text}");
 
         for depth in [20_000, 100_000] {
             let deep = format!(
@@ -210,7 +210,7 @@ fn the_bound_is_64_levels_per_event() {
         let started = start_ingest(ingest_config()).await;
 
         let (status, text) = post(&started.url, nested_object(64)).await;
-        assert_eq!(status, 202, "64 levels is inside the bound: {text}");
+        assert_eq!(status, 200, "64 levels is inside the bound: {text}");
         let (status, text) = post(&started.url, nested_object(65)).await;
         assert_eq!(status, 400, "65 levels is over it: {text}");
         assert!(text.contains(TOO_DEEP), "{text}");
@@ -218,7 +218,7 @@ fn the_bound_is_64_levels_per_event() {
         // The array around a batch is framing, not nesting in its events.
         let batch = format!("[{},{}]", nested_object(64), nested_object(64));
         let (status, text) = post(&started.url, batch).await;
-        assert_eq!(status, 202, "a batch of 64-level events: {text}");
+        assert_eq!(status, 200, "a batch of 64-level events: {text}");
         let batch = format!("[{},{}]", nested_object(64), nested_object(65));
         let (status, text) = post(&started.url, batch).await;
         assert_eq!(status, 400, "a batch holding a 65-level event: {text}");
@@ -253,7 +253,7 @@ fn malformed_bodies_that_hide_their_depth_are_refused_without_a_crash() {
             assert_eq!(status, 400, "{text}");
         }
         let (status, text) = post(&started.url, r#"{"ok":true}"#.to_string()).await;
-        assert_eq!(status, 202, "{text}");
+        assert_eq!(status, 200, "{text}");
         started.shutdown.cancel();
     });
 }
@@ -336,7 +336,7 @@ fn a_deeply_nested_webhook_record_is_refused_before_it_is_stamped() {
         assert_eq!(metrics.get_validation_failures_total(), 4);
 
         let (status, text) = send("single", r#"{"ok":true}"#.to_string()).await;
-        assert_eq!(status, 202, "{text}");
+        assert_eq!(status, 200, "{text}");
 
         shutdown.cancel();
     });

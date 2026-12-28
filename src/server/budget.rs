@@ -8,13 +8,11 @@
 
 //! What one protobuf request takes in memory, estimated on the wire.
 //!
-//! A message can cost two bytes on the wire and hundreds once decoded, and a
-//! message the converter copies into every record beneath it, such as an OTLP
-//! resource, multiplies by the record count. So a body within the size limit
-//! can still take gigabytes. The walk here reads the wire along the fields a
-//! [`Shape`] names and adds up what prost will allocate, the JSON values the
-//! converter builds and the text it writes. [`BudgetCodec`] runs it on a gRPC
-//! listener, before prost allocates anything.
+//! A request's size on the wire doesn't bound what it takes decoded, or once
+//! what its records share is copied into each. The walk here reads the wire
+//! along the fields a [`Shape`] names and adds up what prost will allocate, the
+//! JSON values the converter builds and the text it writes. [`BudgetCodec`]
+//! runs it on a gRPC listener, before prost allocates anything.
 
 use std::marker::PhantomData;
 
@@ -26,7 +24,7 @@ use tonic::codec::{BufferSettings, Codec, DecodeBuf, Decoder};
 use tonic_prost::ProstEncoder;
 
 use crate::error::{Error, Result};
-use crate::server::charged;
+use crate::server::{charged, estimate};
 
 /// Most records -- log records, spans, metric data points, samples -- one
 /// request may carry, the same as one batched `/ingest` request.
@@ -43,9 +41,17 @@ pub const MAX_COPIED_BYTES: usize = 64 * 1024 * 1024;
 /// The setting a refusal names.
 pub(crate) const SETTING: &str = "server.max_request_memory";
 
-/// Copies of a request's records the send holds at once: the converted
-/// records, the stamped ones and the encoded batch.
-const SEND_COPIES: usize = 3;
+/// Copies of a request's records the send holds beside the batch it encodes:
+/// the converted records and the stamped ones.
+const SEND_COPIES: usize = 2;
+
+/// Copies of the records an encoded batch takes. Its buffer doubles as it
+/// grows, with the old one held beside the new until the bytes have moved.
+const ENCODED_COPIES: usize = 3;
+
+/// The most one encoded batch takes: a gRPC destination's calls carry 16 MiB
+/// each, one after the other.
+const ENCODED: usize = ENCODED_COPIES * 16 * 1024 * 1024;
 
 /// What a record takes in the send besides its text: its stamped fields, and
 /// its place in each list that holds it.
@@ -53,7 +59,10 @@ const SEND_ROW: usize = 768;
 
 /// What the send of `rows` records of `text` bytes in all takes.
 pub(crate) fn send_bytes(text: usize, rows: usize) -> usize {
+    // A Kafka producer copies every record.
+    let encoded = text.saturating_mul(ENCODED_COPIES).min(ENCODED).max(text);
     text.saturating_mul(SEND_COPIES)
+        .saturating_add(encoded)
         .saturating_add(SEND_ROW.saturating_mul(rows))
 }
 
@@ -203,7 +212,7 @@ pub struct Shape {
     text: bool,
     /// Whether some mode writes this record into the last one beside it.
     rides: bool,
-    /// Whether field 1 is a gap of empty buckets.
+    /// Whether field 1 is a gap of empty buckets after the one before it.
     gaps: bool,
     /// The key of the entry the converter also writes as a column of its own.
     column: Option<&'static str>,
@@ -281,7 +290,7 @@ impl Shape {
         self
     }
 
-    /// This message, its field 1 the gap of empty buckets ahead of it.
+    /// This message, its field 1 the gap of empty buckets after the one before.
     #[must_use]
     pub const fn gaps(mut self) -> Self {
         self.gaps = true;
@@ -340,7 +349,6 @@ impl Field {
         }
     }
 
-    /// One message.
     pub const fn one(tag: u32, shape: &'static Shape) -> Self {
         Self::new(tag, 0, Holds::Message(shape))
     }
@@ -359,7 +367,6 @@ impl Field {
         field
     }
 
-    /// A list of strings.
     pub const fn strings(tag: u32) -> Self {
         Self::new(tag, size_of::<String>(), Holds::Text)
     }
@@ -494,12 +501,7 @@ pub fn admit(body: &[u8], shape: &Shape, what: &str, cap: usize) -> Result<usize
     let estimate = convert
         .max(send_bytes(rows.text, rows.count))
         .saturating_add(FIXED);
-    if estimate > cap {
-        return Err(refuse(&format!(
-            "would take {estimate} bytes of memory, past the {cap} of {SETTING}"
-        )));
-    }
-    Ok(estimate)
+    estimate::admit(estimate, what, cap)
 }
 
 /// One field on the wire: its tag and what it holds.
@@ -575,6 +577,24 @@ fn is_entry(entry: &[u8], key: &str) -> bool {
         .any(|field| matches!(field, Wire::Delimited(1, name) if name == key.as_bytes()))
 }
 
+/// The empty buckets field 1 of `span` puts ahead of it.
+fn gap_before(span: &[u8]) -> Written {
+    let mut fields = span;
+    let gap = std::iter::from_fn(|| next_field(&mut fields))
+        .map(|field| match field {
+            // Zigzag: an even number is the gap doubled.
+            Wire::Varint(1, number) if number % 2 == 0 => number / 2,
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0);
+    let gap = usize::try_from(gap).unwrap_or(MAX_GAP).min(MAX_GAP);
+    Written {
+        text: gap * EMPTY_BUCKET,
+        tree: gap * VALUE,
+    }
+}
+
 /// What the message `buf` of `shape` becomes, and the records beneath it.
 /// `as_text` is whether it sits in a value written as text.
 fn walk(
@@ -608,13 +628,7 @@ fn walk(
                         counts[at] += 1;
                         own.add(number_in_list());
                     }
-                    None if shape.gaps && tag == 1 => {
-                        // Zigzag: an even number is the gap doubled.
-                        let gap = if number % 2 == 0 { number / 2 } else { 0 };
-                        let gap = usize::try_from(gap).unwrap_or(MAX_GAP).min(MAX_GAP);
-                        own.text += gap * EMPTY_BUCKET;
-                        own.tree += gap * VALUE;
-                    }
+                    None if shape.gaps && tag == 1 => {}
                     None if shape.kind == Kind::Value => own.text += whole_len(number),
                     None => {}
                 }
@@ -660,6 +674,10 @@ fn walk(
                     continue;
                 }
                 let (mut written, beneath) = walk(value, child, depth + 1, as_text, spent)?;
+                // The first one's field is where the buckets start, which fills none.
+                if child.gaps && counts[at] > 1 {
+                    written.add(gap_before(value));
+                }
                 if shape.column.is_some_and(|key| is_entry(value, key)) {
                     let column = written;
                     written.add(column);
@@ -796,12 +814,13 @@ impl<U: Message + Default + Budgeted> Decoder for BudgetDecoder<U> {
 
     fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> std::result::Result<Option<U>, Status> {
         let message = buf.copy_to_bytes(buf.remaining());
-        let estimate = admit(&message, U::shape(), U::WHAT, charged::cap_here())
-            .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        charged::hold_decoding(estimate)?;
-        U::decode(message)
-            .map(Some)
-            .map_err(|e| Status::internal(e.to_string()))
+        admit(&message, U::shape(), U::WHAT, charged::cap_here())
+            .and_then(charged::hold_here)
+            .map_err(|e| charged::refuse_here(&e))?;
+        U::decode(message).map(Some).map_err(|e| {
+            let e = Error::Validation(format!("{} is not valid protobuf: {e}", U::WHAT));
+            charged::unreadable_here(&e)
+        })
     }
 
     fn buffer_settings(&self) -> BufferSettings {
@@ -863,12 +882,15 @@ mod tests {
             prost::encoding::double::encode(1, &number, &mut out);
             item(field(2, &out))
         };
-        let gap = |offset: i32| {
-            let mut out = Vec::new();
-            prost::encoding::sint32::encode(1, &offset, &mut out);
-            item(field(3, &out))
+        let spans = |offsets: [i32; 2]| {
+            let span = |offset| {
+                let mut out = Vec::new();
+                prost::encoding::sint32::encode(1, &offset, &mut out);
+                field(3, &out)
+            };
+            item(offsets.map(span).concat())
         };
-        let cases: [(&str, Vec<u8>, &Shape, usize); 20] = [
+        let cases: [(&str, Vec<u8>, &Shape, usize); 21] = [
             ("shared text", labelled(label(1, b'x')), &REQUEST, 3 * 106),
             (
                 "a shared message after its records",
@@ -912,12 +934,87 @@ mod tests {
                 &REQUEST,
                 LONG_FLOAT,
             ),
-            ("a gap of buckets", gap(100), &REQUEST, 400),
-            ("a gap going back", gap(-100), &REQUEST, 0),
+            ("a gap of buckets", spans([0, 100]), &REQUEST, 400),
+            ("a gap going back", spans([0, -100]), &REQUEST, 0),
+            ("a first bucket far out", spans([5000, 0]), &REQUEST, 0),
         ];
         for (name, body, shape, want) in cases {
             let (_, rows) = walk(&body, shape, 0, false, &mut Spent::default()).unwrap();
             assert_eq!(rows.text, want, "{name}");
+        }
+    }
+
+    /// The most the send of `rows` records of `each` bytes held, from the
+    /// converted records to a gRPC destination's answer.
+    fn held_to_send(rows: usize, each: usize) -> u64 {
+        use bytes::Bytes;
+        use scalo::transport::AcknowledgementsConfig;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::config::{Config, DestinationSpec, GrpcDestination, SharedConfig};
+        use crate::pipeline::PipelineState;
+        use crate::sink::grpc::test_destination::TestDestination;
+        use crate::tenancy::{Ingest, Principal};
+
+        // The allocations of one thread are counted, and the destination's are not the receiver's.
+        let elsewhere = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let destination = elsewhere.block_on(async { TestDestination::start() });
+        let mut config = Config::default();
+        config.destinations.default = "alpha".into();
+        config.destinations.named.insert(
+            "alpha".to_string(),
+            DestinationSpec {
+                grpc: Some(GrpcDestination {
+                    endpoint: destination.endpoint().to_string(),
+                    ..GrpcDestination::default()
+                }),
+                kafka: None,
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pipeline = PipelineState::new(SharedConfig::new(config), CancellationToken::new());
+        let pipeline = runtime.block_on(pipeline).unwrap();
+        let acks = pipeline.acks("test", AcknowledgementsConfig::default(), None);
+        let ingest = Ingest::sent(Principal::Listener("test"));
+        let send = |rows: usize| {
+            let record = format!(r#"{{"a":"{}"}}"#, "x".repeat(each - 8));
+            let records = (0..rows).map(|_| Bytes::from(record.clone())).collect();
+            let sent =
+                pipeline.process_reserved(pipeline.reservation(), records, &acks, None, &ingest);
+            assert_eq!(runtime.block_on(sent).accepted, rows);
+        };
+        // The connection to the destination is made once.
+        send(1);
+        allocation_counter::measure(|| send(rows)).bytes_max
+    }
+
+    /// What a send holds is within what is reserved for it, for records of
+    /// little text, where their places count most, and of much.
+    #[test]
+    fn a_send_holds_no_more_than_is_reserved_for_it() {
+        for (rows, each) in [
+            (20_000, 8),
+            // Batches whose buffer has just doubled.
+            (5_000, 137),
+            (1_000, 1_000),
+            (100, 11_250),
+            // One call, and more than one.
+            (15, 1_000_000),
+            (60, 1_000_000),
+        ] {
+            let held = held_to_send(rows, each);
+            let reserved = (send_bytes(rows * each, rows) + FIXED) as u64;
+            assert!(
+                held <= reserved,
+                "{rows} records of {each} bytes: {held} of {reserved}"
+            );
         }
     }
 

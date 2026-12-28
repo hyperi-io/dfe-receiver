@@ -11,6 +11,8 @@
 //! Uses `thiserror` for ergonomic error derivation with automatic
 //! `From` implementations for common conversions.
 
+use std::fmt;
+
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use thiserror::Error;
@@ -30,6 +32,10 @@ pub enum Error {
     /// not read, so the sender is told to change it (415).
     #[error("unsupported media: {0}")]
     UnsupportedMedia(String),
+
+    /// The request is over its listener's size limit once decompressed (413).
+    #[error("request too large: {0}")]
+    TooLarge(String),
 
     /// I/O error.
     #[error("I/O error: {0}")]
@@ -66,6 +72,33 @@ pub enum Error {
 /// Result type alias for dfe-receiver operations.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Most bytes of a text with a sender's words in it that an error keeps.
+const MAX_BRIEF_BYTES: usize = 256;
+
+/// `text` up to [`MAX_BRIEF_BYTES`], with `...` where more was cut.
+///
+/// No more of it than that is formatted.
+pub(crate) fn brief(text: impl fmt::Display) -> String {
+    struct Cut(String);
+
+    impl fmt::Write for Cut {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let kept = s.floor_char_boundary(MAX_BRIEF_BYTES - self.0.len());
+            self.0.push_str(&s[..kept]);
+            if kept < s.len() {
+                return Err(fmt::Error);
+            }
+            Ok(())
+        }
+    }
+
+    let mut cut = Cut(String::new());
+    if fmt::Write::write_fmt(&mut cut, format_args!("{text}")).is_err() {
+        cut.0.push_str("...");
+    }
+    cut.0
+}
+
 /// Seconds a sender told to retry is asked to wait first.
 pub const RETRY_AFTER_SECS: u64 = 5;
 
@@ -81,6 +114,7 @@ impl Error {
         match self {
             Error::Validation(_)
             | Error::UnsupportedMedia(_)
+            | Error::TooLarge(_)
             | Error::Rejected(_)
             | Error::Auth(_) => false,
             Error::Config(_)
@@ -98,7 +132,10 @@ impl Error {
     #[must_use]
     pub fn public_message(&self) -> String {
         match self {
-            Error::Validation(msg) | Error::UnsupportedMedia(msg) | Error::Auth(msg) => msg.clone(),
+            Error::Validation(msg)
+            | Error::UnsupportedMedia(msg)
+            | Error::TooLarge(msg)
+            | Error::Auth(msg) => msg.clone(),
             Error::Rejected(_) => "record rejected".to_string(),
             Error::Buffer(_) => "service under pressure".to_string(),
             Error::Config(_)
@@ -132,7 +169,7 @@ impl From<scalo::yaml::YamlError> for Error {
 
 impl From<serde_json::Error> for Error {
     fn from(err: serde_json::Error) -> Self {
-        Error::Validation(format!("JSON error: {err}"))
+        Error::Validation(format!("JSON error: {}", brief(err)))
     }
 }
 
@@ -146,6 +183,8 @@ impl IntoResponse for Error {
             StatusCode::UNAUTHORIZED
         } else if matches!(self, Error::UnsupportedMedia(_)) {
             StatusCode::UNSUPPORTED_MEDIA_TYPE
+        } else if matches!(self, Error::TooLarge(_)) {
+            StatusCode::PAYLOAD_TOO_LARGE
         } else if self.is_retryable() {
             StatusCode::SERVICE_UNAVAILABLE
         } else {
@@ -182,6 +221,7 @@ mod tests {
             (Error::Config("c".into()), "configuration error: c"),
             (Error::Validation("v".into()), "JSON validation failed: v"),
             (Error::UnsupportedMedia("m".into()), "unsupported media: m"),
+            (Error::TooLarge("l".into()), "request too large: l"),
             (Error::Tls("t".into()), "TLS error: t"),
             (Error::Auth("a".into()), "authentication failed: a"),
             (Error::Server("s".into()), "server error: s"),
@@ -195,6 +235,28 @@ mod tests {
         for (err, expected) in cases {
             assert_eq!(err.to_string(), expected);
         }
+    }
+
+    #[test]
+    fn a_brief_text_is_cut_on_a_character_and_says_so() {
+        let full = "x".repeat(MAX_BRIEF_BYTES);
+        for (text, want) in [
+            ("short".to_owned(), "short".to_owned()),
+            (full.clone(), full.clone()),
+            (format!("{full}y"), format!("{full}...")),
+            // A character across the limit is dropped whole.
+            (
+                format!("{}\u{e9}", &full[1..]),
+                format!("{}...", &full[1..]),
+            ),
+        ] {
+            assert_eq!(brief(&text), want);
+        }
+        // Written in pieces, it is cut the same.
+        assert_eq!(
+            brief(format_args!("{full}{}", "more")),
+            format!("{full}...")
+        );
     }
 
     #[test]
@@ -322,6 +384,7 @@ mod tests {
             Error::Config("c".into()),
             Error::Validation("v".into()),
             Error::UnsupportedMedia("m".into()),
+            Error::TooLarge("l".into()),
             Error::Io(std::io::Error::other("io")),
             Error::Tls("t".into()),
             Error::Auth("a".into()),
@@ -341,6 +404,7 @@ mod tests {
                 err,
                 Error::Validation(_)
                     | Error::UnsupportedMedia(_)
+                    | Error::TooLarge(_)
                     | Error::Rejected(_)
                     | Error::Auth(_)
             );

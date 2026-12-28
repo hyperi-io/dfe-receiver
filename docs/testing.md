@@ -7,7 +7,7 @@ How dfe-receiver's tests split into tiers, and the containers a run shares.
 | core | locally, every push and PR | `cargo nextest run` |
 | full | nightly (`schedule` in `.github/workflows/ci.yml`) and before every release (`test.full.required_for_release: true`) | `hyperi-ci check --tier full`, or `cargo nextest run --run-ignored all` |
 
-Core is everything nextest runs by default: the unit tests in `src/`, the smoke and orchestrator tests, and `tests/integration/`, the Kafka, OpenBao, TLS and peer-tool tests included. Full adds the `#[ignore]` tests in `tests/e2e/kafka.rs`, which drive a whole HTTP to Kafka pipeline against the broker `kafka_backend` picks.
+Core is everything nextest runs by default: the unit tests in `src/`, the smoke and orchestrator tests, and `tests/integration/`, the Kafka, OpenBao, ClickHouse, TLS and peer-tool tests included. Full adds the `#[ignore]` tests in `tests/e2e/kafka.rs`, which drive a whole HTTP to Kafka pipeline against the broker `kafka_backend` picks.
 
 A test that needs Docker skips without a daemon on a developer's machine and fails with `CI` set, so CI never passes a test it did not run.
 
@@ -26,10 +26,11 @@ docker compose -f docker-compose.test.yaml down -v
 |---|---|---|
 | Kafka | `apache/kafka` | 9092 PLAINTEXT |
 | OpenBao | `openbao/openbao` | 8200, dev server |
+| ClickHouse | `clickhouse/clickhouse-server` | 8123, open to the default user |
 
-The Kafka pin is scalo's `transport::kafka::test_support::KAFKA_IMAGE`. The OpenBao pin is `OPENBAO_IMAGE` in `tests/common/mod.rs`.
+The Kafka pin is scalo's `transport::kafka::test_support::KAFKA_IMAGE`. The OpenBao and ClickHouse pins are `OPENBAO_IMAGE` and `CLICKHOUSE_IMAGE` in `tests/common/mod.rs`.
 
-Both come from scalo's `test_support::shared_service`, through `shared_kafka` and `shared_openbao` in `tests/common/mod.rs`:
+Each comes from scalo's `test_support::shared_service`, through `shared_kafka`, `shared_openbao` and `shared_clickhouse` in `tests/common/mod.rs`:
 
 - The first test process to ask starts the container, called `dfe-receiver-test-integration-<service>-r<run>`, and every other process joins it by that name.
 - The starter runs a watcher that removes the container once the nextest process exits, on a pass, a failure or Ctrl-C. Each start and removal is logged to `shared-services-<run>.log` under the target's `tmp/`.

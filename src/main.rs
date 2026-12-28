@@ -138,9 +138,8 @@ impl ServiceApp for App {
         // destinations' in-memory queues.
         // Horizontal scaling pressure is driven by the once-per-second
         // `update_scaling` feed on the shared engine above (connections,
-        // queue_depth, request_rate, memory, spill, circuit) -- served at
-        // `/scaling/pressure` -- so the pipeline no longer pushes a separate
-        // per-pod signal feed.
+        // queue_depth, request_rate, memory, spill, circuit), served at
+        // `/scaling/pressure`.
         let orchestrator = Orchestrator::with_governor(
             config.clone(),
             metrics.clone(),

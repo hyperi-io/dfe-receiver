@@ -478,29 +478,31 @@ async fn test_otlp_http_metrics() {
     otlp.shutdown.cancel();
 }
 
-/// Test that invalid protobuf returns 400 on HTTP.
+/// An export that can't be read is refused 400 and counted as an error: one
+/// that is not protobuf, and one past `server.max_request_memory`.
 #[tokio::test]
-async fn test_otlp_http_invalid_protobuf() {
-    let otlp = start_otlp_handler(test_config()).await;
-
-    let client = reqwest::Client::new();
-
-    let resp = client
-        .post(format!("http://{}/v1/logs", otlp.http))
-        .header("content-type", "application/x-protobuf")
-        .body("not valid protobuf")
-        .send()
-        .await
-        .expect("Failed to send request");
-
-    // Should be a client error (4xx or 5xx depending on implementation)
-    assert!(
-        resp.status().is_client_error() || resp.status().is_server_error(),
-        "Expected error status for invalid protobuf, got {}",
-        resp.status()
-    );
-
-    otlp.shutdown.cancel();
+async fn an_unreadable_http_export_is_counted_as_an_error() {
+    let mut large = build_logs_request();
+    let records = &mut large.resource_logs[0].scope_logs[0].log_records;
+    *records = vec![records[0].clone(); 1000];
+    for (name, body) in [
+        ("not protobuf", b"not valid protobuf".to_vec()),
+        ("past the cap", large.encode_to_vec()),
+    ] {
+        let mut config = test_config();
+        config.server.max_request_memory = 100_000;
+        let otlp = start_otlp_handler(config).await;
+        let resp = reqwest::Client::new()
+            .post(format!("http://{}/v1/logs", otlp.http))
+            .header("content-type", "application/x-protobuf")
+            .body(body)
+            .send()
+            .await
+            .expect("Failed to send request");
+        assert_eq!(resp.status(), 400, "{name}");
+        assert_eq!(otlp.metrics.get_requests_error(), 1, "{name}");
+        otlp.shutdown.cancel();
+    }
 }
 
 /// What the OTLP HTTP endpoint will not read is refused 415 with the supported
@@ -535,6 +537,7 @@ async fn otlp_http_refuses_json_and_other_encodings_with_415() {
         assert!(text.contains(names), "{content_type} {encoding:?}: {text}");
         assert_eq!(otlp.metrics.get_unsupported_encoding_total(), 1);
         assert_eq!(otlp.metrics.get_requests_success(), 0);
+        assert_eq!(otlp.metrics.get_requests_error(), 1);
         otlp.shutdown.cancel();
     }
 }
@@ -628,10 +631,7 @@ async fn test_otlp_bytes_received_tracked() {
 // Auth on the HTTP endpoint
 // =============================================================================
 //
-// `otlp.auth` is one block for both endpoints. It was applied to the gRPC
-// server only: run_http_server built its Router with three POST routes and no
-// auth layer, so a bearer mode with tokens configured closed 4317 and left 4318
-// accepting anything.
+// `otlp.auth` is one block for both endpoints, so each must apply it.
 
 /// A config with OTLP bearer auth armed on both endpoints.
 fn bearer_config() -> Config {
@@ -874,9 +874,8 @@ fn length_delimited(tag: u32, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Five million empty log records are about 10 KB gzipped and 10 MB on the
-/// wire, and decoded they took the binary past 2 GB. The export is refused
-/// before it decodes, the process stays small, and SIGTERM still ends it.
+/// An export past the record limit is refused before it decodes, the process
+/// stays small, and SIGTERM still ends it.
 #[tokio::test]
 async fn an_export_past_the_record_budget_is_refused_before_it_decodes() {
     use std::io::Write as _;
@@ -977,6 +976,8 @@ async fn an_exports_reservation_ends_with_the_request() {
     let mut config = test_config();
     config.loader.transport = "grpc".to_string();
     config.loader.grpc_endpoint = Some(format!("http://{}", silent.local_addr().unwrap()));
+    // Past the waits below, so only the disconnect can end the hold.
+    config.otlp.http_max_hold_ms = 30_000;
     let accepting = tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((stream, _)) = silent.accept().await {
@@ -1033,9 +1034,9 @@ async fn an_exports_reservation_ends_with_the_request() {
     accepting.abort();
 }
 
-/// A gzipped gRPC export reserves for what it decodes to: beside 60 MiB of
-/// other requests one of 10 MiB has no room, though it is a few KiB on the
-/// wire, and past the cap it is refused for good.
+/// A gzipped gRPC export reserves for what it decodes to: beside other requests
+/// it is told to retry where that doesn't fit, and past the cap it is refused
+/// for good.
 #[tokio::test]
 async fn a_compressed_export_reserves_its_decoded_size() {
     use pb::collector::logs::v1::logs_service_client::LogsServiceClient;
@@ -1055,7 +1056,25 @@ async fn a_compressed_export_reserves_its_decoded_size() {
     assert!(small.is_ok(), "{small:?}");
     let large = client.export(long_logs_request(10 << 20)).await;
     assert_eq!(large.unwrap_err().code(), Code::Unavailable);
-    guard.release(60 << 20);
+    // A message is reserved for before it is decoded, readable or not.
+    guard.add_bytes(15 << 20);
+    let undecodable = pb::common::v1::InstrumentationScope {
+        name: "\u{7}".repeat(13 << 20),
+        ..Default::default()
+    };
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{}", otlp.grpc));
+    let channel = channel.unwrap().connect().await.unwrap();
+    let mut raw = tonic::client::Grpc::new(channel).send_compressed(CompressionEncoding::Gzip);
+    raw.ready().await.unwrap();
+    let path = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+    let codec = tonic_prost::ProstCodec::<
+        pb::common::v1::InstrumentationScope,
+        pb::collector::logs::v1::ExportLogsServiceResponse,
+    >::default();
+    let request = tonic::Request::new(undecodable);
+    let refused = raw.unary(request, path.parse().unwrap(), codec).await;
+    assert_eq!(refused.unwrap_err().code(), Code::Unavailable);
+    guard.release(75 << 20);
 
     let alone = client.export(long_logs_request(10 << 20)).await;
     assert!(alone.is_ok(), "{alone:?}");

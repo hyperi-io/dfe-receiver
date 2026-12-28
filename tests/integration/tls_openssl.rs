@@ -283,7 +283,7 @@ async fn every_tls_listener_serves_openssl() {
     .await;
     cases.check(
         "http: a JSON POST over TLS is accepted and reaches the destination",
-        posted.output.contains("HTTP/1.1 202")
+        posted.output.contains("HTTP/1.1 200")
             && sink
                 .wait_for("tlsopenssl-http-marker", Duration::from_secs(15))
                 .await,

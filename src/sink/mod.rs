@@ -24,6 +24,7 @@ use bytes::Bytes;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+use crate::buffer::Keep;
 use crate::error::{Error, RETRY_AFTER_SECS, Result};
 
 /// What a sink did with a record it answered without an error.
@@ -41,13 +42,14 @@ pub trait Sink: Send + Sync {
     /// Send a message to the sink.
     async fn send(&self, topic: &str, payload: Bytes) -> Result<()>;
 
-    /// [`send`](Self::send), saying whether the record was taken or
-    /// dead-lettered. The default never dead-letters.
+    /// [`send`](Self::send) for a sender not yet answered, saying whether the
+    /// record was taken, or dead-lettered as `_keep` asks. The default never
+    /// dead-letters.
     ///
     /// # Errors
     ///
     /// As [`send`](Self::send).
-    async fn offer(&self, topic: &str, payload: Bytes) -> Result<Sent> {
+    async fn offer(&self, topic: &str, payload: Bytes, _keep: Keep) -> Result<Sent> {
         self.send(topic, payload).await.map(|()| Sent::Taken)
     }
 
@@ -66,16 +68,7 @@ pub trait Sink: Send + Sync {
     /// not sent and the caller decides what follows. The default sends one at
     /// a time.
     async fn send_each(&self, topic: &str, payloads: &[Bytes]) -> Vec<Result<()>> {
-        let mut answers = Vec::with_capacity(payloads.len());
-        for payload in payloads {
-            let answer = self.send(topic, payload.clone()).await;
-            let stops = answer.is_err();
-            answers.push(answer);
-            if stops {
-                break;
-            }
-        }
-        answers
+        one_at_a_time(self, topic, payloads).await
     }
 
     /// Send a message and hand back the sink's later answer on whether it was
@@ -104,6 +97,24 @@ pub trait Sink: Send + Sync {
     /// Whether the sink is up, as reported: down from a failure until the next
     /// success, however long that takes. Admission is the sink's own `admits`.
     fn is_healthy(&self) -> bool;
+}
+
+/// Send `payloads` in turn, with each answer up to the first failure.
+async fn one_at_a_time<S: Sink + ?Sized>(
+    sink: &S,
+    topic: &str,
+    payloads: &[Bytes],
+) -> Vec<Result<()>> {
+    let mut answers = Vec::with_capacity(payloads.len());
+    for payload in payloads {
+        let answer = sink.send(topic, payload.clone()).await;
+        let stops = answer.is_err();
+        answers.push(answer);
+        if stops {
+            break;
+        }
+    }
+    answers
 }
 
 /// A sink's answer, once it has one, on whether a message it took was

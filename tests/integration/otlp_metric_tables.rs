@@ -16,7 +16,8 @@ use dfe_receiver::server::otlp::pb;
 use pb::metrics::v1::{
     AggregationTemporality, ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram,
     HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, Summary,
-    SummaryDataPoint, metric::Data, summary_data_point::ValueAtQuantile,
+    SummaryDataPoint, exponential_histogram_data_point::Buckets, metric::Data, number_data_point,
+    summary_data_point::ValueAtQuantile,
 };
 
 use crate::common;
@@ -72,13 +73,20 @@ async fn each_kind_of_metric_loads_into_its_table() {
         start_time_unix_nano: START,
         time_unix_nano: NOW,
         flags: 1,
+        value: Some(number_data_point::Value::AsDouble(2.5)),
         ..NumberDataPoint::default()
+    };
+    let buckets = |offset, bucket_counts| {
+        Some(Buckets {
+            offset,
+            bucket_counts,
+        })
     };
     let delta = AggregationTemporality::Delta as i32;
     let cumulative = AggregationTemporality::Cumulative as i32;
-    let common_columns = "MetricDescription, MetricUnit, ScopeName, \
+    let common_columns = "MetricName, MetricDescription, MetricUnit, ScopeName, \
                           toUnixTimestamp(TimeUnix) - toUnixTimestamp(StartTimeUnix), Flags";
-    let read = "time taken\ts\tmeter\t60\t1";
+    let read = "latency\ttime taken\ts\tmeter\t60\t1";
 
     let cases = [
         (
@@ -87,8 +95,8 @@ async fn each_kind_of_metric_loads_into_its_table() {
             Data::Gauge(Gauge {
                 data_points: vec![number.clone()],
             }),
-            "",
-            "",
+            ", Value",
+            "\t2.5",
         ),
         (
             "sum",
@@ -98,8 +106,8 @@ async fn each_kind_of_metric_loads_into_its_table() {
                 aggregation_temporality: delta,
                 is_monotonic: true,
             }),
-            ", AggregationTemporality, IsMonotonic",
-            "\t1\ttrue",
+            ", AggregationTemporality, IsMonotonic, Value",
+            "\t1\ttrue\t2.5",
         ),
         (
             "histogram",
@@ -109,12 +117,18 @@ async fn each_kind_of_metric_loads_into_its_table() {
                     start_time_unix_nano: START,
                     time_unix_nano: NOW,
                     flags: 1,
+                    count: 3,
+                    sum: Some(7.5),
+                    min: Some(0.5),
+                    max: Some(6.0),
+                    bucket_counts: vec![1, 2],
+                    explicit_bounds: vec![1.5],
                     ..HistogramDataPoint::default()
                 }],
                 aggregation_temporality: cumulative,
             }),
-            ", AggregationTemporality",
-            "\t2",
+            ", AggregationTemporality, Count, Sum, Min, Max, BucketCounts, ExplicitBounds",
+            "\t2\t3\t7.5\t0.5\t6\t[1,2]\t[1.5]",
         ),
         (
             "exponential_histogram",
@@ -124,12 +138,21 @@ async fn each_kind_of_metric_loads_into_its_table() {
                     start_time_unix_nano: START,
                     time_unix_nano: NOW,
                     flags: 1,
+                    count: 9,
+                    sum: Some(7.5),
+                    min: Some(-4.0),
+                    max: Some(6.0),
+                    scale: 3,
+                    zero_count: 2,
+                    positive: buckets(4, vec![1, 2]),
+                    negative: buckets(-5, vec![4]),
                     ..ExponentialHistogramDataPoint::default()
                 }],
                 aggregation_temporality: delta,
             }),
-            ", AggregationTemporality",
-            "\t1",
+            ", AggregationTemporality, Count, Sum, Min, Max, Scale, ZeroCount, PositiveOffset, \
+             PositiveBucketCounts, NegativeOffset, NegativeBucketCounts",
+            "\t1\t9\t7.5\t-4\t6\t3\t2\t4\t[1,2]\t-5\t[4]",
         ),
         (
             "summary",
@@ -139,6 +162,8 @@ async fn each_kind_of_metric_loads_into_its_table() {
                     start_time_unix_nano: START,
                     time_unix_nano: NOW,
                     flags: 1,
+                    count: 3,
+                    sum: 7.5,
                     quantile_values: vec![ValueAtQuantile {
                         quantile: 0.5,
                         value: 2.0,
@@ -146,8 +171,8 @@ async fn each_kind_of_metric_loads_into_its_table() {
                     ..SummaryDataPoint::default()
                 }],
             }),
-            ", `ValueAtQuantiles.Quantile`, `ValueAtQuantiles.Value`",
-            "\t[0.5]\t[2]",
+            ", Count, Sum, `ValueAtQuantiles.Quantile`, `ValueAtQuantiles.Value`",
+            "\t3\t7.5\t[0.5]\t[2]",
         ),
     ];
 

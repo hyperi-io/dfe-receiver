@@ -1559,7 +1559,7 @@ async fn request_headers_are_held_to_a_limit() {
     let authority = url.strip_prefix("http://").unwrap();
     let start = "POST /ingest HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nX-Pad: ";
     for (size, end, want) in [
-        (60 * 1024, "\r\n\r\n{}", "202"),
+        (60 * 1024, "\r\n\r\n{}", "200"),
         (64 * 1024 - start.len(), "", "431"),
     ] {
         let mut stream = tokio::net::TcpStream::connect(authority).await.unwrap();
@@ -1620,7 +1620,7 @@ async fn test_concurrency_limit() {
     }
 
     // All requests should complete without hanging
-    let success_count = statuses.iter().filter(|&&s| s == 200 || s == 202).count();
+    let success_count = statuses.iter().filter(|&&s| s == 200).count();
     assert!(
         success_count > 0,
         "At least some requests should succeed: {:?}",
@@ -1869,7 +1869,7 @@ async fn a_body_up_to_the_configured_limit_is_taken() {
 
     assert_eq!(
         response.status(),
-        202,
+        200,
         "a 3 MiB body under a 10 MiB limit was refused"
     );
     assert_eq!(metrics.get_body_size_rejected_total(), 0);

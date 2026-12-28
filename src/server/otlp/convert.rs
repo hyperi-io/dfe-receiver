@@ -503,12 +503,20 @@ pub fn convert_metrics(
     for resource_metrics in &request.resource_metrics {
         let resource_attrs = resource_attributes_map(resource_metrics.resource.as_ref());
         let service_name = extract_service_name(resource_metrics.resource.as_ref());
+        let (resource_key, resource_texts) = match mode {
+            OtlpMode::HyperDx => (
+                "ResourceAttributes",
+                [
+                    ("ServiceName", service_name.as_str()),
+                    ("ResourceSchemaUrl", resource_metrics.schema_url.as_str()),
+                ],
+            ),
+            OtlpMode::Generic => ("resource", [("", ""); 2]),
+        };
 
         for scope_metrics in &resource_metrics.scope_metrics {
             let scope = match mode {
-                OtlpMode::HyperDx => {
-                    scope_columns(&service_name, &resource_metrics.schema_url, scope_metrics)
-                }
+                OtlpMode::HyperDx => scope_columns(scope_metrics),
                 OtlpMode::Generic => serde_json::Map::new(),
             };
 
@@ -516,19 +524,24 @@ pub fn convert_metrics(
                 let metric_name = &metric.name;
 
                 if let Some(ref data) = metric.data {
-                    let points = metric_points(metric_name, data, &resource_attrs, mode);
                     let (description, unit) = match mode {
                         OtlpMode::HyperDx => ("MetricDescription", "MetricUnit"),
                         OtlpMode::Generic => ("description", "unit"),
                     };
 
-                    for mut point in points {
-                        if let Some(record) = point.record.as_object_mut() {
-                            record.extend(scope.iter().map(|(k, v)| (k.clone(), v.clone())));
-                            insert_set(record, description, &metric.description);
-                            insert_set(record, unit, &metric.unit);
-                        }
-                        rows.push(&point).map_err(|e| {
+                    for point in metric_points(metric_name, data, mode) {
+                        let record = MetricRecord {
+                            point,
+                            scope: &scope,
+                            resource: (resource_key, &resource_attrs),
+                            texts: [
+                                resource_texts[0],
+                                resource_texts[1],
+                                (description, &metric.description),
+                                (unit, &metric.unit),
+                            ],
+                        };
+                        rows.push(&record).map_err(|e| {
                             Error::Validation(format!("OTLP metric serialisation failed: {e}"))
                         })?;
                     }
@@ -548,10 +561,11 @@ enum BucketArray<'a> {
     Bounds(&'a [f64]),
 }
 
-/// One data point's record. Its bucket arrays are written straight from the
-/// request, because a JSON value for each count takes many times its memory.
+/// What one data point adds to its record. Its bucket arrays are written
+/// straight from the request, because a JSON value for each count takes many
+/// times its memory.
 struct PointRecord<'a> {
-    /// The record, null where one of `arrays` goes.
+    /// The point's fields, null where one of `arrays` goes.
     record: serde_json::Value,
     arrays: Option<[(&'static str, BucketArray<'a>); 2]>,
 }
@@ -565,35 +579,49 @@ impl From<serde_json::Value> for PointRecord<'_> {
     }
 }
 
-impl serde::Serialize for PointRecord<'_> {
+/// One metric record: a data point's fields, then those it shares, written
+/// from the one copy the request or its scope holds.
+struct MetricRecord<'a> {
+    point: PointRecord<'a>,
+    scope: &'a serde_json::Map<String, serde_json::Value>,
+    resource: (&'static str, &'a serde_json::Map<String, serde_json::Value>),
+    /// Left out where empty.
+    texts: [(&'static str, &'a str); 4],
+}
+
+impl serde::Serialize for MetricRecord<'_> {
     fn serialize<S: serde::Serializer>(
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        let (Some(record), Some(arrays)) = (self.record.as_object(), &self.arrays) else {
-            return self.record.serialize(serializer);
-        };
-        let mut map = serializer.serialize_map(Some(record.len()))?;
-        for (key, value) in record {
+        let arrays = self.point.arrays.as_ref().map_or(&[][..], |arrays| arrays);
+        let mut map = serializer.serialize_map(None)?;
+        for (key, value) in self.point.record.as_object().into_iter().flatten() {
             match arrays.iter().find(|(name, _)| *name == key.as_str()) {
                 Some((_, array)) => map.serialize_entry(key, array)?,
                 None => map.serialize_entry(key, value)?,
+            }
+        }
+        for (key, value) in self.scope {
+            map.serialize_entry(key, value)?;
+        }
+        let (key, attributes) = self.resource;
+        map.serialize_entry(key, attributes)?;
+        for (key, text) in self.texts {
+            if !text.is_empty() {
+                map.serialize_entry(key, text)?;
             }
         }
         map.end()
     }
 }
 
-/// The metric table columns every record under one scope shares, leaving out
+/// The metric table columns a scope gives every record under it, leaving out
 /// those the column default already says.
 fn scope_columns(
-    service_name: &str,
-    resource_schema_url: &str,
     scope_metrics: &pb::metrics::v1::ScopeMetrics,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut columns = serde_json::Map::new();
-    insert_set(&mut columns, "ServiceName", service_name);
-    insert_set(&mut columns, "ResourceSchemaUrl", resource_schema_url);
     insert_set(&mut columns, "ScopeSchemaUrl", &scope_metrics.schema_url);
     if let Some(scope) = &scope_metrics.scope {
         insert_set(&mut columns, "ScopeName", &scope.name);
@@ -671,43 +699,36 @@ fn with_aggregation(
 fn metric_points<'a>(
     metric_name: &'a str,
     data: &'a pb::metrics::v1::metric::Data,
-    resource_attrs: &'a serde_json::Map<String, serde_json::Value>,
     mode: OtlpMode,
 ) -> Box<dyn Iterator<Item = PointRecord<'a>> + 'a> {
     match data {
         pb::metrics::v1::metric::Data::Gauge(g) => Box::new(
-            convert_gauge_points(metric_name, &g.data_points, resource_attrs, mode)
+            convert_number_points(metric_name, "gauge", &g.data_points, mode)
                 .map(PointRecord::from),
         ),
         pb::metrics::v1::metric::Data::Sum(s) => Box::new(
-            convert_sum_points(metric_name, &s.data_points, resource_attrs, mode).map(
-                move |record| {
-                    let monotonic = Some(s.is_monotonic);
-                    with_aggregation(record, s.aggregation_temporality, monotonic, mode).into()
-                },
-            ),
+            convert_number_points(metric_name, "sum", &s.data_points, mode).map(move |record| {
+                let monotonic = Some(s.is_monotonic);
+                with_aggregation(record, s.aggregation_temporality, monotonic, mode).into()
+            }),
         ),
-        pb::metrics::v1::metric::Data::Histogram(h) => Box::new(convert_histogram_points(
-            metric_name,
-            h,
-            resource_attrs,
-            mode,
-        )),
-        pb::metrics::v1::metric::Data::ExponentialHistogram(eh) => Box::new(
-            convert_exp_histogram_points(metric_name, eh, resource_attrs, mode),
-        ),
+        pb::metrics::v1::metric::Data::Histogram(h) => {
+            Box::new(convert_histogram_points(metric_name, h, mode))
+        }
+        pb::metrics::v1::metric::Data::ExponentialHistogram(eh) => {
+            Box::new(convert_exp_histogram_points(metric_name, eh, mode))
+        }
         pb::metrics::v1::metric::Data::Summary(s) => Box::new(
-            convert_summary_points(metric_name, &s.data_points, resource_attrs, mode)
-                .map(PointRecord::from),
+            convert_summary_points(metric_name, &s.data_points, mode).map(PointRecord::from),
         ),
     }
 }
 
-/// Convert gauge data points.
-fn convert_gauge_points(
+/// Convert the data points of a gauge or a sum, as `metric_type` says.
+fn convert_number_points(
     metric_name: &str,
+    metric_type: &'static str,
     data_points: &[pb::metrics::v1::NumberDataPoint],
-    resource_attrs: &serde_json::Map<String, serde_json::Value>,
     mode: OtlpMode,
 ) -> impl Iterator<Item = serde_json::Value> {
     data_points.iter().map(move |dp| {
@@ -720,52 +741,15 @@ fn convert_gauge_points(
                 "MetricName": metric_name,
                 "Value": value,
                 "Attributes": attrs,
-                "ResourceAttributes": resource_attrs,
-                "_otel_metric_type": "gauge",
+                "_otel_metric_type": metric_type,
             }),
             OtlpMode::Generic => serde_json::json!({
                 "_signal": "metric",
                 "_timestamp": nanos_to_rfc3339(dp.time_unix_nano),
                 "metric_name": metric_name,
-                "metric_type": "gauge",
+                "metric_type": metric_type,
                 "value": value,
                 "attributes": attrs,
-                "resource": resource_attrs,
-            }),
-        };
-        let record = with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode);
-        with_exemplars(record, &dp.exemplars, mode)
-    })
-}
-
-/// Convert sum data points.
-fn convert_sum_points(
-    metric_name: &str,
-    data_points: &[pb::metrics::v1::NumberDataPoint],
-    resource_attrs: &serde_json::Map<String, serde_json::Value>,
-    mode: OtlpMode,
-) -> impl Iterator<Item = serde_json::Value> {
-    data_points.iter().map(move |dp| {
-        let value = number_data_point_value(dp);
-        let attrs = attributes_to_map(&dp.attributes);
-
-        let record = match mode {
-            OtlpMode::HyperDx => serde_json::json!({
-                "TimeUnix": nanos_to_ch_datetime(dp.time_unix_nano),
-                "MetricName": metric_name,
-                "Value": value,
-                "Attributes": attrs,
-                "ResourceAttributes": resource_attrs,
-                "_otel_metric_type": "sum",
-            }),
-            OtlpMode::Generic => serde_json::json!({
-                "_signal": "metric",
-                "_timestamp": nanos_to_rfc3339(dp.time_unix_nano),
-                "metric_name": metric_name,
-                "metric_type": "sum",
-                "value": value,
-                "attributes": attrs,
-                "resource": resource_attrs,
             }),
         };
         let record = with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode);
@@ -777,7 +761,6 @@ fn convert_sum_points(
 fn convert_histogram_points<'a>(
     metric_name: &str,
     histogram: &'a pb::metrics::v1::Histogram,
-    resource_attrs: &serde_json::Map<String, serde_json::Value>,
     mode: OtlpMode,
 ) -> impl Iterator<Item = PointRecord<'a>> {
     histogram.data_points.iter().map(move |dp| {
@@ -794,7 +777,6 @@ fn convert_histogram_points<'a>(
                 "BucketCounts": null,
                 "ExplicitBounds": null,
                 "Attributes": attrs,
-                "ResourceAttributes": resource_attrs,
                 "_otel_metric_type": "histogram",
             }),
             OtlpMode::Generic => serde_json::json!({
@@ -809,7 +791,6 @@ fn convert_histogram_points<'a>(
                 "bucket_counts": null,
                 "explicit_bounds": null,
                 "attributes": attrs,
-                "resource": resource_attrs,
             }),
         };
         let record = with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode);
@@ -835,7 +816,6 @@ fn convert_histogram_points<'a>(
 fn convert_exp_histogram_points<'a>(
     metric_name: &str,
     histogram: &'a pb::metrics::v1::ExponentialHistogram,
-    resource_attrs: &serde_json::Map<String, serde_json::Value>,
     mode: OtlpMode,
 ) -> impl Iterator<Item = PointRecord<'a>> {
     histogram.data_points.iter().map(move |dp| {
@@ -858,7 +838,6 @@ fn convert_exp_histogram_points<'a>(
                 "NegativeOffset": negative_offset,
                 "NegativeBucketCounts": null,
                 "Attributes": attrs,
-                "ResourceAttributes": resource_attrs,
                 "_otel_metric_type": "exponential_histogram",
             }),
             OtlpMode::Generic => serde_json::json!({
@@ -878,7 +857,6 @@ fn convert_exp_histogram_points<'a>(
                 "negative_offset": negative_offset,
                 "negative_bucket_counts": null,
                 "attributes": attrs,
-                "resource": resource_attrs,
             }),
         };
         let record = with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode);
@@ -920,7 +898,6 @@ fn buckets(
 fn convert_summary_points(
     metric_name: &str,
     data_points: &[pb::metrics::v1::SummaryDataPoint],
-    resource_attrs: &serde_json::Map<String, serde_json::Value>,
     mode: OtlpMode,
 ) -> impl Iterator<Item = serde_json::Value> {
     data_points.iter().map(move |dp| {
@@ -937,7 +914,6 @@ fn convert_summary_points(
                     values.iter().map(|q| q.quantile).collect::<Vec<_>>(),
                 "ValueAtQuantiles.Value": values.iter().map(|q| q.value).collect::<Vec<_>>(),
                 "Attributes": attrs,
-                "ResourceAttributes": resource_attrs,
                 "_otel_metric_type": "summary",
             }),
             OtlpMode::Generic => serde_json::json!({
@@ -952,7 +928,6 @@ fn convert_summary_points(
                     .map(|q| serde_json::json!({"quantile": q.quantile, "value": q.value}))
                     .collect::<Vec<_>>(),
                 "attributes": attrs,
-                "resource": resource_attrs,
             }),
         };
         with_point_fields(record, dp.start_time_unix_nano, dp.flags, mode)

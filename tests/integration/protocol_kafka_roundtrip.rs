@@ -258,7 +258,8 @@ async fn test_webhook_to_kafka_roundtrip() {
             .expect("fixture parses");
     assert_eq!(fixture["method"], "POST");
     assert_eq!(fixture["path"], "/webhook/runzero");
-    let body = serde_json::to_vec(&fixture["body"]).unwrap();
+    // Over several lines, and it lands on one.
+    let body = serde_json::to_vec_pretty(&fixture["body"]).unwrap();
 
     // The caller's secret lives in a file, as a mounted Secret would.
     let mut secret_file = tempfile::NamedTempFile::new().unwrap();
@@ -331,7 +332,7 @@ async fn test_webhook_to_kafka_roundtrip() {
         .expect("POST failed");
     assert_eq!(
         resp.status(),
-        202,
+        200,
         "webhook rejected: {}",
         resp.text().await.unwrap()
     );
@@ -339,6 +340,7 @@ async fn test_webhook_to_kafka_roundtrip() {
     let received = kafka_consume_next(&consumer, Duration::from_secs(30))
         .await
         .expect("no message arrived on the caller's topic");
+    assert!(!received.contains(&b'\n'), "over several lines");
     let record: serde_json::Value =
         serde_json::from_slice(&received).expect("the record on Kafka is JSON");
     assert_eq!(record["_source"], "runzero", "record: {record}");
@@ -440,15 +442,16 @@ async fn test_webhook_array_with_a_bad_element_delivers_nothing() {
         .post(&url)
         .header("content-type", "application/json")
         .header("x-webhook-secret", "bulk-webhook-shared-secret")
-        .body(r#"[{"a":2}]"#)
+        .body("[{\r\n\"a\":\n2}]")
         .send()
         .await
         .expect("POST failed");
-    assert_eq!(resp.status(), 202, "body: {}", resp.text().await.unwrap());
+    assert_eq!(resp.status(), 200, "body: {}", resp.text().await.unwrap());
 
     let received = kafka_consume_next(&consumer, Duration::from_secs(30))
         .await
         .expect("the accepted record never arrived on the caller's topic");
+    assert!(!received.contains(&b'\n') && !received.contains(&b'\r'));
     let record: serde_json::Value = serde_json::from_slice(&received).unwrap();
     assert_eq!(
         record["a"], 2,

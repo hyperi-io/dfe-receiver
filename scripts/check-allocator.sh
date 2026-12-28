@@ -20,7 +20,13 @@ if [[ $# -ne 1 || ! -x "$1" ]]; then
     exit 1
 fi
 
-stats="$(env _RJEM_MALLOC_CONF=stats_print:true "$1" --version 2>&1)"
+# A name with no slash is a file here, never one on the PATH.
+binary="$1"
+[[ "${binary}" == */* ]] || binary="./${binary}"
+if ! stats="$(env _RJEM_MALLOC_CONF=stats_print:true "${binary}" --version 2>&1)"; then
+    echo "error: ${binary} --version failed: ${stats}" >&2
+    exit 1
+fi
 failed=0
 for want in "background_thread: true" "dirty_decay_ms: 1000" "muzzy_decay_ms: 0"; do
     name="${want%%:*}"

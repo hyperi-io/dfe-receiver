@@ -13,21 +13,21 @@ Application-level hardening, and cost-conscious fronting on Kubernetes and AWS.
 | Request body size limit (413) | 10 MiB (HTTP, OTLP HTTP, HEC, RW), 1 MiB (webhook). The body extractors read to the same limit | `server.max_body_size` (HTTP, OTLP HTTP), `splunk_hec.max_body_size`, `prometheus_rw.max_body_size`, `webhook.max_body_size` |
 | Request timeout (408) | 30s, every HTTP listener, a held answer ending inside it. Both gRPC listeners add the acknowledgement hold, which starts once the body is decoded, and answer `CANCELLED` past the sum | `server.request_timeout_ms` (HTTP, OTLP HTTP, gRPC, OTLP gRPC), `splunk_hec.request_timeout_ms`, `prometheus_rw.request_timeout_ms`, `webhook.request_timeout_ms` |
 | Slowloris protection | 5s header_read_timeout, every HTTP listener (hyper) | `HEADER_READ_TIMEOUT` |
-| Request header limit (431) | 64 KiB on HTTP/1, 16 KiB on HTTP/2, every HTTP listener (hyper) | `HTTP1_BUFFER` |
-| Connections closed for a limit | Counted by transport and reason (`over_limit`, `no_first_byte`, `frame_timeout`, `idle`) | `receiver_connections_closed_total` |
+| Request header limit (431) | 64 KiB on HTTP/1, 16 KiB on HTTP/2, every HTTP listener (hyper) | `HTTP1_BUFFER`, and hyper's default on HTTP/2 |
+| Connections closed for a limit | Counted by transport and reason (`over_limit`, `no_first_byte`, `frame_timeout`, `write_timeout`, `idle`) | `receiver_connections_closed_total` |
 | First byte timeout | 30s, every TCP listener the receiver accepts on: a connection that sends nothing by then is closed | `server.connections.first_byte_timeout_ms` |
 | Frame timeout | 30s, every raw TCP listener (syslog TCP and TLS, Lumberjack, Fluent Forward, GELF): once a frame's first byte arrives, a frame not whole by then closes its connection and frees its place under the cap. An oversize syslog or GELF frame being skipped is still a frame in progress. Time between whole frames and time a frame waits on the pipeline are not counted. A 32 MiB Lumberjack or Fluent frame needs about 1 MiB/s to arrive in time | `server.connections.frame_timeout_ms` |
-| Connection idle timeout | 300s with no request in flight, every HTTP listener, HTTP/1 keep-alive and HTTP/2 alike (an idle HTTP/1 connection can close sooner, on the header read timeout). A peer that does not finish the graceful close is dropped. Lumberjack, Fluent Forward and GELF are in the raw TCP row below | `server.connections.idle_timeout_ms` |
+| Connection idle timeout | 300s with no request in flight, every HTTP listener, HTTP/1 keep-alive and HTTP/2 alike (an idle HTTP/1 connection can close sooner, on the header read timeout). A peer that doesn't finish the graceful close is dropped. Lumberjack, Fluent Forward and GELF are in the raw TCP row below. The gRPC and OTLP gRPC listeners aren't covered, so limit who can reach those two ports with `server.ip_filter` or the network | `server.connections.idle_timeout_ms` |
 | Syslog TCP idle timeout and keepalive | Syslog TCP and TLS close a connection with no frame for 600s, a frame part way in being the frame timeout's. Keepalive probes start after 60s quiet and repeat every 60s, so a peer that has gone frees its place | `syslog.idle_timeout_ms` (0 = keep), `syslog.tcp_keepalive_secs` (0 = off) |
-| Lumberjack, Fluent Forward and GELF idle timeout and keepalive | An idle connection is kept by default, under the cap, since closing one under a sender can lose its next line. Keepalive probes start after 60s quiet and repeat every 60s, so a peer that has gone frees its place. The bytes a connection buffers, on these and syslog TCP, are held against the memory guard, and a connection whose bytes do not fit is closed. A buffer grown for a large message is given back once the message is done | `lumberjack.idle_timeout_ms`, `fluent.idle_timeout_ms`, `gelf.idle_timeout_ms` (0 = keep), and `tcp_keepalive_secs` beside each (0 = off) |
+| Lumberjack, Fluent Forward and GELF idle timeout and keepalive | An idle connection is kept by default, under the cap, since closing one under a sender can lose its next line. Keepalive probes start after 60s quiet and repeat every 60s, so a peer that has gone frees its place. The bytes a connection buffers, on these and syslog TCP, are held against the memory guard, and a connection whose bytes don't fit is closed. A buffer grown for a large message is given back once the message is done | `lumberjack.idle_timeout_ms`, `fluent.idle_timeout_ms`, `gelf.idle_timeout_ms` (0 = keep), and `tcp_keepalive_secs` beside each (0 = off) |
 | HTTP/2 keep-alive | Ping every 60s, close after 20s unanswered, every HTTP listener and both gRPC listeners | `server.connections.http2_keep_alive_interval_ms` |
 | HTTP/2 stream cap | 200 open streams per connection, every HTTP listener and both gRPC listeners. The client is told the cap, and a stream past it is refused | `server.connections.http2_max_concurrent_streams` |
-| Connection cap | 10,000 open connections per listener, every TCP listener and both gRPC listeners. One past it is closed as it is accepted. The cap doesn't follow the memory limit: [resources.md](resources.md) has what a connection takes | `server.connections.max_per_listener` (0 = no cap) |
+| Connection cap | 10,000 open connections per listener, every TCP listener and both gRPC listeners. One past it is closed as it is accepted. The cap doesn't follow the memory limit, and each connection takes memory ([resources.md](resources.md#what-a-connection-takes)) | `server.connections.max_per_listener` (0 = no cap) |
 | Concurrency limit | 10,000 in-flight requests default, per HTTP listener. A request past it is answered 503 with `Retry-After` at once, never queued | `server.max_concurrent_requests` |
 | Per-IP rate limiting | GCRA via tower-governor, opt-in, per HTTP listener, keyed on the TCP peer (forwarding headers from `server.trusted_proxies` alone). Clients with a refilled budget are dropped from its key map every 5s | `server.rate_limit.*`, `server.trusted_proxies` |
 | Flow per-source rate limiting | Token bucket per UDP source, opt-in. The bucket map never holds more than `cache_size` (default 4096) sources: a further source past it evicts an idle bucket where one is among the first 32 looked at, else the first, counted on `flow_rate_limit_evicted_total`, so spoofed sources cannot grow it | `flow.rate_limit.*` |
 | IP filter (allowlist/denylist) | CIDR trie, connection-level reject, in every accept loop the receiver runs, the gRPC and OTLP gRPC ports included. An unknown mode, a bad CIDR or an empty allowlist stops startup | `server.ip_filter.*` |
-| 503 backpressure | While the pipeline is not ready, HTTP ingest, HEC, remote write and OTLP HTTP answer an authenticated POST with 503 before reading its body, so an unauthenticated caller never learns readiness. The webhook answers 503 after its signature checks, since the signature covers the body. gRPC answers `UNAVAILABLE`. Syslog TCP and GELF TCP have no acknowledgement, so they hold off reading the next frame until the pipeline is ready. Lumberjack and Fluent Forward with chunk acks read the frame, acknowledge only what was taken and close, so the sender resends the rest | `Retry-After: 5` |
+| 503 backpressure | While the pipeline is not ready, HTTP ingest, HEC, remote write and OTLP HTTP answer an authenticated POST with 503 before reading its body, so an unauthenticated caller never learns readiness. The webhook checks the caller and its header secret before it reads the body. A signature covers the body, so a signed request is answered 503 only after it checks out. gRPC answers `UNAVAILABLE` after auth and before it reads the message. Syslog TCP and GELF TCP have no acknowledgement, so they hold off reading the next frame until the pipeline is ready. Lumberjack and Fluent Forward with chunk acks read the frame, acknowledge only what was taken and close, so the sender resends the rest | `Retry-After: 5` |
 | TLS termination | Per-protocol. Every TLS listener re-reads its certificate, key and client CA every `refresh_interval_secs`, from a file or a secret reference, and serves a rotated certificate from the next handshake. Every other `tls.*` setting loads once at start, so a change to it is a restart. Every listener defaults to profile `cnsa2`, TLS 1.3 only, and `cnsa2-strict` is the other choice. A listener takes TLS 1.2 senders only through its `tls.exception` with `versions: tls12`, which adds TLS 1.2 with the ECDHE AES-256-GCM-SHA384 suites, is logged at start and can't be set on `cnsa2-strict`. A client certificate must sign with ECDSA P-384 or ML-DSA-87, so an mTLS listener whose clients hold RSA or P-256 keys takes `signatures: public_pki` the same way. scalo logs a TLS 1.2 handshake at most once an hour per profile, with no sender address, and counts each on `tls_tls12_handshakes_total`. The sinks the receiver dials run `cnsa2` too, widened only by an exception on their client `tls` section | `*.tls.enabled`, `*.tls.profile`, `*.tls.exception`, `*.tls.cert_file`, `*.tls.cert_secret` |
 | TLS handshake timeout | 10s from the connection's first byte, every TLS listener the receiver accepts on | `server.connections.tls_handshake_timeout_ms` |
 | mTLS client auth | Per-protocol | `*.tls.client_auth: required` |
@@ -37,24 +37,49 @@ Application-level hardening, and cost-conscious fronting on Kubernetes and AWS.
 | JSON validation | Global, always on: a body that is not JSON is refused with a 400 | Not configurable |
 | XML bodies | Read only when the `Content-Type` is an XML type, never sniffed. A `<!DOCTYPE>` is refused outright so no entity expands, and element depth, attributes per element, the bytes of one record (`server.max_body_size`) and 100,000 records per request are capped. The reader is fed 16 KiB at a time, so a body of empty elements stops at the record cap. A refusal is a 400, counted on `receiver_parse_failures_total` | `server.xml.limits` |
 | Required field check | Global | `validation.required_fields` |
-| Dead-letter queue | Global | `routing.dlq` |
+| Dead-letter queue | Global. The file backend deletes its oldest file first ([the disk it takes](delivery.md#the-dead-letter-queue)) | `routing.dlq`, `routing.dlq.file_max_bytes`, `routing.dlq.file_max_files` |
 | Memory pressure backpressure | 503 / `UNAVAILABLE` on HTTP and gRPC ingest | `DFE_RECEIVER_MEMORY_PRESSURE_THRESHOLD`, `self_regulation.*` (`buffer.*` bounds the destination queues and nothing else) |
 | Middleware ordering | RateLimit -> Concurrency -> Memory -> Timeout -> BodyLimit -> Auth -> Handler, behind the accept loop's IP filter | Cheapest refusal first |
 | Frame size validation | GELF 1MB, Syslog 64KB, Fluent 32MB. An oversize syslog or GELF message is skipped to its delimiter and counted (`receiver_records_dropped_total`, reason `oversize`), and its connection goes on. Fluent Forward has no delimiter to resume at, so an oversize frame closes its connection | Per-protocol limits, `syslog.max_message_size`, `gelf.max_message_size` |
-| Request memory cap | Every HTTP and gRPC request reserves its body from the memory guard as it arrives and unpacks. Before it is parsed the reservation goes up to an estimate from its wire form: what it parses into and the text of every record, with each field copied into many records counted for every one. A Fluent Forward message reserves its estimate the same way. A request past the cap is rejected for good, a 400 on HTTP and `INVALID_ARGUMENT` on gRPC, with the setting named. One within it holds its reservation until its answer, and gets 503 or `UNAVAILABLE` to retry while the requests under way and the memory in use leave no room. The request timeout ends a slow body and gives its reservation back. A gRPC call holds one message, and a second one ends it with `INVALID_ARGUMENT`. A Fluent Forward message with a `chunk` waits for room up to `server.connections.frame_timeout_ms`, then its connection closes with no ack. A GELF message or a Fluent one without a `chunk` waits until there is room, because its sender keeps no copy. One that couldn't fit with every request ended, beside what connections and the other waiting messages hold, is dropped after 30 seconds and counted `unavailable`. One past the cap is dropped at once and counted `rejected`. The connection goes on either way, and `receiver_messages_waiting` has how many wait. [resources.md](resources.md) has what a pod at the default limit takes | `server.max_request_memory`: 0, the default, is three quarters of the memory guard's limit, which is also the most it can be |
-| Decoded-size limits | An OTLP export, remote-write request or Vector push past 100,000 records, or holding a protobuf group, is refused before it decodes: 400 on HTTP, `INVALID_ARGUMENT` on gRPC. A remote-write body whose snappy header claims more than 64 MiB, or more than 22 times the body's own size, is refused with a 400 before anything is allocated. A Fluent Forward message past 1,000,000 values or 67 levels of nesting (the 64-level JSON limit inside the message's three arrays) closes its connection, found by a scan that reads each byte once. One past 100,000 entries or 64 MiB of tag copies as JSON text closes it where the message has a `chunk`, and is dropped alone where it has none. A Splunk HEC request past 100,000 events or raw lines, or 64 MiB of JSON text its `host`, `source`, `sourcetype` and `index` add to its raw lines, is refused with a 400 | Hard-coded |
+| Request memory cap | A request past the cap gets a 400 or `INVALID_ARGUMENT`. One there is no room for yet gets a 503 or `UNAVAILABLE` ([Request memory](#request-memory)) | `server.max_request_memory`: 0, the default, is three quarters of the memory guard's limit, which is also the most it can be |
+| Decoded-size limits | At most 100,000 records a request, with limits on values, nesting and copied text ([Decoded-size limits](#decoded-size-limits)) | Hard-coded |
 | Zip-bomb rejection | Lumberjack nested compression rejected. A compressed frame is decompressed one inner frame at a time and refused past 64 MiB | Hard-coded |
-| Unsettled bytes per connection | Lumberjack settles and ACKs a window in parts past 16 MiB of events | Hard-coded |
-| Health/readiness (K8s) | `/livez`, `/readyz`: 503 until every enabled listener serves, once one stops (drain included), under memory pressure, and on the metrics port while a buffer or spool is full | Metrics port and the HTTP ingest port |
+| Unsettled events per connection | Lumberjack settles and ACKs a window in parts past 16 MiB of events. A window whose client stops short of its count is settled and ACKed as far as it got, once its first event has waited the frame timeout, and the connection goes on | 16 MiB is hard-coded, `server.connections.frame_timeout_ms` |
+| Health/readiness (K8s) | `/readyz`: 503 until every enabled listener serves, once one stops (drain included), under memory pressure, and on the metrics port while every destination's buffer or spool is full. A spool disk past its usage limit counts as full only while records wait in the spool. `/livez` always answers 200 | Metrics port and the HTTP ingest port |
 | Graceful shutdown | CancellationToken + in-flight drain | All handlers |
-| Log spam prevention | Sampled (1/100) + debounced (5s) logging. A refused credential logs once per 5s per reason, an IP-filter refusal once per 5s per listener, and a counter has every one | Per-protocol |
+| Log spam prevention | Sampled (1/100) + debounced (5s) logging. A raw TCP connection that fails logs 1 in 100 of each kind of failure, with how many there have been, and a message with no room in memory logs once per 1s per listener. A rejected credential logs once per 5s per reason, an IP-filter refusal once per 5s per listener, and a counter has every one | Per-protocol |
 | `#![forbid(unsafe_code)]` | Entire crate | Cargo.toml lints |
+
+## Request memory
+
+An HTTP or gRPC request over 64 KiB, or one whose body arrives in parts, reserves its body from the memory guard as it arrives and unpacks. A gzipped gRPC message is unpacked the same way, so it reserves what it holds and not what its sender says. A smaller one is charged with its records. Before a request is parsed the reservation goes up to an estimate from its wire form: what it parses into and the text of every record, with each field copied into many records counted for every one. A Fluent Forward or GELF message reserves its estimate the same way.
+
+- A request past `server.max_request_memory` is rejected, a 400 on HTTP and `INVALID_ARGUMENT` on gRPC, with the setting named.
+- One within it holds its reservation until its answer. It gets 503 or `UNAVAILABLE` to retry while the requests under way and the memory in use leave no room.
+- With nothing else under way a request may pass the guard's limit, up to 32 MiB under the pod's, or up to `DFE_RECEIVER_MEMORY_LIMIT_BYTES` where that is set and lower.
+- The request timeout ends a slow body and gives its reservation back.
+- A gRPC call holds one message, and a second one ends it with `INVALID_ARGUMENT`.
+
+Fluent Forward and GELF can't answer a 503, so their messages wait, and `receiver_messages_waiting` has how many:
+
+- A Fluent Forward message with a `chunk` waits for room up to `server.connections.frame_timeout_ms`. Then its connection closes with no ack and the sender resends it. One past the cap closes the connection at once.
+- A GELF message, or a Fluent Forward one without a `chunk`, waits until there is room, because its sender keeps no copy. One that couldn't fit beside the other waiting messages, whatever else is freed, is dropped after 30 seconds and counted `unavailable`. One past the cap is dropped at once and counted `rejected`. The connection goes on either way.
+
+What a pod at the default limit takes is in [resources.md](resources.md).
+
+## Decoded-size limits
+
+- An OTLP export, remote-write request or Vector push past 100,000 records, or holding a protobuf group, is rejected before it decodes: 400 on HTTP, `INVALID_ARGUMENT` on gRPC.
+- A remote-write body whose snappy header claims more than 64 MiB gets a 413, and one that claims more than its own bytes could hold a 400, both before anything is allocated.
+- A Fluent Forward message past 1,000,000 values or 67 levels of nesting (the 64-level JSON limit inside the message's three arrays) closes its connection. The scan that finds it reads each byte once.
+- A Fluent Forward message past 100,000 entries, 1,000,000 values in its packed entries or 64 MiB of tag copies as JSON text closes its connection where it has a `chunk`, and is dropped alone where it has none.
+- A Splunk HEC request past 100,000 events or raw lines, or 64 MiB of JSON text its `host`, `source`, `sourcetype` and `index` add to its raw lines, is rejected with a 400.
 
 ---
 
 ## Application-Level Hardening
 
-Each HTTP request meets the cheapest refusal first, so a bot scan or an unauthenticated probe costs the least it can. A `/ingest` request passes the timeout, body limit and auth in `src/server/http/mod.rs` before the handler sees it.
+Each HTTP request meets the cheapest refusal first, so a bot scan or an unauthenticated probe costs the least it can. A `/ingest` request passes the timeout, body limit and auth in `src/server/http/mod.rs` before the handler sees it. The memory layer sits ahead of those three and answers as the handler reads the body, so its 503, or 400 past the cap, comes after the refusals in Figure 1.
 
 ```mermaid
 ---
@@ -103,7 +128,7 @@ sequenceDiagram
 
 *Figure 1. L4 Detail -- HTTP request order. The 408, 413 and 401 arrows are the refusals.* Up: [L3 Components -- Receiver](architecture.md#components). Down: L4 Detail -- Ingest answers, below.
 
-The handler answers malformed or non-object JSON with 400. A record missing a required field goes to the DLQ, or gets 400, per `validation.dlq_on_invalid`. The rest get 202 once Kafka or the DLQ holds them, and 503 when neither confirms in the hold.
+The handler answers malformed or non-object JSON with 400. A record missing a required field goes to the DLQ, or gets 400, per `validation.dlq_on_invalid`. The rest get 200 once Kafka or the DLQ holds them, and 503 when neither confirms in the hold. With `server.acknowledgements` off, a 200 says the records were taken, not that a destination confirmed them.
 
 ```mermaid
 ---
@@ -128,16 +153,16 @@ config:
 ---
 sequenceDiagram
     accTitle: L4 Detail -- Ingest answers
-    accDescr: The handler sends the records to Kafka. It answers 202 once they are delivered within the hold, or refused for good and held by the DLQ, and 400 for a record refused for good with no DLQ. It answers 503 when the records are not confirmed in the hold or the DLQ refuses the write.
+    accDescr: The handler sends the records to Kafka. It answers 200 once they are delivered within the hold, or refused for good and held by the DLQ, and 400 for a record refused for good with no DLQ. It answers 503 when the records are not confirmed in the hold or the DLQ refuses the write.
     participant client as Client
     participant handler as Ingest handler
     participant kafka as Kafka topics
 
     handler->>kafka: Route to topic
     alt Delivered in the hold
-        handler-->>client: 202
+        handler-->>client: 200
     else Refused for good
-        handler-->>client: 202 once in the DLQ, 400 with none
+        handler-->>client: 200 once in the DLQ, 400 with none
     else Not confirmed, or DLQ refused
         handler-->>client: 503, Retry-After
     end

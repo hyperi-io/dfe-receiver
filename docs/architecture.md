@@ -128,7 +128,7 @@ Validate and Route and stamp have no page of their own. [internals.md](internals
 | Kafka | The default transport, and the default DLQ | Apache Kafka, AutoMQ, AWS MSK and Redpanda on SASL-SCRAM-SHA-512. Confluent Cloud on SASL/PLAIN or OAUTHBEARER |
 | gRPC destinations | `transport: grpc`, or a `destinations.*` entry | Any scalo Push listener: dfe-loader, the transforms, the archiver |
 | Secrets store | A credential or certificate given as a `provider:path[:key]` reference | `file:`, `vault:` (OpenBao), `aws:` (AWS Secrets Manager), `env:` |
-| A volume | `buffer.spillover.enabled` alone | Any writable path |
+| A volume | The file DLQ, on by default, and `buffer.spillover.enabled` | Any writable path |
 
 The receiver resolves no secret itself. scalo does, through `scalo::secrets::resolve`, and the binary builds its OpenBao and AWS Secrets Manager providers.
 
@@ -162,7 +162,7 @@ A retry can deliver a record twice, because a destination can take a record and 
 
 **Operations.** Routing, validation, enrichment and the gRPC destinations reload on SIGHUP and when the config file changes. The Kafka producer and the DLQ need a restart to change. A bearer token rotates without a restart, refreshed from its secret source. [internals.md](internals.md#configuration) has the config cascade and what a reload does to each destination.
 
-**Performance.** The receiver is designed for petabytes a day, so the core path copies and parses as little as it can. A payload stays `bytes::Bytes` from socket to sink, and routing reads its fields straight out of the payload instead of building a parsed tree. [performance.md](performance.md) has the tuning.
+**Performance.** The core path copies and parses as little as it can. A payload stays `bytes::Bytes` from socket to sink, and routing reads its fields straight out of the payload instead of building a parsed tree. [performance.md](performance.md) has the tuning.
 
 ## Why it's built this way
 

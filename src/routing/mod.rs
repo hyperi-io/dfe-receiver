@@ -28,9 +28,10 @@ mod original;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use memchr::memchr2;
 use rustc_hash::FxHashMap;
-use scalo::grippo::json::{Edit, KeyError};
+use scalo::grippo::json::Edit;
 use scalo::rules::{
     Batch, Clamp, CompileOptions, FieldPath, FieldSource, JsonPayload, Lookup, Outcome, RuleConfig,
     RuleSet, SetAction, TargetId,
@@ -157,21 +158,32 @@ pub fn strip_org_id(payload: Bytes) -> Result<Bytes> {
     {
         return Ok(payload);
     }
-    let failed = |e: KeyError| {
-        Error::Validation(format!(
-            "record carries an _org_id that cannot be removed: {e}"
-        ))
-    };
-    let stripped = header::splice(&payload, &[Edit::strip(ORG_FIELD)]).map_err(|e| match e {
-        KeyError::NotAnObject(_) => Error::Validation(crate::validation::NOT_AN_OBJECT.into()),
-        e => failed(e),
-    })?;
+    let stripped = header::splice(&payload, &[Edit::strip(ORG_FIELD)])
+        .map_err(|e| header::unspliced("record carries an _org_id that cannot be removed", &e))?;
     // The key was spelled in a value or nested, so nothing was written.
     if stripped.len() == payload.len() {
         return Ok(stripped);
     }
     metrics::counter!("receiver_source_org_id_stripped_total").increment(1);
     Ok(stripped)
+}
+
+/// `payload` on one line, each line break in it turned into a space.
+///
+/// `payload` must be valid JSON, where a raw break only ever stands between
+/// tokens. A record with none is returned uncopied.
+#[must_use]
+pub fn one_line(payload: Bytes) -> Bytes {
+    let Some(first) = memchr2(b'\n', b'\r', &payload) else {
+        return payload;
+    };
+    let mut line = BytesMut::from(payload);
+    for byte in &mut line[first..] {
+        if matches!(byte, b'\n' | b'\r') {
+            *byte = b' ';
+        }
+    }
+    line.freeze()
 }
 
 /// The rule set `config` routes by.
@@ -769,6 +781,14 @@ mod tests {
 
     fn listener(name: &'static str) -> Ingest {
         Ingest::sent(Principal::Listener(name))
+    }
+
+    #[test]
+    fn a_record_with_no_break_is_not_copied() {
+        let record = Bytes::from_static(br#"{"a": "b\nc"}"#);
+        assert_eq!(one_line(record.clone()).as_ptr(), record.as_ptr());
+        let broken = Bytes::from_static(b"{\r\n\"a\":\n\"b\\nc\"\n}");
+        assert_eq!(&one_line(broken)[..], br#"{  "a": "b\nc" }"#);
     }
 
     fn credential(id: &str) -> Ingest {
@@ -1853,8 +1873,8 @@ mod tests {
         }
     }
 
-    /// The strip leaves every other member's bytes, and reads as the parse it
-    /// replaced did wherever that parse could hold the value.
+    /// The strip leaves every other member's bytes, and reads as a whole parse
+    /// does wherever that can hold the value.
     #[test]
     fn test_strip_org_id_keeps_every_other_member_as_written() {
         for (record, want) in [

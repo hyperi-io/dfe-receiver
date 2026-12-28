@@ -17,7 +17,7 @@ test:
   coverage: false
   rust:
     # bench-internals adds the instr_digests target, which holds each bench arm's committed digest to the fixtures.
-    # jemalloc is what a release links, and tests/allocator.rs reads its options back.
+    # jemalloc is what a release links, and tests/integration/allocator.rs reads its options back.
     features: bench-internals,jemalloc
     # The APP_ENV tests rely on nextest running each test in its own process.
     nextest: true

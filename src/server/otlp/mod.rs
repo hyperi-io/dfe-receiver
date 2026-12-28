@@ -523,7 +523,7 @@ async fn run_http_server(
         body: Bytes,
     ) -> Result<axum::response::Response> {
         let export = OtlpExport {
-            principal: principal.map(|Extension(p)| p),
+            principal,
             headers,
             body,
         };
@@ -541,7 +541,7 @@ async fn run_http_server(
         body: Bytes,
     ) -> Result<axum::response::Response> {
         let export = OtlpExport {
-            principal: principal.map(|Extension(p)| p),
+            principal,
             headers,
             body,
         };
@@ -559,7 +559,7 @@ async fn run_http_server(
         body: Bytes,
     ) -> Result<axum::response::Response> {
         let export = OtlpExport {
-            principal: principal.map(|Extension(p)| p),
+            principal,
             headers,
             body,
         };
@@ -643,7 +643,7 @@ async fn run_http_server(
 
 /// One OTLP/HTTP export as it arrived.
 struct OtlpExport {
-    principal: Option<Principal>,
+    principal: Option<axum::Extension<Principal>>,
     headers: axum::http::HeaderMap,
     body: bytes::Bytes,
 }
@@ -670,11 +670,11 @@ where
     metrics.inc_requests_total(TRANSPORT);
     metrics.add_bytes_received(TRANSPORT, body.len() as u64);
     // Neither the body nor the decoded request is held through the send.
-    let request = decode_otlp_request::<T>(state, &export.headers, body)?;
-    let payloads = convert(&request)?;
-    drop(request);
+    let payloads = decode_otlp_request::<T>(state, &export.headers, body)
+        .and_then(|request| convert(&request))
+        .inspect_err(|e| count_refusal(metrics, TRANSPORT, e))?;
 
-    let ingest = sender(export.principal.as_ref());
+    let ingest = sender(export.principal.as_ref().map(|principal| &principal.0));
     let records = payloads.len();
     let outcome = state
         .pipeline
@@ -706,7 +706,8 @@ where
 ///
 /// Supports `application/x-protobuf` (default). The generated types carry no
 /// serde derives, so OTLP/JSON (`application/json`) and any `Content-Encoding`
-/// other than gzip are refused with a 415 naming what is read, and counted.
+/// other than gzip are refused with a 415 naming what is read, and counted. The
+/// caller counts any refusal as an error.
 fn decode_otlp_request<T: prost::Message + Default + Budgeted>(
     state: &OtlpHttpState,
     headers: &axum::http::HeaderMap,
@@ -729,15 +730,13 @@ fn decode_otlp_request<T: prost::Message + Default + Budgeted>(
             e.count(metrics, TRANSPORT);
             Error::from(e)
         }
-        Unread::NoRoom(e) => {
-            count_refusal(metrics, TRANSPORT, &e);
-            e
-        }
+        Unread::NoRoom(e) => e,
     })?;
-    let estimate = budget::admit::<T>(&body, state.pipeline.request_cap())?;
-    hold_here(estimate).inspect_err(|e| count_refusal(metrics, TRANSPORT, e))?;
-    <T as prost::Message>::decode(&*body)
-        .map_err(|e| Error::Validation(format!("OTLP protobuf decode failed: {e}")))
+    hold_here(budget::admit::<T>(&body, state.pipeline.request_cap())?)?;
+    <T as prost::Message>::decode(&*body).map_err(|e| {
+        metrics.inc_parse_failure(TRANSPORT);
+        Error::Validation(format!("OTLP protobuf decode failed: {e}"))
+    })
 }
 
 // ---------------------------------------------------------------------------

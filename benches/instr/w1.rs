@@ -11,9 +11,11 @@
 //!
 //! - `control_copy_batch_b100`: a copy of each record, which no receiver change touches. A copied record.
 //! - `split_batch_b100`: the NDJSON split of the body, one payload a record. A split payload.
+//! - `split_events_batch_b100`: the same records split out of an object of `events`. A split payload.
 //! - `depth_batch_b100`: the nesting-depth check on each record. An admitted payload.
 //! - `validate_batch_b100`: validation of each record as a JSON object. A valid payload.
 //! - `route_batch_b100`: the `_org_id` and original-event strips, the rules, the org clamp and the header fields. A routed record.
+//! - `route_lines_batch_b100`: the same stages on records printed over several lines. A routed record on one line.
 //! - `pipeline_batch_b100`: the pipeline's batch handling and dispatch, in place of the stages run by hand. The discard destination.
 
 use bench_harness::{Arm, BatchIteration, select_all};
@@ -65,7 +67,7 @@ impl Expect {
 
 /// Each arm's name, path, step, check and digest, the control first. The digest is the bytes one
 /// step makes (none where the count alone is checked), and a unit test holds it to the fixtures.
-const ARMS: [(&str, &str, Step, Expect, u64); 6] = [
+const ARMS: [(&str, &str, Step, Expect, u64); 8] = [
     (
         "control_copy_batch_b100",
         "control",
@@ -77,6 +79,13 @@ const ARMS: [(&str, &str, Step, Expect, u64); 6] = [
         "split_batch_b100",
         "ndjson",
         split_step,
+        Expect::Sent,
+        73_450,
+    ),
+    (
+        "split_events_batch_b100",
+        "events",
+        split_events_step,
         Expect::Sent,
         73_450,
     ),
@@ -100,6 +109,13 @@ const ARMS: [(&str, &str, Step, Expect, u64); 6] = [
         route_step,
         Expect::File("w1/routed.ndjson"),
         80_650,
+    ),
+    (
+        "route_lines_batch_b100",
+        "events, printed, sent",
+        route_lines_step,
+        Expect::File("w1/routed-lines.ndjson"),
+        82_150,
     ),
     // Interference-sensitive: the HTTP listener holds its answer, so each batch runs under a timeout on the runtime's timer.
     (
@@ -128,6 +144,10 @@ pub fn arms() -> Vec<Arm> {
 pub struct Http {
     pub step: Step,
     pub body: Bytes,
+    /// The same records as an object of `events`.
+    pub events: Bytes,
+    /// `events` with a line break ahead of each key but a record's first.
+    pub printed: Bytes,
     pub lines: Vec<Bytes>,
     pub stages: Stages,
     pub ingest: Ingest,
@@ -146,6 +166,10 @@ pub fn build(events: &str, name: &str, step: Step, expect: Expect) -> BatchItera
         body.push(b'\n');
     }
 
+    let events = [br#"{"events":["#.as_slice(), &records.join(&b','), b"]}"].concat();
+    // A quote inside a string is escaped, so this pair is always ahead of a key.
+    let printed = String::from_utf8_lossy(&events).replace(",\"", ",\n\"");
+
     let config = sinks::config();
     let stages = Stages::new(&config);
     let pipeline = matches!(expect, Expect::Count).then(|| {
@@ -156,6 +180,8 @@ pub fn build(events: &str, name: &str, step: Step, expect: Expect) -> BatchItera
     let mut http = Http {
         step,
         body: Bytes::from(body),
+        events: Bytes::from(events),
+        printed: Bytes::from(printed),
         lines: records.into_iter().map(Bytes::from).collect(),
         stages,
         ingest: Ingest::sent(Principal::Listener(TRANSPORT)),
@@ -194,6 +220,11 @@ pub fn split_step(http: &mut Http) -> (u64, u64) {
     sinks::made(&http.out)
 }
 
+fn split_events_step(http: &mut Http) -> (u64, u64) {
+    http.out = split_body(&http.events);
+    sinks::made(&http.out)
+}
+
 fn depth_step(http: &mut Http) -> (u64, u64) {
     http.out = split_body(&http.body);
     http.out.retain(|record| http.stages.depth_ok(record));
@@ -210,6 +241,13 @@ pub fn route_step(http: &mut Http) -> (u64, u64) {
     http.out.clear();
     http.stages
         .route_into(split_body(&http.body), &http.ingest, &mut http.out);
+    sinks::made(&http.out)
+}
+
+fn route_lines_step(http: &mut Http) -> (u64, u64) {
+    http.out.clear();
+    http.stages
+        .route_into(split_body(&http.printed), &http.ingest, &mut http.out);
     sinks::made(&http.out)
 }
 

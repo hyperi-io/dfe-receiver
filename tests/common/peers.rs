@@ -23,6 +23,7 @@
 //! receiver on `127.0.0.1`, the same assumption the Kafka and OpenBao helpers
 //! make about the daemon.
 
+#[cfg(target_os = "linux")]
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -622,6 +623,7 @@ impl Drop for Sink {
 /// Whether process `pid` itself holds a listening TCP socket on the port of
 /// every one of `addrs`. A connection that succeeds proves less, since another
 /// process may hold the port.
+#[cfg(target_os = "linux")]
 fn listens_on(pid: u32, addrs: &[SocketAddr]) -> bool {
     let Ok(open) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
         return false;
@@ -654,6 +656,15 @@ fn listens_on(pid: u32, addrs: &[SocketAddr]) -> bool {
         })
         .collect();
     addrs.iter().all(|addr| held.contains(&addr.port()))
+}
+
+/// Whether every one of `addrs` takes a connection, where no `/proc` says
+/// which process holds it.
+#[cfg(not(target_os = "linux"))]
+fn listens_on(_pid: u32, addrs: &[SocketAddr]) -> bool {
+    addrs
+        .iter()
+        .all(|addr| std::net::TcpStream::connect(addr).is_ok())
 }
 
 /// The built receiver, started with a config file as an operator would, and

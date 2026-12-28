@@ -16,6 +16,7 @@ use bytes::Bytes;
 use scalo::grippo::format::syslog::severity_name;
 
 use crate::error::{Error, Result};
+use crate::server::json::Members;
 
 /// The `_source` this listener stamps on every record it builds.
 pub const SOURCE: &str = "gelf";
@@ -26,7 +27,11 @@ pub const SOURCE: &str = "gelf";
 /// The original GELF fields are preserved; `short_message` is also
 /// copied to `message` for consistency with other handlers.
 pub fn gelf_to_json(raw: &[u8]) -> Result<Bytes> {
-    let mut obj: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(raw)
+    // Looked at here, so that the error names no part of it.
+    if raw.trim_ascii_start().first() != Some(&b'{') {
+        return Err(Error::Validation("GELF message is not an object".into()));
+    }
+    let Members(mut obj) = serde_json::from_slice(raw)
         .map_err(|e| Error::Validation(format!("GELF JSON parse failed: {e}")))?;
 
     // Validate required fields
@@ -99,6 +104,18 @@ mod tests {
         assert_eq!(json["severity"], "info");
         assert_eq!(json["_source"], "gelf");
         assert_eq!(json["_user_id"], "123");
+    }
+
+    /// A field is forwarded as it came, whatever its keys are called.
+    #[test]
+    fn a_nested_field_is_forwarded_as_it_came() {
+        let more = serde_json::json!({ "a.b": "[1]" });
+        let raw = serde_json::json!({
+            "version": "1.1", "host": "h", "short_message": "m", "_more": more,
+        });
+        let result = gelf_to_json(raw.to_string().as_bytes()).unwrap();
+        let wanted = more.to_string();
+        assert!(String::from_utf8_lossy(&result).contains(&wanted));
     }
 
     #[test]

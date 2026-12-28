@@ -11,13 +11,7 @@
 //! Handles the primary `/ingest` endpoint for receiving JSON payloads.
 //! Supports TLS termination and mTLS client certificate validation.
 //!
-//! # Security Hardening
-//!
-//! This server is designed for internet-facing deployment with:
-//! - **Early auth rejection**: Authentication checked in middleware before body parsing
-//! - **Request body limits**: Prevents memory exhaustion from large payloads
-//! - **Request timeouts**: Prevents slow loris and connection exhaustion attacks
-//! - **TLS handshake timeout**: Prevents TLS renegotiation attacks
+//! `docs/hardening.md` lists what it refuses, and in which order.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -33,6 +27,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{MissedTickBehavior, timeout};
 use tokio_util::sync::CancellationToken;
 use tower::BoxError;
@@ -376,18 +371,9 @@ async fn serve(
         "Security limits configured"
     );
 
-    // Build router with security layers applied in correct order.
+    // The cheapest refusal comes first: rate limit, concurrency, memory, timeout,
+    // body size, auth, then pressure, behind the accept loop's IP filter.
     //
-    // LAYER ORDER (outermost to innermost, i.e. first to execute):
-    // 1. IP filter - Reject banned IPs immediately (zero work done)
-    // 2. Rate limit - Reject IPs exceeding rate (per-IP GCRA)
-    // 3. ConcurrencyLimit - Reject when too many in-flight requests
-    // 4. TimeoutLayer - Reject slow requests early (prevents slow loris)
-    // 5. RequestBodyLimitLayer - Reject oversized bodies before reading
-    // 6. Auth middleware - Reject unauthenticated requests before processing
-    // 7. Handler - Only reached by filtered, rate-limited, authenticated requests
-    //
-    // This order ensures minimal resource usage for malicious/bot requests.
     // /livez + /readyz are the whole probe surface, matching scalo. No aliases:
     // an alias that keeps answering 200 hides a probe still aimed at a retired
     // name, which is how this service's chart and image drifted apart for six
@@ -552,7 +538,7 @@ pub(crate) struct Accept {
 #[must_use]
 pub(crate) struct Admitted {
     _open: ConnectionGuard,
-    _slot: Slot,
+    _slot: OwnedSemaphorePermit,
 }
 
 impl Accept {
@@ -646,8 +632,7 @@ static ACCEPT_FAILURE_LOGGED: AtomicU64 = AtomicU64::new(0);
 /// The connection limits of one listener, from `server.connections`.
 #[derive(Clone)]
 pub(crate) struct ConnectionLimits {
-    open: Arc<AtomicUsize>,
-    max: usize,
+    places: Arc<Semaphore>,
     pub(crate) first_byte: Duration,
     pub(crate) frame: Duration,
     pub(crate) idle: Duration,
@@ -657,9 +642,12 @@ pub(crate) struct ConnectionLimits {
 
 impl ConnectionLimits {
     pub(crate) fn new(config: &crate::config::ConnectionsConfig) -> Self {
+        let places = match config.max_per_listener {
+            0 => Semaphore::MAX_PERMITS,
+            max => max.min(Semaphore::MAX_PERMITS),
+        };
         Self {
-            open: Arc::default(),
-            max: config.max_per_listener,
+            places: Arc::new(Semaphore::new(places)),
             first_byte: Duration::from_millis(config.first_byte_timeout_ms),
             frame: Duration::from_millis(config.frame_timeout_ms),
             idle: Duration::from_millis(config.idle_timeout_ms),
@@ -668,32 +656,9 @@ impl ConnectionLimits {
         }
     }
 
-    /// A place under the cap, `None` when the listener holds its most.
-    pub(crate) fn slot(&self) -> Option<Slot> {
-        let mut open = self.open.load(Ordering::Relaxed);
-        loop {
-            if self.max > 0 && open >= self.max {
-                return None;
-            }
-            match self.open.compare_exchange_weak(
-                open,
-                open + 1,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Some(Slot(Arc::clone(&self.open))),
-                Err(now) => open = now,
-            }
-        }
-    }
-}
-
-/// One connection's place under its listener's cap, given back on drop.
-pub(crate) struct Slot(Arc<AtomicUsize>);
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+    /// A place under the cap until it drops, `None` when the listener holds its most.
+    fn slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.places).try_acquire_owned().ok()
     }
 }
 
@@ -1095,9 +1060,11 @@ pub(crate) async fn run_tls_server(
 /// (memory pressure, sink failure, shutdown). This gives clients a clear
 /// backpressure signal to back off rather than accepting and dropping.
 ///
-/// With `server.acknowledgements` on, the 202 waits until every destination
-/// confirmed the records; a 503 then says they were not confirmed, and some
-/// may still land, so a resend can duplicate them.
+/// The success answer is a 200, because senders exist that take no other 2xx
+/// but 201 and 204 as delivered. With `server.acknowledgements` on it waits
+/// until every destination confirmed the records. A 503 then says they were
+/// not confirmed, and some may still land, so a resend can duplicate them. With
+/// it off, a 200 says the records were taken.
 #[inline]
 async fn ingest_handler(
     State(state): State<HttpState>,
@@ -1109,18 +1076,6 @@ async fn ingest_handler(
         principal.as_ref().map(|Extension(p)| p),
         TRANSPORT,
     ));
-    // Shed load under memory pressure.
-    if !state.pipeline.is_ready() {
-        debug!(
-            transport = "http",
-            "Request rejected -- pipeline not ready (backpressure)"
-        );
-        state.metrics.inc_requests_total("http");
-        state.metrics.inc_requests_error("http");
-        state.metrics.record_backpressure();
-        return Ok(unavailable_response("server is overloaded"));
-    }
-
     let body_len = body.len();
     debug!(
         transport = "http",
@@ -1158,7 +1113,7 @@ async fn ingest_handler(
     let estimate = |body: &[u8]| match autoparser {
         _ if is_xml => estimate::xml_records(body, &state.xml),
         Some(_) => estimate::parsed_lines(body),
-        None => estimate::json_rows(body),
+        None => estimate::batch_rows(body),
     };
     hold_parsed(&body, "batch", estimate)
         .inspect_err(|e| count_refusal(&state.metrics, TRANSPORT, e))?;
@@ -1203,7 +1158,7 @@ async fn ingest_handler(
                 "HTTP ingest request accepted"
             );
             state.metrics.inc_requests_success("http");
-            Ok(StatusCode::ACCEPTED.into_response())
+            Ok(StatusCode::OK.into_response())
         }
         Err(e) => {
             debug!(
@@ -1238,14 +1193,44 @@ async fn ingest_records(
 
 /// Split a batched ingest body into one payload per event.
 ///
-/// Covers the two shapes a single POST can carry more than one event in: a
-/// top-level JSON array, and newline-delimited JSON. Returns None for a body
-/// that is one event, which takes the unsplit path.
+/// Covers the three shapes a single POST can carry more than one event in: a
+/// top-level JSON array, an object of `events` alone, and newline-delimited
+/// JSON. Returns None for a body that is one event, which takes the unsplit
+/// path.
 ///
 /// Bytes reach sonic-rs only as a `&str`, because from a byte slice it reads
 /// keys and string values without checking they are UTF-8.
 pub fn split_batch_body(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
-    split_json_array(body).or_else(|| split_ndjson(body))
+    split_json_array(body)
+        .or_else(|| split_events_object(body))
+        .or_else(|| split_ndjson(body))
+}
+
+/// Split `{"events":[{...},{...}]}` as the array it holds. `None` for an
+/// object with another key, or with an element that is not an object.
+fn split_events_object(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
+    let array = body.slice_ref(events_array(body)?);
+    split_array(&array, |element| element.starts_with('{'))
+}
+
+/// What `events` holds where it opens as an array and `body` could be an
+/// object of it alone. Anything after that array is in here too, so only a
+/// parse says which.
+pub(crate) fn events_array(body: &[u8]) -> Option<&[u8]> {
+    let key = trim_json(body).strip_prefix(b"{")?.strip_suffix(b"}")?;
+    let colon = trim_json(key).strip_prefix(br#""events""#)?;
+    let array = trim_json(trim_json(colon).strip_prefix(b":")?);
+    array.starts_with(b"[").then_some(array)
+}
+
+/// `text` without the whitespace JSON allows around a value.
+fn trim_json(mut text: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t' | b'\n' | b'\r', rest @ ..]
+    | [rest @ .., b' ' | b'\t' | b'\n' | b'\r'] = text
+    {
+        text = rest;
+    }
+    text
 }
 
 /// One payload per non-blank line of a text body: the line's fields as JSON
@@ -1276,7 +1261,7 @@ pub fn autoparse_lines(autoparser: &Autoparser, body: &Bytes) -> Option<Result<V
 ///
 /// The deployment contract advertises NDJSON on this endpoint, but an
 /// unsplit NDJSON body fails validation as a whole and lands in the DLQ, so
-/// the client sees 202 and no data.
+/// the client sees 200 and no data.
 ///
 /// Splitting needs a rule that a pretty-printed single object cannot trip,
 /// since its lines are not JSON on their own: a body only splits when it has
@@ -1327,6 +1312,11 @@ fn split_ndjson(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
 /// `Some(Err(..))` is an array that exceeded `MAX_BATCH_EVENTS` and must be
 /// rejected rather than forwarded whole.
 pub fn split_json_array(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
+    split_array(body, |_| true)
+}
+
+/// [`split_json_array`], with `None` for an element `takes` turns down.
+fn split_array(body: &Bytes, takes: impl Fn(&str) -> bool) -> Option<Result<Vec<Bytes>>> {
     if *body.iter().find(|b| !b.is_ascii_whitespace())? != b'[' {
         return None;
     }
@@ -1342,12 +1332,16 @@ pub fn split_json_array(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
     // slice_ref needs. A &Bytes input would copy it into a FastStr first.
     let mut payloads = Vec::new();
     for element in sonic_rs::to_array_iter(text) {
+        let element = element.ok()?;
+        if !takes(element.as_raw_str()) {
+            return None;
+        }
         if payloads.len() == MAX_BATCH_EVENTS {
             return Some(Err(Error::Validation(format!(
                 "batch exceeds {MAX_BATCH_EVENTS} events"
             ))));
         }
-        payloads.push(body.slice_ref(element.ok()?.as_raw_str().as_bytes()));
+        payloads.push(body.slice_ref(element.as_raw_str().as_bytes()));
     }
     Some(Ok(payloads))
 }
@@ -1379,6 +1373,7 @@ async fn readiness_handler(State(state): State<HttpState>) -> Response {
 mod tests {
     use super::*;
     use crate::config::{AcceptedHeader, AuthConfig, BearerConfig, Config};
+    use crate::server::tls::tests::Localhost;
     use scalo::transport::AcknowledgementsConfig;
 
     /// POST one record to `/ingest` on a receiver whose only destination is a
@@ -1448,65 +1443,55 @@ mod tests {
     /// with Retry-After at shutdown, not cut off with its connection.
     #[tokio::test]
     async fn a_request_held_at_shutdown_is_answered_503() {
-        let mut config = Config::default();
-        config.kafka.brokers = vec!["192.0.2.1:9092".to_string()];
-        let shutdown = CancellationToken::new();
-        let pipeline = Arc::new(
-            PipelineState::new(SharedConfig::new(config.clone()), shutdown.clone())
+        for scheme in ["http", "https"] {
+            let shutdown = CancellationToken::new();
+            let acknowledgements = AcknowledgementsConfig::default();
+            let serving = ingest_server(&shutdown, acknowledgements, scheme == "https").await;
+            let client = reqwest::Client::builder()
+                .tls_danger_accept_invalid_certs(true)
+                .build()
+                .unwrap();
+            let url = format!("{scheme}://{}/ingest", serving.addr);
+            let request = tokio::spawn(client.post(url).body(r#"{"a":1}"#).send());
+            let taken = async {
+                while serving.accept.metrics.get_requests_total() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), taken)
                 .await
-                .unwrap(),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/ingest", listener.local_addr().unwrap());
-        let metrics = Arc::new(Metrics::default());
-        let accept = Accept {
-            ip_filter: IpFilter::from_config(&config.server.ip_filter),
-            metrics: Arc::clone(&metrics),
-            transport: TRANSPORT,
-            limits: ConnectionLimits::new(&config.server.connections),
-        };
-        let state = HttpState {
-            acks: pipeline.acks("http", AcknowledgementsConfig::default(), None),
-            pipeline: Arc::clone(&pipeline),
-            metrics,
-            auth: AuthState::new(config.server.auth.clone()),
-            ip_filter: IpFilter::from_config(&config.server.ip_filter),
-            max_body_size: config.server.max_body_size,
-            xml: Arc::new(xml::reader(&config.server.xml, config.server.max_body_size)),
-            autoparse: None,
-        };
-        let app = Router::new()
-            .route("/ingest", post(ingest_handler))
-            .with_state(state);
-        let server = tokio::spawn(run_plain_server(listener, app, accept, shutdown.clone()));
+                .expect("the handler has the request");
+            assert!(!request.is_finished(), "{scheme}: answered before shutdown");
+            shutdown.cancel();
 
-        let request = tokio::spawn(reqwest::Client::new().post(url).body(r#"{"a":1}"#).send());
-        // Long enough for the request to reach its hold.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(!request.is_finished(), "answered before shutdown");
-        shutdown.cancel();
-
-        let response = request
-            .await
-            .unwrap()
-            .expect("an answer, not a dropped connection");
-        assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-        assert!(response.headers().contains_key("retry-after"));
-        server.await.unwrap().unwrap();
+            let response = request
+                .await
+                .unwrap()
+                .expect("an answer, not a dropped connection");
+            assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+            assert!(response.headers().contains_key("retry-after"));
+            serving.task.await.unwrap().unwrap();
+        }
     }
 
-    /// A plain HTTP server for `ingest_handler` answering at enqueue, its
-    /// count of open connections, and its address.
+    /// A server for `ingest_handler`, and what a test watches on it.
+    struct Serving {
+        task: tokio::task::JoinHandle<Result<()>>,
+        accept: Accept,
+        addr: std::net::SocketAddr,
+        /// Told of each request once its headers are read.
+        begun: Arc<tokio::sync::Notify>,
+        _localhost: Localhost,
+    }
+
     async fn ingest_server(
         shutdown: &CancellationToken,
-    ) -> (
-        tokio::task::JoinHandle<Result<()>>,
-        Accept,
-        std::net::SocketAddr,
-    ) {
+        acknowledgements: AcknowledgementsConfig,
+        secure: bool,
+    ) -> Serving {
         let mut config = Config::default();
         config.kafka.brokers = vec!["192.0.2.1:9092".to_string()];
-        config.server.acknowledgements = AcknowledgementsConfig::new(false);
+        config.server.acknowledgements = acknowledgements;
         let pipeline = Arc::new(
             PipelineState::new(SharedConfig::new(config.clone()), shutdown.clone())
                 .await
@@ -1531,16 +1516,36 @@ mod tests {
             xml: Arc::new(xml::reader(&config.server.xml, config.server.max_body_size)),
             autoparse: None,
         };
+        let begun = Arc::new(tokio::sync::Notify::new());
+        let tell = Arc::clone(&begun);
         let app = Router::new()
             .route("/ingest", post(ingest_handler))
-            .with_state(state);
-        let server = tokio::spawn(run_plain_server(
-            listener,
-            app,
-            accept.clone(),
-            shutdown.clone(),
-        ));
-        (server, accept, addr)
+            .with_state(state)
+            .layer(middleware::from_fn(
+                move |request: axum::extract::Request, next: middleware::Next| {
+                    tell.notify_one();
+                    next.run(request)
+                },
+            ));
+        let localhost = Localhost::new();
+        let (accepting, stop) = (accept.clone(), shutdown.clone());
+        let task = if secure {
+            let (tls, connections) = (localhost.block(), &config.server.connections);
+            let tls = load_server_tls(&tls, connections, ServerTlsOptions::default())
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::spawn(run_tls_server(listener, app, tls, accepting, stop))
+        } else {
+            tokio::spawn(run_plain_server(listener, app, accepting, stop))
+        };
+        Serving {
+            task,
+            accept,
+            addr,
+            begun,
+            _localhost: localhost,
+        }
     }
 
     /// A request still sending its body when the drain ends is cut off with
@@ -1550,21 +1555,20 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let shutdown = CancellationToken::new();
-        let (server, accept, addr) = ingest_server(&shutdown).await;
-        let mut client = TcpStream::connect(addr).await.unwrap();
+        let serving = ingest_server(&shutdown, AcknowledgementsConfig::new(false), false).await;
+        let places = Arc::clone(&serving.accept.limits.places);
+        let free = places.available_permits();
+        let mut client = TcpStream::connect(serving.addr).await.unwrap();
         client
             .write_all(b"POST /ingest HTTP/1.1\r\nhost: x\r\ncontent-length: 7\r\n\r\n{\"a\"")
             .await
             .unwrap();
-        // Long enough for the server to be reading the body.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::timeout(Duration::from_secs(30), serving.begun.notified())
+            .await
+            .expect("the server is reading the body");
         shutdown.cancel();
-        server.await.unwrap().unwrap();
-        assert_eq!(
-            accept.limits.open.load(Ordering::Acquire),
-            0,
-            "a task is left"
-        );
+        serving.task.await.unwrap().unwrap();
+        assert_eq!(places.available_permits(), free, "a task is left");
 
         // The connection may be gone already, so neither call has to work.
         let _ = client.write_all(b":1}").await;
@@ -1578,26 +1582,28 @@ mod tests {
     #[tokio::test]
     async fn a_silent_connection_does_not_delay_the_stop() {
         let shutdown = CancellationToken::new();
-        let (server, accept, addr) = ingest_server(&shutdown).await;
-        let _silent = TcpStream::connect(addr).await.unwrap();
-        while accept.limits.open.load(Ordering::Acquire) == 0 {
+        let serving = ingest_server(&shutdown, AcknowledgementsConfig::new(false), false).await;
+        let places = Arc::clone(&serving.accept.limits.places);
+        let free = places.available_permits();
+        let _silent = TcpStream::connect(serving.addr).await.unwrap();
+        while places.available_permits() == free {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         shutdown.cancel();
 
-        tokio::time::timeout(crate::pipeline::acks::SHUTDOWN_HOLD, server)
+        tokio::time::timeout(crate::pipeline::acks::SHUTDOWN_HOLD, serving.task)
             .await
             .expect("stopped before the drain ran out")
             .unwrap()
             .unwrap();
     }
 
-    /// With acknowledgements off the same record is answered 202 once queued.
+    /// With acknowledgements off the same record is answered 200 once queued.
     #[tokio::test]
-    async fn an_ingest_at_enqueue_answers_202_before_kafka_confirms() {
+    async fn an_ingest_at_enqueue_answers_200_before_kafka_confirms() {
         let response = ingest_with_an_unreachable_broker(AcknowledgementsConfig::new(false)).await;
 
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     fn split_ok(body: &Bytes) -> Vec<Bytes> {
@@ -1703,6 +1709,86 @@ mod tests {
         assert_eq!(payloads.len(), 3);
         assert_eq!(payloads[0], Bytes::from(r#"{"a":1}"#));
         assert_eq!(payloads[2], Bytes::from(r#"{"a":3}"#));
+    }
+
+    /// An object of `events` alone splits as the array it holds, each member as
+    /// sent, and any other object stays one event. Each row: the body and the
+    /// events it holds.
+    #[test]
+    fn an_object_of_events_alone_splits_as_its_array() {
+        let rows: [(&str, Option<&[&str]>); 21] = [
+            (
+                r#"{"events":[{"a":1},{"a":2}]}"#,
+                Some(&[r#"{"a":1}"#, r#"{"a":2}"#]),
+            ),
+            (
+                " {\n \"events\" :\t[ { \"a\": 1.0 } , {\"b\":[{}]} ]\r\n}\n",
+                Some(&["{ \"a\": 1.0 }", r#"{"b":[{}]}"#]),
+            ),
+            (
+                r#"{"events":[{"id":123456789012345678901234,"a":1,"a":2}]}"#,
+                Some(&[r#"{"id":123456789012345678901234,"a":1,"a":2}"#]),
+            ),
+            (
+                r#"{"events":[{"events":[{"a":1}]}]}"#,
+                Some(&[r#"{"events":[{"a":1}]}"#]),
+            ),
+            (r#"{"events":[]}"#, Some(&[])),
+            // Another key, on either side.
+            (r#"{"events":[{"a":1}],"host":"x"}"#, None),
+            (r#"{"host":"x","events":[{"a":1}]}"#, None),
+            (r#"{"events":[{"a":1}],"events":[{"a":2}]}"#, None),
+            (r#"{"event":[{"a":1}]}"#, None),
+            (r#"{"Events":[{"a":1}]}"#, None),
+            // Not an array.
+            (r#"{"events":{"a":[1]}}"#, None),
+            (r#"{"events":null}"#, None),
+            (r#"{"events":"[]"}"#, None),
+            // A member that is not an object.
+            (r#"{"events":[{"a":1},2]}"#, None),
+            (r#"{"events":[[{"a":1}]]}"#, None),
+            (r#"{"events":["{}"]}"#, None),
+            // Not JSON.
+            (r#"{"events":[{"a":1},]}"#, None),
+            (r#"{"events":[{"a":1}]"#, None),
+            (r#"{"events":[{"a":1}]}}"#, None),
+            ("\u{c}{\"events\":[{\"a\":1}]}", None),
+            // Each line is an event.
+            (
+                "{\"events\":[{\"a\":1}]}\n{\"b\":2}",
+                Some(&[r#"{"events":[{"a":1}]}"#, r#"{"b":2}"#]),
+            ),
+        ];
+        for (body, events) in rows {
+            let body = Bytes::from(body);
+            let split = split_batch_body(&body).map(|split| split.expect("within the batch cap"));
+            assert_shares_body(&body, split.as_deref().unwrap_or_default());
+            let events: Option<Vec<Bytes>> =
+                events.map(|events| events.iter().map(|e| Bytes::from(*e)).collect());
+            assert_eq!(split, events, "{body:?}");
+        }
+    }
+
+    /// The array's own limits hold inside `events`: the count, and the nesting
+    /// each member may have.
+    #[test]
+    fn an_object_of_events_is_held_to_the_limits_of_an_array() {
+        let count = |events| {
+            Bytes::from(format!(
+                r#"{{"events":[{}]}}"#,
+                vec!["{}"; events].join(",")
+            ))
+        };
+        assert_eq!(batch_ok(&count(MAX_BATCH_EVENTS)).len(), MAX_BATCH_EVENTS);
+        let over = split_batch_body(&count(MAX_BATCH_EVENTS + 1)).expect("still a batch");
+        assert!(matches!(over, Err(Error::Validation(_))), "{over:?}");
+
+        let nested = |depth| {
+            let member = format!("{}{}", "{\"a\":".repeat(depth - 1) + "{", "}".repeat(depth));
+            Bytes::from(format!(r#"{{"events":[{member}]}}"#))
+        };
+        assert_eq!(batch_ok(&nested(MAX_PARSE_DEPTH)).len(), 1);
+        assert!(split_batch_body(&nested(MAX_PARSE_DEPTH + 1)).is_none());
     }
 
     #[test]

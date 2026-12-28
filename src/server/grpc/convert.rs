@@ -16,7 +16,8 @@
 use bytes::Bytes;
 use serde_json::json;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, brief};
+use crate::server::rows::exact;
 use crate::server::time_text::{self, Fraction};
 
 use super::pb::event;
@@ -37,8 +38,7 @@ pub fn event_wrapper_to_json(wrapper: &event::EventWrapper) -> Result<Bytes> {
     let json_bytes =
         serde_json::to_vec(&json_value).map_err(|e| Error::Validation(e.to_string()))?;
 
-    // Held at its own size, where the buffer it grew in is up to twice that.
-    Ok(Bytes::copy_from_slice(&json_bytes))
+    Ok(exact(json_bytes))
 }
 
 /// Convert a Log event to JSON.
@@ -77,7 +77,7 @@ fn metric_to_json(metric: &event::Metric) -> Result<serde_json::Value> {
     let Some((kind, value)) = metric.value.as_ref().and_then(metric_value_to_json) else {
         return Err(Error::Validation(format!(
             "Vector metric '{}' carries no value",
-            metric.name
+            brief(&metric.name)
         )));
     };
     let mut obj = serde_json::Map::new();
