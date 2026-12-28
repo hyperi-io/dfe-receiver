@@ -45,7 +45,7 @@ pub use acks::Acks;
 pub use reserve::Reservation;
 use reserve::{Growth, SMALL};
 
-use crate::buffer::rejects::{self, DeadLetter, Disposal, Keep};
+use crate::buffer::rejects::{self, DeadLetter, Disposal, Keep, Refusal};
 use crate::buffer::{
     InMemoryBuffer, InMemoryBufferStats, MemoryGuard, MemoryGuardConfig, MemoryPressure, Rejects,
     SinkBackend,
@@ -174,6 +174,9 @@ pub struct BatchOutcome {
     pub rejected: usize,
     /// The first refusal, for the answer's detail.
     pub first_rejection: Option<Error>,
+    /// The refused records no DLQ holds, of a request answered as taken because
+    /// other records in it were.
+    pub dropped: usize,
     /// The failure that stopped the batch. The record it names and every one
     /// after it were not taken.
     pub unavailable: Option<Error>,
@@ -237,6 +240,7 @@ impl BatchOutcome {
         self.accepted = 0;
         self.rejected = 0;
         self.first_rejection = None;
+        self.dropped = 0;
         self.unavailable = Some(error);
     }
 }
@@ -542,8 +546,13 @@ enum Target<'a> {
     /// Enriched and routed to the destinations the routing rules pick.
     Routed,
     /// Sent to `topic`, which the listener chose, stamped with `source` and
-    /// the receive time as a routed record is, and with no routing.
-    Topic { topic: &'a str, source: &'a str },
+    /// the receive time as a routed record is, and with no routing. `unread`
+    /// is the index of each record the listener could not read as JSON, in order.
+    Topic {
+        topic: &'a str,
+        source: &'a str,
+        unread: &'a [usize],
+    },
 }
 
 /// One request's sends: the ticket its answer is held on, the routes it was
@@ -569,6 +578,8 @@ struct Dispatch<'a> {
     bus_usage: Vec<(usize, String, u64)>,
     /// The records a destination other than the bus took.
     off_bus: Vec<usize>,
+    /// The records refused for good, kept for a request with one answer.
+    refused: Vec<Refusal>,
 }
 
 /// The retryable refusal of a held record bound for destination `name`, whose
@@ -609,6 +620,7 @@ impl<'a> Dispatch<'a> {
             usage: Usage::default(),
             bus_usage: Vec::new(),
             off_bus: Vec::new(),
+            refused: Vec::new(),
         }
     }
 
@@ -1205,16 +1217,25 @@ impl PipelineState {
     /// is held to `ingest`'s binding. On the test-only memory transport
     /// (`loader.transport: memory`, refused at startup) there is no broker and
     /// a valid record is accepted and dropped.
+    ///
+    /// `unread` is the index of each record the listener could not read as
+    /// JSON, in order. It is refused as one that is not JSON.
+    #[expect(clippy::too_many_arguments, reason = "one value from the listener")]
     pub async fn process_batch_to_topic(
         &self,
         reserved: Reservation,
         payloads: Vec<Bytes>,
+        unread: &[usize],
         topic: &str,
         source: &str,
         acks: &Acks,
         ingest: &Ingest,
     ) -> BatchOutcome {
-        let target = Target::Topic { topic, source };
+        let target = Target::Topic {
+            topic,
+            source,
+            unread,
+        };
         self.run_owned(reserved, payloads, target, ingest, (acks, None))
             .await
     }
@@ -1408,6 +1429,12 @@ impl PipelineState {
                 .process_inner(payload.clone(), target, ingest, &mut dispatch)
                 .await;
             taken.push(result.is_ok());
+            if ingest.has_one_answer()
+                && let Err(e) = &result
+                && !e.is_retryable()
+            {
+                dispatch.refused.push(Refusal::new(index, e));
+            }
             if outcome.record(result).is_break() {
                 break;
             }
@@ -1418,7 +1445,14 @@ impl PipelineState {
         if outcome.unavailable.is_none() {
             let held = std::mem::take(&mut dispatch.bus);
             let uncounted = self
-                .settle_bus(held, &dispatch.off_bus, dispatch.keep, &mut taken, outcome)
+                .settle_bus(
+                    held,
+                    &dispatch.off_bus,
+                    dispatch.keep,
+                    &mut taken,
+                    outcome,
+                    &mut dispatch.refused,
+                )
                 .await;
             for (record, org, bytes) in &dispatch.bus_usage {
                 if uncounted.contains(record) {
@@ -1426,7 +1460,32 @@ impl PipelineState {
                 }
             }
         }
+        if ingest.has_one_answer() {
+            self.settle_beside(payloads, &dispatch.refused, outcome)
+                .await;
+        }
         std::mem::take(&mut dispatch.usage)
+    }
+
+    /// Dead-letter the `refused` records of a request once others in it are
+    /// taken, so its one answer is that it was. With none taken the refusal
+    /// stands, and the sender still has every record.
+    async fn settle_beside(
+        &self,
+        payloads: &[Bytes],
+        refused: &[Refusal],
+        outcome: &mut BatchOutcome,
+    ) {
+        if refused.is_empty() || outcome.accepted == 0 || outcome.unavailable.is_some() {
+            return;
+        }
+        match self.rejects.set_aside_beside(payloads, refused).await {
+            Ok(dropped) => {
+                outcome.first_rejection = None;
+                outcome.dropped = dropped;
+            }
+            Err(e) => outcome.retry_all(e),
+        }
     }
 
     /// Settle each held record the bus queued once its delivery report is in.
@@ -1443,6 +1502,7 @@ impl PipelineState {
         keep: Keep,
         taken: &mut [bool],
         outcome: &mut BatchOutcome,
+        refused: &mut Vec<Refusal>,
     ) -> BTreeSet<usize> {
         let mut untaken = BTreeSet::new();
         let mut dead_lettered = BTreeSet::new();
@@ -1465,14 +1525,21 @@ impl PipelineState {
                         }
                         Err(e) if taken.get(record.record).copied().unwrap_or(false) => {
                             taken[record.record] = false;
+                            if !e.is_retryable() {
+                                refused.push(Refusal::new(record.record, &e));
+                            }
                             outcome.untake(e);
                             untaken.insert(record.record);
                         }
                         Err(_) => {}
                     }
                 }
-                // Not delivered: the piece, dropped, holds the request for a retry.
-                Err(_) => {}
+                // Not delivered, so the whole request is the sender's to resend.
+                Err(_) => {
+                    outcome
+                        .unavailable
+                        .get_or_insert_with(|| Error::Transport("delivery not confirmed".into()));
+                }
             }
         }
         for record in off_bus.iter().chain(&delivered) {
@@ -1495,6 +1562,13 @@ impl PipelineState {
 
         // Validation, routing and stamping parse lazily, so depth is settled first.
         depth::admit(&payload, MAX_PARSE_DEPTH, self.metrics.as_deref())?;
+
+        if let Target::Topic { unread, .. } = target
+            && unread.binary_search(&dispatch.record).is_ok()
+        {
+            self.count_validation_failure(ValidationFailureReason::InvalidJson);
+            return Err(Error::Validation(validation::NOT_JSON.into()));
+        }
 
         // Validate (read guard dropped before any .await)
         let validation = self.validator.read().validate(&payload);
@@ -1550,7 +1624,7 @@ impl PipelineState {
             Target::Routed => self.process_routed(payload, ingest, dispatch).await,
             // The memory transport has no broker for a topic the listener picked.
             Target::Topic { .. } if self.kafka.is_none() && dispatch.discards() => Ok(()),
-            Target::Topic { topic, source } => {
+            Target::Topic { topic, source, .. } => {
                 let decoded = payload.len() as u64;
                 let routes = dispatch.routes;
                 let (payload, org) = routes.router.stamp_for_topic(
@@ -3479,7 +3553,7 @@ mod tests {
         let ingest = http();
         let send = |topic: &'static str| {
             let (reserved, records) = (state.reservation(), record.to_vec());
-            state.process_batch_to_topic(reserved, records, topic, "source", &acks, &ingest)
+            state.process_batch_to_topic(reserved, records, &[], topic, "source", &acks, &ingest)
         };
 
         let first = tokio::time::timeout(Duration::from_secs(10), send("absent_land"))
@@ -4019,6 +4093,7 @@ mod tests {
                 .process_batch_to_topic(
                     state.reservation(),
                     vec![body],
+                    &[],
                     "t_land",
                     "t",
                     &holding(&state),
@@ -4069,6 +4144,7 @@ mod tests {
                 .process_batch_to_topic(
                     state.reservation(),
                     vec![record.clone()],
+                    &[],
                     "t_land",
                     "t",
                     &holding(&state),
@@ -5238,6 +5314,7 @@ mod tests {
                     .process_batch_to_topic(
                         state.reservation(),
                         vec![nested(depth)],
+                        &[],
                         "deep_land",
                         "deep",
                         &holding(&state),

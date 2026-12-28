@@ -229,7 +229,7 @@ A listener holds at most a quarter of the memory limit in unanswered bytes, 256 
 
 No listener answers success for a record the pipeline did not take: a sender that reads a false success discards the record, and nothing downstream can recover it. A failure is final only when the record itself is at fault -- malformed, over a destination's size ceiling, or sent without valid credentials. Anything else tells the sender to retry, in its protocol's terms, and a batch stops at the first record not taken. The sender resends the whole request, so the records taken before it arrive twice: duplicates, never loss.
 
-A delivery report that rejects the record itself for good -- the same codes that take a spooled record off the spool, below -- is answered exactly as librdkafka refusing it at enqueue is. The sender is told it was accepted once the DLQ holds it, that it was rejected (400 on HTTP) where no DLQ can, and to retry where the DLQ rejects the write. Neither path is retried forever. A listener answering at enqueue gives the same answer for a record librdkafka rejects at enqueue. A dead-lettered record adds nothing to `usage_ingested_bytes_total`, unless its sender was answered before the destination rejected it.
+A delivery report that rejects the record itself for good -- the same codes that take a spooled record off the spool, below -- is answered exactly as librdkafka refusing it at enqueue is. The sender is told it was accepted once the DLQ holds it, that it was rejected (400 on HTTP, unless other records in the body were taken) where no DLQ can, and to retry where the DLQ rejects the write. Neither path is retried forever. A listener answering at enqueue gives the same answer for a record librdkafka rejects at enqueue. A dead-lettered record adds nothing to `usage_ingested_bytes_total`, unless its sender was answered before the destination rejected it.
 
 ## Answers given at enqueue
 
@@ -241,7 +241,7 @@ After a size refusal each record of the batch is sent once more on its own. Any 
 
 ## The dead-letter queue
 
-The file DLQ keeps a record whole up to just under three quarters of `routing.dlq.file_max_bytes`, 24 MiB by default, and never less than 1 KiB. A Kafka-only DLQ keeps 512 KiB of a payload. A longer record is cut to that where its sender was already answered, or sends on a protocol with no refusal (syslog, GELF, Lumberjack, Fluent Forward). Any other sender hears it rejected.
+The file DLQ keeps a record whole up to just under three quarters of `routing.dlq.file_max_bytes`, 24 MiB by default, and never less than 1 KiB. A Kafka-only DLQ keeps 512 KiB of a payload. A longer record is cut to that where its sender was already answered, sends on a protocol with no refusal (syslog, GELF, Lumberjack, Fluent Forward), or posted it in a body where another record was taken. Any other sender hears it rejected.
 
 A Fluent Forward message that isn't one, and an entry that isn't a time and a map, go to the DLQ as they came. An entry past the memory one request may take goes as its first 4 KiB. The ack follows once the DLQ has them, or once they count in `receiver_records_dropped_total{reason="rejected"}` where no DLQ can hold them. The connection closes on a value that isn't an array, once that one is kept. It closes on bytes that aren't MessagePack too, and those aren't kept.
 

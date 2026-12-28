@@ -7,7 +7,9 @@ How the receiver's shared path works: what it rejects, how a record is routed, w
 - A body that is not JSON: 400, counted on `receiver_validation_failures_total{reason="invalid_json"}`.
 - JSON nested deeper than 64 levels: 400, before any parse reads it.
 - Valid JSON that is not an object (an array, string, number, bool or null): 400, counted as `reason="not_an_object"`.
-- A record missing a field `validation.required_fields` names: to the DLQ or refused, per `validation.dlq_on_invalid`.
+- A record missing a field `validation.required_fields` names: to the DLQ or refused, per `validation.dlq_on_invalid`. Where that says the DLQ and the DLQ is off, it is stored like any other record.
+
+In an `/ingest` or webhook body of several records, one of these beside a record that was taken goes to the DLQ with its reason, whatever `validation.dlq_on_invalid` says, and the answer is 200. With the DLQ off a record that would be refused by itself is counted dropped.
 
 JSON is the one payload format. MessagePack, supported in DFE/XDR 2.0 and 2.1, was dropped in DFE 2.2: the JSON path (SIMD parsing with sonic-rs, zstd on the wire) left it no CPU saving. Fluent Forward is still accepted, and converted to JSON here.
 
@@ -31,7 +33,7 @@ A record the pipeline could not take -- memory pressure, a full queue, a destina
 
 | Listener | Could not take | Refused for good | The protocol rule behind it |
 |---|---|---|---|
-| HTTP `/ingest`, webhook | 503, `Retry-After: 5` | 400 | RFC 9110 15.6.4: 503 is a temporary condition, and `Retry-After` says when to come back |
+| HTTP `/ingest`, webhook | 503, `Retry-After: 5` | 400 when no record in the body is stored or dead-lettered, else 200 with the record in the DLQ, or counted dropped with the DLQ off | RFC 9110 15.6.4: 503 is a temporary condition, and `Retry-After` says when to come back |
 | Splunk HEC | 503, code 9 "Server is busy", `Retry-After` | 400, code 6 "Invalid data format" | Splunk answers 503 code 9 when its queue cannot take a payload. HEC senders such as the OpenTelemetry Collector's exporter retry 429 and 503, honouring `Retry-After`, and treat 400, 401 and 403 as permanent |
 | Prometheus Remote Write | 503, `Retry-After` | 400 | Remote Write 1.0: senders MUST retry a 5xx and MUST NOT retry a 2xx or a 4xx other than 429 |
 | OTLP gRPC | `UNAVAILABLE` | OK with `partial_success`, or `INVALID_ARGUMENT` when every record is refused | OTLP: `UNAVAILABLE` is retryable, `INTERNAL` is not, and a client MUST NOT retry an export with `partial_success` populated |

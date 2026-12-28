@@ -45,7 +45,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::{Config, WebhookBody, WebhookCallerConfig, WebhookConfig};
 use crate::error::{Error, Result, brief, unavailable_response};
-use crate::metrics::Metrics;
+use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::{Acks, BatchOutcome, PipelineState};
 use crate::server::auth::record_auth_failure;
 use crate::server::charged::{count_refusal, hold_parsed, take_here};
@@ -57,7 +57,7 @@ use crate::server::tls::load_server_tls;
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::tenancy::{Ingest, Principal};
 use crate::validation::depth::{self, MAX_BATCH_DEPTH, MAX_PARSE_DEPTH};
-use crate::validation::{NOT_AN_OBJECT, is_json_object};
+use crate::validation::is_json_object;
 
 use self::auth::{AuthFailure, CallerAuth};
 
@@ -155,84 +155,81 @@ impl Caller {
         })
     }
 
-    /// Check and filter every record before any is delivered, so one bad
-    /// element refuses the whole request with nothing on the topic and the
-    /// sender's retry duplicates nothing.
+    /// Filter every record before any is delivered. One that is not a JSON
+    /// object, or that the filter can't read as JSON, is kept for the pipeline
+    /// to refuse.
     ///
     /// # Errors
     ///
-    /// [`Unpreparable::Record`] for an element that is not a JSON object, or
-    /// not JSON at all under a filter. [`Unpreparable::Filter`] for a record
-    /// the filter could not judge: a record it was never going to deliver must
-    /// not be acknowledged, so the request is refused and none is prepared.
-    fn prepare(&self, records: Vec<Bytes>) -> std::result::Result<Prepared, Unpreparable> {
-        let mut prepared = Vec::with_capacity(records.len());
-        let mut dropped = 0usize;
+    /// Why the filter could not judge a record: one it was never going to
+    /// deliver must not be acknowledged, so the request is refused and none is
+    /// prepared.
+    fn prepare(&self, records: Vec<Bytes>) -> std::result::Result<Prepared, String> {
+        let mut prepared = Prepared {
+            records: Vec::with_capacity(records.len()),
+            unread: Vec::new(),
+            dropped: 0,
+        };
         for record in records {
-            if !is_json_object(&record) {
-                return Err(Unpreparable::Record(Error::Validation(
-                    NOT_AN_OBJECT.into(),
-                )));
+            if is_json_object(&record) {
+                match self.verdict(&record)? {
+                    Verdict::Keep => {}
+                    Verdict::Drop => {
+                        prepared.dropped += 1;
+                        continue;
+                    }
+                    Verdict::Unread => prepared.unread.push(prepared.records.len()),
+                }
             }
-            if !self.keeps(&record)? {
-                dropped += 1;
-                continue;
-            }
-            prepared.push(record);
+            prepared.records.push(record);
         }
-        Ok(Prepared {
-            records: prepared,
-            dropped,
-        })
+        Ok(prepared)
     }
 
     /// The filter's verdict on one record: a boolean as itself, a number by
     /// non-zero. A filter that errors on the record, or answers with anything
-    /// else, is a failure and not a drop.
-    fn keeps(&self, record: &[u8]) -> std::result::Result<bool, Unpreparable> {
+    /// else, is a failure and not a drop. The cause is logged, not sent: it
+    /// names the receiver's own configuration.
+    fn verdict(&self, record: &[u8]) -> std::result::Result<Verdict, String> {
         let Some(expression) = &self.filter else {
-            return Ok(true);
+            return Ok(Verdict::Keep);
         };
         let Ok(Members(map)) = serde_json::from_slice(record) else {
-            return Err(Unpreparable::Record(Error::Validation(
-                "record_not_json".into(),
-            )));
+            return Ok(Verdict::Unread);
         };
-        match expression.evaluate(&map) {
-            Ok(serde_json::Value::Bool(b)) => Ok(b),
-            Ok(serde_json::Value::Number(n)) => Ok(n.as_f64().is_some_and(|f| f != 0.0)),
+        let kept = match expression.evaluate(&map) {
+            Ok(serde_json::Value::Bool(b)) => b,
+            Ok(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0),
             // The answer can be a field of the record, so its type is named and not its text.
-            Ok(serde_json::Value::Null) => Err(Unpreparable::answered("null")),
-            Ok(serde_json::Value::String(_)) => Err(Unpreparable::answered("a string")),
-            Ok(serde_json::Value::Array(_)) => Err(Unpreparable::answered("an array")),
-            Ok(serde_json::Value::Object(_)) => Err(Unpreparable::answered("an object")),
-            Err(e) => Err(Unpreparable::Filter(brief(e))),
-        }
+            Ok(serde_json::Value::Null) => return Err(no_verdict("null")),
+            Ok(serde_json::Value::String(_)) => return Err(no_verdict("a string")),
+            Ok(serde_json::Value::Array(_)) => return Err(no_verdict("an array")),
+            Ok(serde_json::Value::Object(_)) => return Err(no_verdict("an object")),
+            Err(e) => return Err(brief(e)),
+        };
+        Ok(if kept { Verdict::Keep } else { Verdict::Drop })
     }
 }
 
-/// Why a request's records could not be prepared for delivery.
-#[derive(Debug)]
-enum Unpreparable {
-    /// A record at fault, answered with its own error.
-    Record(Error),
-    /// The caller's filter could not judge a record. The cause is logged, not
-    /// sent: it names the receiver's own configuration.
-    Filter(String),
+/// Why a filter that answered with `what` could not judge a record.
+fn no_verdict(what: &str) -> String {
+    format!("answered {what}, not a boolean or a number")
 }
 
-impl Unpreparable {
-    /// The filter answered with `what`, which is no verdict.
-    fn answered(what: &str) -> Self {
-        Self::Filter(format!("answered {what}, not a boolean or a number"))
-    }
+/// What a caller's filter makes of one record.
+enum Verdict {
+    Keep,
+    Drop,
+    /// It does not read as JSON, so the filter can't judge it.
+    Unread,
 }
 
-/// The records of one request ready for delivery, and how many the filter
-/// dropped.
+/// The records of one request ready for delivery, the index of each the filter
+/// could not read, and how many it dropped.
 #[derive(Debug)]
 struct Prepared {
     records: Vec<Bytes>,
+    unread: Vec<usize>,
     dropped: usize,
 }
 
@@ -513,14 +510,14 @@ async fn webhook_handler(
     }
     drop(body);
 
-    let Prepared { records, dropped } = match caller.prepare(records) {
+    let Prepared {
+        records,
+        unread,
+        dropped,
+    } = match caller.prepare(records) {
         Ok(prepared) => prepared,
-        Err(Unpreparable::Record(e)) => {
-            state.metrics.inc_requests_error(TRANSPORT);
-            return e.into_response();
-        }
         // A 5xx, so the sender keeps the request and the failure shows on its side.
-        Err(Unpreparable::Filter(cause)) => {
+        Err(cause) => {
             state.metrics.inc_requests_error(TRANSPORT);
             if scalo::logger::log_sampled(&FILTER_FAILURES, 100) {
                 warn!(caller = %caller.name, error = %cause, "webhook filter could not judge a record; request refused (1 in 100)");
@@ -534,13 +531,14 @@ async fn webhook_handler(
     };
 
     // The caller is the credential: its name binds its records to their orgs.
-    let ingest = Ingest::sent(Principal::Credential(Arc::clone(&caller.name)));
+    let ingest = Ingest::sent(Principal::Credential(Arc::clone(&caller.name))).with_one_answer();
     let start = std::time::Instant::now();
     let outcome = state
         .pipeline
         .process_batch_to_topic(
             take_here(&state.pipeline),
             records,
+            &unread,
             &caller.topic,
             &caller.name,
             &state.acks,
@@ -560,6 +558,9 @@ async fn webhook_handler(
         duration_us = elapsed.as_micros(),
         "webhook request sent on"
     );
+    state
+        .metrics
+        .add_records_dropped(TRANSPORT, DropReason::Rejected, outcome.dropped as u64);
     answer(&state.metrics, caller, outcome)
 }
 
@@ -619,13 +620,20 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_element_refuses_the_whole_request_before_any_delivery() {
-        let records = vec![Bytes::from(r#"{"a":1}"#), Bytes::from("5")];
-        let err = array_caller(None).prepare(records).unwrap_err();
-        assert!(
-            matches!(err, Unpreparable::Record(Error::Validation(ref reason)) if reason == "record_not_an_object"),
-            "{err:?}"
-        );
+    fn a_bad_element_is_left_for_the_pipeline_to_refuse() {
+        // The filter's reader refuses the last one's lone surrogate.
+        let records = [r#"{"a":1}"#, "5", r#"{"a":0}"#, r#"{"a":"\ud83d"}"#];
+        for (filter, kept, unread) in [
+            (None, vec![0, 1, 2, 3], vec![]),
+            (Some("a == 1"), vec![0, 1, 3], vec![2]),
+        ] {
+            let prepared = array_caller(filter)
+                .prepare(records.map(Bytes::from).to_vec())
+                .unwrap();
+            let want: Vec<Bytes> = kept.iter().map(|&at| Bytes::from(records[at])).collect();
+            assert_eq!(prepared.records, want, "{filter:?}");
+            assert_eq!(prepared.unread, unread, "{filter:?}");
+        }
     }
 
     #[test]
@@ -641,10 +649,7 @@ mod tests {
                 .prepare(vec![Bytes::from(record)])
                 .unwrap_err();
             let want = format!("answered {what}, not a boolean or a number");
-            assert!(
-                matches!(&refused, Unpreparable::Filter(why) if *why == want),
-                "{filter}: {refused:?}"
-            );
+            assert_eq!(refused, want, "{filter}");
         }
     }
 

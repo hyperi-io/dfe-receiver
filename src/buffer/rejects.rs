@@ -23,11 +23,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use scalo::dlq::{DEFAULT_MAX_PAYLOAD_BYTES, Dlq, DlqEntry, DlqError};
 use scalo::transport::{DeadLetterReason, DeliveryStatus, PieceFinalizer};
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use tracing::{error, warn};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, brief};
 use crate::metrics::Metrics;
+use crate::routing;
 use crate::sink::Sent;
+use crate::validation::depth::{MAX_PARSE_DEPTH, json_depth_within};
 
 /// Sampled log counter for refused records (logs the first, then 1 in 100).
 static REJECTED: AtomicU64 = AtomicU64::new(0);
@@ -38,6 +42,34 @@ static DLQ_REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// Sampled log counter for dead letters no DLQ backend can hold.
 static UNWRITABLE: AtomicU64 = AtomicU64::new(0);
+
+/// Sampled log counter for requests answered as taken whose refused records
+/// had no DLQ to go to.
+static DROPPED_BESIDE: AtomicU64 = AtomicU64::new(0);
+
+/// Most dead letters one confirmed write of [`Rejects::set_aside_beside`] takes.
+const BESIDE_RECORDS: usize = 1000;
+
+/// Payload bytes past which that write takes no more of them.
+const BESIDE_BYTES: usize = 1024 * 1024;
+
+/// One record of a request, refused for good.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    /// Its index in the request.
+    record: usize,
+    reason: String,
+}
+
+impl Refusal {
+    pub(crate) fn new(record: usize, error: &Error) -> Self {
+        let reason = match error {
+            Error::Validation(reason) | Error::Rejected(reason) => brief(reason),
+            other => brief(other),
+        };
+        Self { record, reason }
+    }
+}
 
 /// What became of a refused record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +284,77 @@ impl Rejects {
         }
     }
 
+    /// Dead-letter the `refused` records of a request, `payloads`, whose other
+    /// records were taken, once the DLQ confirms them. Returns how many were
+    /// dropped: every one with no DLQ configured, else those no backend can hold.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Transport`] when the DLQ did not confirm a write.
+    pub(crate) async fn set_aside_beside(
+        &self,
+        payloads: &[Bytes],
+        refused: &[Refusal],
+    ) -> Result<usize> {
+        let Some(dlq) = &self.dlq else {
+            if scalo::logger::log_sampled(&DROPPED_BESIDE, 100) {
+                error!(
+                    records = refused.len(),
+                    total = DROPPED_BESIDE.load(Ordering::Relaxed),
+                    "Dropped a request's refused records, its others taken: no DLQ is configured (logged 1 in 100)"
+                );
+            }
+            return Ok(refused.len());
+        };
+        let mut dropped = 0;
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        for refusal in refused {
+            let entry = sent_entry(&payloads[refusal.record], &refusal.reason);
+            let (entry, unwritable) = as_written(dlq, entry, Keep::Start);
+            if let Some(unwritable) = unwritable {
+                count_unwritable(&unwritable.to_string(), None);
+                dropped += 1;
+                continue;
+            }
+            bytes += entry.payload.len();
+            batch.push(entry);
+            if batch.len() == BESIDE_RECORDS || bytes >= BESIDE_BYTES {
+                dropped += self.write_beside(dlq, std::mem::take(&mut batch)).await?;
+                bytes = 0;
+            }
+        }
+        if !batch.is_empty() {
+            dropped += self.write_beside(dlq, batch).await?;
+        }
+        Ok(dropped)
+    }
+
+    /// Write `batch` and wait for the DLQ to hold it. Returns how many of it
+    /// the broker refused for their size, which no retry can land.
+    async fn write_beside(&self, dlq: &Dlq, batch: Vec<DlqEntry>) -> Result<usize> {
+        let written = batch.len();
+        let lost = match dlq.write_confirmed(batch).await {
+            Ok(()) => 0,
+            Err(DlqError::Refused(refused)) => {
+                for _ in 0..refused.len() {
+                    count_unwritable("the broker refused it for its size", None);
+                }
+                refused.len()
+            }
+            Err(e) => {
+                log_dlq_refusal(&e, "");
+                return Err(dlq_refused());
+            }
+        };
+        if let Some(metrics) = &self.metrics {
+            for _ in lost..written {
+                metrics.inc_messages_dlq();
+            }
+        }
+        Ok(lost)
+    }
+
     /// Settle a refused record of a held request.
     ///
     /// With a DLQ the piece reports `Rejected` once the DLQ confirmed as much
@@ -342,6 +445,42 @@ fn entry(topic: &str, payload: &Bytes, reason: &str) -> DlqEntry {
     } else {
         entry.with_destination(topic)
     }
+}
+
+/// The `_org_id` a DLQ entry would copy from its payload.
+#[derive(Deserialize)]
+struct Claim {
+    #[serde(rename = "_org_id")]
+    org: Option<IgnoredAny>,
+}
+
+/// The DLQ entry for a record as its sender wrote it, naming no `_org_id`: a
+/// dead letter skips the clamp, so the sender's would stand.
+fn sent_entry(payload: &Bytes, reason: &str) -> DlqEntry {
+    let claims = |record: &[u8]| {
+        // A derived struct reads an array too, `[7]` as its first field.
+        record.trim_ascii_start().starts_with(b"{")
+            && serde_json::from_slice::<Claim>(record).is_ok_and(|c| c.org.is_some())
+    };
+    let mut record = payload.clone();
+    // Stripping parses the record, so one nested too deep keeps its bytes.
+    if claims(&record)
+        && json_depth_within(&record, MAX_PARSE_DEPTH)
+        && let Ok(stripped) = routing::strip_org_id(record.clone())
+    {
+        record = stripped;
+    }
+    let mut entry = DlqEntry::new("receiver", reason, record.to_vec());
+    // scalo reads a header out of a whole object, marked truncated or not, when
+    // it caps a long one. Short its closing brace there is none to read.
+    if claims(&record) {
+        entry
+            .payload
+            .truncate(record.iter().rposition(|&b| b == b'}').unwrap_or_default());
+        entry.truncated = true;
+        entry.original_bytes = Some(record.len());
+    }
+    entry
 }
 
 /// DLQ fixtures shared by the buffer tests.
@@ -501,6 +640,7 @@ impl metrics::Recorder for CountedKeys {
 #[cfg(test)]
 mod tests {
     use tokio_util::sync::CancellationToken;
+    use tracing_subscriber::layer::SubscriberExt;
 
     use super::test_dlq::{self, file_dlq, refusing_dlq};
     use super::*;
@@ -548,6 +688,148 @@ mod tests {
         assert_eq!(entry["reason"], "destination refused the record");
         assert_eq!(entry["destination"], "events");
         assert_eq!(entry["_json"], serde_json::json!({"x": 1}));
+    }
+
+    /// A sender's `_org_id` names no org on its dead letter, and every other
+    /// byte it sent is kept.
+    #[test]
+    fn a_record_kept_as_sent_names_no_org() {
+        let deep = format!(
+            r#"{{"_org_id":"victim","a":{}1{}}}"#,
+            "[".repeat(MAX_PARSE_DEPTH),
+            "]".repeat(MAX_PARSE_DEPTH)
+        );
+        let twice = r#"{"_org_id":"victim","_org_id":"victim"}"#;
+        for (sent, kept, marked) in [
+            (r#"{"_org_id":"victim","m":0}"#, r#"{"m":0}"#, false),
+            (r#"{"m":0}"#, r#"{"m":0}"#, false),
+            (r#"{"_org_id":"victim""#, r#"{"_org_id":"victim""#, false),
+            (twice, twice, false),
+            ("5", "5", false),
+            ("[7]", "[7]", false),
+            (&deep, &deep[..deep.len() - 1], true),
+        ] {
+            let entry = sent_entry(&Bytes::from(sent.to_string()), "refused");
+            assert_eq!(entry.payload, kept.as_bytes(), "{sent}");
+            assert_eq!(entry.truncated, marked, "{sent}");
+            assert_eq!(entry.original_bytes, marked.then_some(sent.len()), "{sent}");
+            let written = serde_json::to_value(&entry).unwrap();
+            assert!(written.get("_org_id").is_none(), "{sent}: {written}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_dead_letter_carries_no_sender_org() {
+        let dlq = test_dlq::kafka_only_dlq(true);
+        let cap = scalo::dlq::DEFAULT_MAX_PAYLOAD_BYTES;
+        // Over half the cap, where scalo reads a header, and over the cap,
+        // where it also cuts.
+        for pad in [cap / 2, cap] {
+            let sent = format!(
+                r#"{{"_org_id":"victim","pad":"{}","a":{}1{}}}"#,
+                "x".repeat(pad),
+                "[".repeat(MAX_PARSE_DEPTH),
+                "]".repeat(MAX_PARSE_DEPTH)
+            );
+            let entry = sent_entry(&Bytes::from(sent), "refused");
+            let (entry, unwritable) = as_written(&dlq, entry, Keep::Start);
+            assert!(unwritable.is_none(), "{pad}: {unwritable:?}");
+            // Every write into the DLQ caps the entry again.
+            let written = serde_json::to_value(dlq.cap(entry)).unwrap();
+            assert_eq!(written["truncated"], true, "{pad}");
+            assert!(written.get("_org_id").is_none(), "{pad}");
+        }
+    }
+
+    /// Puts a file where the DLQ's directory is once `after` entries are
+    /// written, so every later write fails.
+    struct BreakAfter {
+        dir: std::path::PathBuf,
+        after: u64,
+        written: AtomicU64,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for BreakAfter {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _context: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Count(u64);
+            impl tracing::field::Visit for Count {
+                fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                    if field.name() == "count" {
+                        self.0 = value;
+                    }
+                }
+                fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+            }
+            if event.metadata().target() != "scalo::dlq::file" {
+                return;
+            }
+            let mut count = Count(0);
+            event.record(&mut count);
+            let before = self.written.fetch_add(count.0, Ordering::Relaxed);
+            if before < self.after && before + count.0 >= self.after {
+                std::fs::remove_dir_all(&self.dir).unwrap();
+                std::fs::write(&self.dir, b"not a directory").unwrap();
+            }
+        }
+    }
+
+    /// A DLQ that takes the first write of a request and fails the next is an
+    /// error the sender retries on.
+    #[tokio::test]
+    async fn a_dlq_that_fails_part_way_is_a_retry() {
+        let records = BESIDE_RECORDS + 1;
+        let payloads: Vec<Bytes> = (0..records).map(|n| Bytes::from(n.to_string())).collect();
+        let refused: Vec<Refusal> = (0..records)
+            .map(|n| Refusal::new(n, &Error::Validation("record_not_an_object".into())))
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let rejects = Rejects::new(Some(file_dlq(dir.path())), Some(Arc::clone(&metrics)));
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(BreakAfter {
+                dir: dir.path().join("receiver"),
+                after: BESIDE_RECORDS as u64,
+                written: AtomicU64::new(0),
+            }));
+
+        let failed = rejects.set_aside_beside(&payloads, &refused).await;
+
+        assert!(failed.unwrap_err().is_retryable());
+        assert_eq!(metrics.get_messages_dlq(), BESIDE_RECORDS as u64);
+    }
+
+    /// Every refused record of a request is written, in order, however many
+    /// writes they take. A DLQ that fails is an error the sender retries on.
+    #[tokio::test]
+    async fn refused_records_beside_taken_ones_are_all_dead_lettered() {
+        let records = 2 * BESIDE_RECORDS + 1;
+        let payloads: Vec<Bytes> = (0..=records).map(|n| Bytes::from(n.to_string())).collect();
+        // The first was taken.
+        let refused: Vec<Refusal> = (1..=records)
+            .map(|n| Refusal::new(n, &Error::Validation("record_not_an_object".into())))
+            .collect();
+
+        let dir = tempfile::tempdir().unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let rejects = Rejects::new(Some(file_dlq(dir.path())), Some(Arc::clone(&metrics)));
+        let dropped = rejects.set_aside_beside(&payloads, &refused).await.unwrap();
+        assert_eq!(dropped, 0);
+        assert_eq!(metrics.get_messages_dlq(), records as u64);
+        let written = std::fs::read_to_string(dir.path().join("receiver/dlq.ndjson")).unwrap();
+        let landed: Vec<Vec<u8>> = written
+            .lines()
+            .map(|line| serde_json::from_str::<DlqEntry>(line).unwrap().payload)
+            .collect();
+        assert_eq!(landed, payloads[1..]);
+
+        let refusing = tempfile::tempdir().unwrap();
+        let rejects = Rejects::new(Some(refusing_dlq(refusing.path())), None);
+        let failed = rejects.set_aside_beside(&payloads, &refused).await;
+        assert!(failed.unwrap_err().is_retryable());
     }
 
     /// Run `future` on a runtime of this thread, counted by `recorder`.

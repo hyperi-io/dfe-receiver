@@ -93,6 +93,7 @@ pub struct Ingest {
     principal: Principal,
     stamp: Option<&'static str>,
     hears_refusals: bool,
+    one_answer: bool,
 }
 
 impl Ingest {
@@ -103,6 +104,7 @@ impl Ingest {
             principal,
             stamp: None,
             hears_refusals: true,
+            one_answer: false,
         }
     }
 
@@ -115,6 +117,7 @@ impl Ingest {
             principal,
             stamp: Some(stamp),
             hears_refusals: true,
+            one_answer: false,
         }
     }
 
@@ -126,6 +129,23 @@ impl Ingest {
             hears_refusals: false,
             ..self
         }
+    }
+
+    /// The same for a protocol whose one answer covers every record of a
+    /// request. A record refused for good beside one that was taken is
+    /// dead-lettered, because a refusal would have the sender resend both.
+    #[must_use]
+    pub fn with_one_answer(self) -> Self {
+        Self {
+            one_answer: true,
+            ..self
+        }
+    }
+
+    /// Whether one answer covers every record of a request.
+    #[must_use]
+    pub fn has_one_answer(&self) -> bool {
+        self.one_answer
     }
 
     /// Whether the sender can be told a record is refused for good.

@@ -484,9 +484,10 @@ raw_capture:
 #   _raw_truncated: true   the tail was dropped to respect max_bytes
 #   _raw_lossy: true       invalid UTF-8 was replaced with U+FFFD
 
-# JSON is the only payload format: a body that is not JSON is refused with a
-# 400 and counted, never sent to the DLQ. dlq_on_invalid decides only what
-# happens to JSON that is missing a required field.
+# JSON is the only payload format: a record that is not JSON is refused with a
+# 400 and counted. In a body where another record was taken it goes to the DLQ
+# instead and the answer is 200. dlq_on_invalid decides only what happens to
+# JSON that is missing a required field.
 validation:
   required_fields: []
   dlq_on_invalid: true

@@ -225,9 +225,7 @@ webhook:
       filter: 'severity == "critical" || severity == "high"'
 ```
 
-`body: array` checks, filters and stamps every element before delivering any of
-them, so one element that is not an object rejects the whole request with
-nothing on the topic. A sender that retries therefore duplicates nothing.
+`body: array` delivers the good elements and sends each bad one, such as one that is not an object, to the DLQ with its reason. The answer is 200, so the sender does not retry and duplicates nothing. With the DLQ off a bad element is counted on `receiver_records_dropped_total{transport="webhook",reason="rejected"}`. When every element is bad the answer is 400 and nothing is delivered.
 
 The CEL filter is compiled at load, so a malformed expression is a startup
 error rather than a per-request surprise. A record the filter drops still
@@ -244,8 +242,8 @@ On the shared listener the caller's secret is the one credential needed --
 
 | Status | Meaning | `error` field |
 |---|---|---|
-| 200 | Every record confirmed, or taken where `webhook.acknowledgements.enabled` is `false`, including a record the filter dropped | -- |
-| 400 | The body format is wrong for the declared `body`, or validation refused a record for good | `body_not_an_array`, `record_not_an_object`, or the validation reason |
+| 200 | Every good record confirmed, or taken where `webhook.acknowledgements.enabled` is `false`. The filter may have dropped others, and a bad one beside them is in the DLQ | -- |
+| 400 | The body format is wrong for the declared `body`, or every record was refused for good | `body_not_an_array`, `record_not_an_object`, or the validation reason |
 | 401 | Authentication failed | `missing_signature`, `invalid_signature`, `missing_timestamp`, `invalid_timestamp`, `stale_signature`, `missing_auth_header`, `invalid_header_value` |
 | 404 | No caller of that name is declared | `unknown_caller` |
 | 413 | Over `webhook.max_body_size`, counted and never sent to the DLQ | -- |

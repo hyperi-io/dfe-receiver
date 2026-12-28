@@ -121,7 +121,7 @@ A handler that can't hand a record on, because of memory pressure or a full queu
 - `receiver_requests_total` and `receiver_request_duration_seconds`, by `transport`: traffic and answer time per protocol.
 - `receiver_parse_failures_total`: bodies a decoder couldn't read.
 - `receiver_auth_failures_total`: refused credentials.
-- `receiver_records_dropped_total`: records gone with no way to tell the sender, on the protocols with no answer.
+- `receiver_records_dropped_total`: records gone with no way to tell the sender: on the protocols with no answer, and with the DLQ off in an HTTP or webhook body where another record was taken.
 
 ## Related
 

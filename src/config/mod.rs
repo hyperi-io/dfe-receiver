@@ -2414,8 +2414,9 @@ impl WebhookConfig {
 
 /// Validation configuration.
 ///
-/// JSON is the only payload format: a body that is not JSON is refused with a
-/// 400 and counted, never sent to the DLQ.
+/// JSON is the only payload format: a record that is not JSON is refused with a
+/// 400 and counted. In a body where another record was taken it goes to the DLQ
+/// instead, and the answer is 200.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ValidationConfig {
