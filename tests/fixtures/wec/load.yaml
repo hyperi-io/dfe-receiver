@@ -1,0 +1,21 @@
+# The load test's receiver. It fills in each {name}.
+server:
+  bind_address: "127.0.0.1:{http}"
+kafka:
+  brokers: ["{broker}"]
+routing:
+  dlq: { enabled: true, mode: kafka_only, topic: {dead} }
+ingest_bindings:
+  credentials:
+    acme-windows: { orgs: [acme], default_org: acme }
+wec:
+  enabled: true
+  listeners:
+    - bind_address: "127.0.0.1:{port}"
+      tls: { enabled: true, cert_file: /work/tls.crt, key_file: /work/tls.key }
+      identities:
+        - credential: acme-windows
+          ca_files: [/work/ca.pem]
+          names: ["*.corp.acme.example"]
+  bookmarks: { store: {store}, deployment: load, file: { path: /work/bookmarks } }
+  max_connections: {cap}

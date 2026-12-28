@@ -112,7 +112,7 @@ Each handler takes its protocol on its own port and hands JSON bytes to the pipe
 
 ## Scaling and failure
 
-`/readyz` answers 503 until every enabled listener is serving, and again once any of them stops. When a listener can't bind, or stops before shutdown, its handler stops all its listeners. The process logs `Protocol handler failed` and stays up, the ingest port's `/readyz` 503 body names each failed handler, and the error stays in the log. An enabled handler that can't be built fails the same way.
+`/readyz` answers 503 until every enabled listener is serving, and again once any of them stops. When a listener can't bind, or stops before shutdown, its handler stops all its listeners. The process logs `Protocol handler failed` and stays up, the ingest port's `/readyz` 503 body names each failed handler, and the error stays in the log. An enabled handler that can't be built fails the same way. Windows event collection is the exception: it tries again until it starts, `/readyz` doesn't wait for it, and `receiver_wec_store_ready` is 0 meanwhile.
 
 A handler that can't hand a record on, because of memory pressure or a full queue, gives its sender the protocol's retry signal. The table in [internals.md](internals.md#what-a-sender-is-told) has each protocol's answer.
 

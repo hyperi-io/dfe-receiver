@@ -12,7 +12,7 @@ The receiver serves Prometheus metrics on its metrics listener (`metrics.address
 | `receiver_bytes_received_total` | Counter | `transport` | Bytes ingested |
 | `receiver_active_connections` | Gauge | `transport` | Open inbound connections |
 | `receiver_messages_waiting` | Gauge | `transport` | GELF and Fluent Forward messages read whole that wait for memory ([hardening.md](hardening.md)) |
-| `receiver_connections_closed_total` | Counter | `transport`, `reason` | Connections closed for a limit: `over_limit`, `no_first_byte`, `frame_timeout`, `write_timeout`, `idle` |
+| `receiver_connections_closed_total` | Counter | `transport`, `reason` | Connections closed for a limit: `over_limit`, `no_first_byte`, `frame_timeout`, `write_timeout`, `idle`, and on Windows event collection `not_signed_in` (too many connections with no host yet) and `host_connections` (a ninth for one host) |
 | `receiver_autoparse_hits_total` | Counter | `transport`, `format` | Records [autoparse](protocols.md#autoparse) sent as the fields of the format that took them |
 | `receiver_autoparse_misses_total` | Counter | `transport` | Records autoparse offered that no format took, sent as they came |
 | `receiver_parse_failures_total` | Counter | `transport` | Bodies and frames a protocol decoder could not read, a Fluent Forward entry that isn't a time and a map, an XML `/ingest` body the reader refuses, and a syslog message `syslog.message_xml` could not read. An HTTP body or Fluent Forward message over a size limit counts on `receiver_body_size_rejected_total` instead |
@@ -62,6 +62,26 @@ Enqueue and delivery are separate counts. librdkafka takes a record into its que
 | `receiver_destination_send_failures_total` | Counter | `reason` | Records a gRPC destination did not take: `unavailable` (down, refusing connections, busy or past its deadline) or `failed` (it answered with an error). Both are retried, and each class logs at most once per 10 s per destination |
 | `receiver_destination_build_failures_total` | Counter | | Destinations a config reload asked for with a sender that failed to build, logged at ERROR with the reason. Their records are answered unavailable until a reload builds the sender |
 | `receiver_retired_records_total` | Counter | `outcome` | Records held by a destination a config reload retired: `sent` to it, `dead_lettered`, `spooled` (left in its disk spool), or `dropped` (no DLQ backend could hold the entry, or shutdown came first) |
+
+## Windows event collection
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `receiver_wec_sign_ins_total` | Counter | `method`, `tls`, `key_exchange`, `signature` | Requests hosts signed in with, by `kerberos` or `certificate`, and what their connection agreed on. The TLS 1.2 exception can go once `sum(increase(receiver_wec_sign_ins_total{tls="1.2"}[30d]))` is 0 |
+| `receiver_wec_sign_in_refused_total` | Counter | `method`, `reason` | Requests turned away. For all but an expired ticket the log says why once an hour for each host, or for each reason where no host has proved its name. A host asked for a ticket that brings none is counted a minute later |
+| `receiver_wec_faults_total` | Counter | `fault` | Faults hosts were answered. To try again later: `no_room`, `not_confirmed`, `still_waiting`, `config_changed`, `event_refused`, `old_version`, `turned_off`, `connections`, `store`, `machines`. For good: `envelope_size`, `no_pull`, `not_understood`, `action`, `unreadable`, `denied` |
+| `receiver_wec_unparsed_events_total` | Counter | `subscription` | Events with no `System` element that can be read, sent on as they came |
+| `receiver_wec_characters_replaced_total` | Counter | | Characters XML forbids, replaced with U+FFFD |
+| `receiver_wec_dropped_events_total` | Counter | `subscription` | Notices from hosts that they dropped an event, such as one too big for a message. Each notice counts one. A log line, at most one an hour for each host and subscription, has Windows' own running total where it sent one |
+| `receiver_wec_host_certificates_expiring` | Gauge | | Hosts seen by this replica with a certificate that ends within 14 days |
+| `receiver_wec_ca_expiry_seconds` | Gauge | `credential` | Seconds until the first of a row's CAs ends |
+| `receiver_wec_kerberos_passwords_loaded` | Gauge | `credential` | 0 until the row's secret is read, 2 during a password change |
+| `receiver_wec_kerberos_last_use_seconds` | Gauge | `credential`, `password` | Unix time the `current` or `previous` password last opened a ticket here |
+| `receiver_wec_reload_failed` | Gauge | `credential` | 1 while a row's secret or CA files can't be read. What it had stays in use |
+| `receiver_wec_hosts_silent` | Gauge | | Hosts not heard from for longer than `wec.silent_after` allows, 4 days where nothing names them. A host leaves this count after 14 days, or once `wec.bookmarks.expire_after_days` has passed where that is sooner. The count stays as it was while the bookmark store can't be read. On Kafka every replica counts them all, so take the highest |
+| `receiver_wec_hosts_without_security` | Gauge | | Hosts heard from in the last day that have sent no Security event, a day or more after they were asked for them. The log names one an hour. On Kafka every replica counts them all, so take the highest |
+| `receiver_wec_store_ready` | Gauge | | 1 while Windows event collection runs, its bookmark store can be read and every host's writes land. At 0, hosts that start or come back wait. The log says why at the first failure, then once an hour. It is 0 while collection hasn't started, and where `wec.enabled` is off. `/readyz` doesn't cover collection, so alert on this |
+| `receiver_wec_bookmarks_damaged_total` | Counter | | Bookmark records that can't be read. The host sends events again. If the record said that a log began again, the host can miss that log's first events, up to the number stored before. On Kafka every replica counts each one, every time it reads the topic from its start |
 
 ## Delivery and scaling
 

@@ -298,7 +298,7 @@ mod tests {
             kafka_enabled: false,
             ..crate::config::DlqConfig::default()
         }
-        .to_scalo_config();
+        .to_scalo_config(&crate::config::WecConfig::default());
         let record = Bytes::from(vec![b'x'; config.max_payload_bytes.unwrap() + 1]);
         let dlq = scalo::dlq::Dlq::spawn(&config, "receiver", None, CancellationToken::new());
         let rejects = Rejects::new(Some(Arc::new(dlq.unwrap())), None);
@@ -445,8 +445,14 @@ mod tests {
         primary.up.store(true, Ordering::SeqCst);
         wait_until("the drain", || !backend.is_full()).await;
         assert!(!tiered.is_disk_available());
-        let sent = backend.send("t", Bytes::from_static(b"{}")).await;
-        sent.expect("the destination takes it");
+        // The spool reads empty just before its breaker closes, and a record sent
+        // in between is turned away.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while let Err(e) = backend.send("t", Bytes::from_static(b"{}")).await {
+            assert!(tokio::time::Instant::now() < deadline, "never taken: {e}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!tiered.is_disk_available() && !backend.is_full());
     }
 
     /// The spool keeps its records across a restart; the producer's queue

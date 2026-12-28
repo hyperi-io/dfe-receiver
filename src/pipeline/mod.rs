@@ -23,8 +23,8 @@ use std::future::Future;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -531,14 +531,10 @@ struct DeliverySettings {
     memory: Option<Arc<MemoryGuard>>,
 }
 
-/// Whether a batch reaches the pipeline for the first time or again.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Offer {
-    /// First offered, so its records count as received.
-    First,
-    /// Offered again by a listener holding it for a retry: already counted.
-    Again,
-}
+/// The routes a batch was first offered under, none before that. It doesn't
+/// hold them, so a reload can still retire what they name.
+#[derive(Default)]
+pub(crate) struct Offered(Option<Weak<Routes>>);
 
 /// Where a batch's records go.
 #[derive(Clone, Copy)]
@@ -737,6 +733,9 @@ pub struct PipelineState {
     /// and never retried, so an entry stays until the process exits or the
     /// server declares its listeners again. The error itself is only logged.
     failed_handlers: Mutex<BTreeSet<&'static str>>,
+    /// How often `wec.enabled` has changed, plus one where it started off, so odd
+    /// is off. Only while it's on does a config say its routes lose no event.
+    windows: AtomicU64,
     /// Counts every record received and settled, and those refused before
     /// validation; `None` in tests built without it.
     metrics: Option<Arc<Metrics>>,
@@ -925,6 +924,7 @@ impl PipelineState {
             sink_confirmation,
             listeners: RwLock::new(None),
             failed_handlers: Mutex::new(BTreeSet::new()),
+            windows: AtomicU64::new(u64::from(!config.wec.enabled)),
             metrics,
         })
     }
@@ -1049,6 +1049,19 @@ impl PipelineState {
         self.failed_handlers.lock().iter().copied().collect()
     }
 
+    /// `None` while Windows events may not be sent on. What is sent while this stays
+    /// the same goes to routes that lose none.
+    pub fn takes_windows(&self) -> Option<u64> {
+        let changes = self.windows.load(Ordering::Acquire);
+        changes.is_multiple_of(2).then_some(changes)
+    }
+
+    fn set_windows(&self, enabled: bool) {
+        if self.takes_windows().is_some() != enabled {
+            self.windows.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     /// Get memory pressure level.
     pub fn memory_pressure(&self) -> MemoryPressure {
         self.memory_guard.pressure()
@@ -1146,8 +1159,7 @@ impl PipelineState {
     /// good does not stop the rest; a retryable failure does, see
     /// [`BatchOutcome`].
     pub async fn process_batch(&self, payloads: &[Bytes], ingest: &Ingest) -> BatchOutcome {
-        self.run(payloads, Target::Routed, ingest, None, Offer::First, None)
-            .await
+        self.run(payloads, Target::Routed, ingest, None, None).await
     }
 
     /// [`process_reserved`](Self::process_reserved) for a request that holds nothing.
@@ -1164,7 +1176,6 @@ impl PipelineState {
             Target::Routed,
             ingest,
             Some((acks, sender_deadline)),
-            Offer::First,
             None,
         )
         .await
@@ -1191,24 +1202,48 @@ impl PipelineState {
     }
 
     /// [`process_reserved`](Self::process_reserved) for a stream listener's
-    /// records, which may be offered again.
+    /// records, which may be offered again. The caller counts them as received.
     pub(crate) async fn offer_reserved(
         &self,
         reserved: &mut Reservation,
         payloads: &[Bytes],
         acks: &Acks,
-        offer: Offer,
         ingest: &Ingest,
     ) -> BatchOutcome {
-        self.run(
+        let (routes, hold) = (self.routes(), Some((acks, None)));
+        self.run_under(
+            &routes,
             payloads,
             Target::Routed,
             ingest,
-            Some((acks, None)),
-            offer,
+            hold,
             Some(reserved),
         )
         .await
+    }
+
+    /// The same for a batch whose every offer goes where its first went. `None` once a reload has changed the routes
+    /// since its first offer, or where nothing binds `ingest` to an org: another
+    /// destination or org would then get what's left of it.
+    pub(crate) async fn offer_same(
+        &self,
+        reserved: &mut Reservation,
+        payloads: &[Bytes],
+        acks: &Acks,
+        offered: &mut Offered,
+        ingest: &Ingest,
+    ) -> Option<BatchOutcome> {
+        let routes = self.routes.load_full();
+        let now = Arc::downgrade(&routes);
+        if !routes.router.binds(ingest) || offered.0.as_ref().is_some_and(|own| !own.ptr_eq(&now)) {
+            return None;
+        }
+        if offered.0.replace(now).is_none() {
+            self.count_received(payloads.len());
+        }
+        let (target, hold) = (Target::Routed, Some((acks, None)));
+        let outcome = self.run_under(&routes, payloads, target, ingest, hold, Some(reserved));
+        Some(outcome.await)
     }
 
     /// [`process_reserved`](Self::process_reserved) to a Kafka topic
@@ -1251,38 +1286,48 @@ impl PipelineState {
         ingest: &Ingest,
         hold: (&Acks, Option<Duration>),
     ) -> BatchOutcome {
-        let (first, holding) = (Offer::First, Some(&mut reserved));
         let outcome = self
-            .run(&payloads, target, ingest, Some(hold), first, holding)
+            .run(&payloads, target, ingest, Some(hold), Some(&mut reserved))
             .await;
         drop(payloads);
         drop(reserved);
         outcome
     }
 
-    /// Count a batch's records as received on its first offer, and what the
-    /// pipeline made of them on every offer.
+    /// Run a batch offered once, under the routes as they stand.
     async fn run(
         &self,
         payloads: &[Bytes],
         target: Target<'_>,
         ingest: &Ingest,
         hold: Option<(&Acks, Option<Duration>)>,
-        offer: Offer,
         reserved: Option<&mut Reservation>,
     ) -> BatchOutcome {
-        if matches!(offer, Offer::First) {
-            self.count_received(payloads.len());
-        }
+        self.count_received(payloads.len());
+        let routes = self.routes();
+        self.run_under(&routes, payloads, target, ingest, hold, reserved)
+            .await
+    }
+
+    /// Run a batch under `routes`, and count what the pipeline made of it.
+    async fn run_under(
+        &self,
+        routes: &Routes,
+        payloads: &[Bytes],
+        target: Target<'_>,
+        ingest: &Ingest,
+        hold: Option<(&Acks, Option<Duration>)>,
+        reserved: Option<&mut Reservation>,
+    ) -> BatchOutcome {
         let outcome = self
-            .run_batch(payloads, target, ingest, hold, reserved)
+            .run_batch(routes, payloads, target, ingest, hold, reserved)
             .await;
         self.count_settled(&outcome);
         outcome
     }
 
     /// Count records a listener offered for the first time.
-    fn count_received(&self, records: usize) {
+    pub(crate) fn count_received(&self, records: usize) {
         if let Some(ref metrics) = self.metrics {
             metrics.add_records_received(records as u64);
         }
@@ -1301,6 +1346,7 @@ impl PipelineState {
     /// batch answered as a resend of all of it counts nothing.
     async fn run_batch(
         &self,
+        routes: &Routes,
         payloads: &[Bytes],
         target: Target<'_>,
         ingest: &Ingest,
@@ -1357,23 +1403,27 @@ impl PipelineState {
 
         let Some(ticket) = ticket else {
             let usage = self
-                .dispatch(payloads, target, ingest, None, &mut outcome)
+                .dispatch(routes, payloads, target, ingest, None, &mut outcome)
                 .await;
             if outcome.accepted > 0 {
                 usage.commit();
             }
             return outcome;
         };
+        let over = hold
+            .and_then(|(acks, _)| acks.over())
+            .unwrap_or(&self.hold_over);
         // A slow destination must not hold the answer past the sender's deadline.
         let hold_ends = ticket.deadline();
-        let dispatched = self.dispatch(payloads, target, ingest, Some(&ticket), &mut outcome);
+        let ticketed = Some(&ticket);
+        let dispatched = self.dispatch(routes, payloads, target, ingest, ticketed, &mut outcome);
         // A send cut off here may still land: the resend is a duplicate, never a loss.
         let dispatched = tokio::select! {
             biased;
             dispatched = tokio::time::timeout_at(hold_ends, dispatched) => {
                 dispatched.map_err(|_| Error::Transport("delivery not confirmed within the hold".into()))
             }
-            () = self.hold_over.cancelled() => Err(stopping_refusal()),
+            () = over.cancelled() => Err(stopping_refusal()),
         };
         let usage = match dispatched {
             Ok(usage) => usage,
@@ -1414,14 +1464,14 @@ impl PipelineState {
     /// of the records taken, for the caller to count once the batch settles.
     async fn dispatch(
         &self,
+        routes: &Routes,
         payloads: &[Bytes],
         target: Target<'_>,
         ingest: &Ingest,
         ticket: Option<&Ticket>,
         outcome: &mut BatchOutcome,
     ) -> Usage {
-        let routes = self.routes();
-        let mut dispatch = Dispatch::new(ticket, &routes, ingest);
+        let mut dispatch = Dispatch::new(ticket, routes, ingest);
         let mut taken = Vec::with_capacity(payloads.len());
         for (index, payload) in payloads.iter().enumerate() {
             dispatch.record = index;
@@ -2048,11 +2098,23 @@ impl PipelineState {
         new_config: Config,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
         Box::pin(async move {
+            // Held to the end, so what's published is one config's.
+            let _one_at_a_time = self.reloading.lock().await;
+            let windows = new_config.wec.enabled;
+            // Off before the new routes are live, and on after.
+            if !windows {
+                self.set_windows(false);
+            }
             // Boxed: the rebuild future passes clippy's large_futures bound.
-            Box::pin(self.rebuild_components(&new_config)).await?;
+            let rebuilt = Box::pin(self.rebuild(&new_config)).await;
+            if let Err(error) = rebuilt {
+                self.set_windows(self.shared_config.get().wec.enabled);
+                return Err(error);
+            }
 
             // Published only once the routes it describes are live.
             self.shared_config.update(new_config);
+            self.set_windows(windows);
             security::config_changed(
                 "config_reload",
                 "system",
@@ -2091,6 +2153,10 @@ impl PipelineState {
     /// [`Error::Config`] when the router does not build. Nothing is swapped.
     pub async fn rebuild_components(&self, new_config: &Config) -> Result<()> {
         let _one_at_a_time = self.reloading.lock().await;
+        self.rebuild(new_config).await
+    }
+
+    async fn rebuild(&self, new_config: &Config) -> Result<()> {
         let resolved = new_config.resolved_destinations();
         let router = match Router::new(new_config, &resolved) {
             Ok(router) => Arc::new(router),
@@ -2540,7 +2606,13 @@ fn count_retired(outcome: &'static str, records: usize) {
 fn dlq_backends(
     config: &Config,
 ) -> Result<(scalo::dlq::DlqConfig, Option<scalo::transport::KafkaConfig>)> {
-    let mut dlq = config.routing.dlq.to_scalo_config();
+    let mut dlq = config.routing.dlq.to_scalo_config(&config.wec);
+    if config.wec.enabled {
+        // A Windows event is dead-lettered whole. A file's limit is checked at load.
+        dlq.max_payload_bytes = dlq
+            .max_payload_bytes
+            .map(|most| most.max(crate::config::wec::LARGEST_EVENT));
+    }
     if config.kafka.brokers.is_empty() {
         dlq.kafka.enabled = false;
         dlq.batch_size = 1;
@@ -5450,6 +5522,29 @@ mod tests {
 
     fn acme_ingest() -> Ingest {
         Ingest::sent(Principal::Credential("acme-ingest".into()))
+    }
+
+    /// A batch offered again goes where its first offer went, or nowhere.
+    #[tokio::test]
+    async fn a_batch_is_not_offered_again_once_the_routes_have_changed() {
+        let state = test_state_with(two_org_config()).await;
+        let acks = holding(&state);
+        let record = [Bytes::from_static(br#"{"a":1}"#)];
+        let offer = async |offered: &mut Offered, ingest: &Ingest| {
+            let mut held = state.reserve(64).unwrap();
+            let outcome = state.offer_same(&mut held, &record, &acks, offered, ingest);
+            outcome.await.is_some()
+        };
+        let mut offered = Offered::default();
+        assert!(offer(&mut offered, &acme_ingest()).await);
+        assert!(offer(&mut offered, &acme_ingest()).await);
+        state.reload_config(two_org_config()).await.unwrap();
+        assert!(!offer(&mut offered, &acme_ingest()).await);
+        assert!(offer(&mut Offered::default(), &acme_ingest()).await);
+
+        // Without its binding the default org would get the records.
+        state.reload_config(test_config()).await.unwrap();
+        assert!(!offer(&mut Offered::default(), &acme_ingest()).await);
     }
 
     /// Each org's accepted records add their decoded bytes to its own usage series.

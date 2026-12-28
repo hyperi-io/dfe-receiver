@@ -492,6 +492,11 @@ impl Router {
         self.rules.batch()
     }
 
+    /// Whether a binding of its own holds the records of `ingest`.
+    pub(crate) fn binds(&self, ingest: &Ingest) -> bool {
+        self.bindings.binds(ingest.principal())
+    }
+
     /// Route one record from `ingest`: run the rules, hold its `_org_id` to
     /// the sender's binding, write its header fields, and pick its destinations.
     ///
@@ -708,6 +713,22 @@ impl Router {
         }
     }
 
+    /// The topic of a record with `source`, where a destination is on the bus.
+    pub(crate) fn topic_of(&self, source: &str) -> String {
+        if let Some(topic) = self.source_to_topic.get(source) {
+            topic.clone()
+        } else if source == &*self.default_source {
+            self.default_topic.clone()
+        } else {
+            format!("{source}{}", self.topic_suffix)
+        }
+    }
+
+    /// The topics the listeners' own config names.
+    pub(crate) fn listener_topics(&self) -> impl Iterator<Item = &String> {
+        self.listener_topics.values()
+    }
+
     /// Where a record routed as `source` goes, and its topic when a destination
     /// is on the bus. A record with no source (enrichment off) takes the defaults.
     fn destination(&self, source: Option<&str>) -> RouteResult {
@@ -715,13 +736,7 @@ impl Router {
             .and_then(|s| self.source_destinations.get(s))
             .unwrap_or(&self.default_destination);
         let topic = destination.needs_topic.then(|| match source {
-            Some(s) => self.source_to_topic.get(s).cloned().unwrap_or_else(|| {
-                if s == &*self.default_source {
-                    self.default_topic.clone()
-                } else {
-                    format!("{s}{}", self.topic_suffix)
-                }
-            }),
+            Some(source) => self.topic_of(source),
             None => self.default_topic.clone(),
         });
         RouteResult::Send {

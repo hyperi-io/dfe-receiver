@@ -33,6 +33,8 @@ const TARGETS: &[(&str, Body)] = &[
     ("flow", bodies::flow),
     ("client_ip", bodies::client_ip),
     ("routing", bodies::routing),
+    ("wec_envelope", bodies::wec_envelope),
+    ("wec_kerberos", bodies::wec_kerberos),
 ];
 
 #[test]

@@ -26,6 +26,8 @@
 //! report refuses otherwise is dead-lettered, since its sender holds no copy.
 //! Enqueue counters and the per-send duration histogram stay on the enqueue.
 
+pub(crate) mod brokers;
+
 use crossbeam_utils::CachePadded;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -36,7 +38,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use rdkafka::ClientContext;
-use rdkafka::config::ClientConfig;
+use rdkafka::config::{ClientConfig, RDKafkaLogLevel};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::Message;
 use rdkafka::producer::{BaseRecord, DeliveryResult, Producer, ProducerContext, ThreadedProducer};
@@ -47,6 +49,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, trace, warn};
 
+use self::brokers::BROKERS;
 use crate::buffer::{Disposal, Keep, Rejects};
 use crate::config::KafkaConfig;
 use crate::error::{Error, Result};
@@ -334,6 +337,7 @@ impl DeliveryObserver {
     /// A broker took the record.
     fn delivered(&self, topic: &str) {
         metrics::counter!("receiver_kafka_delivered_total").increment(1);
+        BROKERS.answered();
         self.state.failures.clear();
         self.state.unserved.clear(topic);
     }
@@ -383,7 +387,15 @@ impl DeliveryObserver {
     }
 }
 
-impl ClientContext for DeliveryObserver {}
+impl ClientContext for DeliveryObserver {
+    fn log(&self, level: RDKafkaLogLevel, facility: &str, message: &str) {
+        brokers::log(level, facility, message);
+    }
+
+    fn error(&self, error: KafkaError, reason: &str) {
+        BROKERS.error(&error, reason);
+    }
+}
 
 impl ProducerContext for DeliveryObserver {
     type DeliveryOpaque = Settlement;

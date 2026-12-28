@@ -22,11 +22,13 @@ pub mod autoparse;
 pub mod raw_capture;
 mod shared;
 pub mod utc_offset;
+pub mod wec;
 
 pub use autoparse::AutoparseConfig;
 pub use raw_capture::{OversizePolicy, RawCapture, RawCaptureConfig};
 pub use shared::SharedConfig;
 pub use utc_offset::UtcOffset;
+pub use wec::WecConfig;
 
 use std::collections::HashMap;
 
@@ -42,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use scalo::scaling::{ScalingComponent, ScalingPressure, ScalingPressureConfig};
 
 use crate::error::{Error, Result};
+use crate::routing::{Router, SOURCE_FIELD};
 #[cfg(feature = "otlp")]
 use crate::server::otlp::convert::OtlpMode;
 use crate::server::prometheus_rw::convert::PrometheusRwMode;
@@ -94,6 +97,9 @@ pub struct Config {
 
     /// Generic authenticated webhook intake (`POST /webhook/{caller}`).
     pub webhook: WebhookConfig,
+
+    /// Windows event collection: Windows hosts push their event logs over HTTPS.
+    pub wec: Box<WecConfig>,
 
     /// Components whose failure never fails `/readyz`, read at startup. The
     /// default names the buffers' circuit breaker, so a pod stays in its
@@ -172,6 +178,7 @@ impl Default for Config {
             gelf: GelfConfig::default(),
             flow: crate::server::flow::config::FlowConfig::default(),
             webhook: WebhookConfig::default(),
+            wec: Box::default(),
             health: default_health(),
             raw_capture: RawCaptureConfig::default(),
             validation: ValidationConfig::default(),
@@ -402,9 +409,42 @@ impl Config {
             self.webhook
                 .enabled
                 .then_some(self.webhook.acknowledgements),
+            self.wec.enabled.then_some(self.wec.acknowledgements),
         ]
         .into_iter()
         .flatten()
+    }
+
+    /// Whether records or dead letters can land on Kafka topic `topic`.
+    ///
+    /// # Errors
+    ///
+    /// Rules that don't compile.
+    fn writes_records_to(&self, topic: &str) -> Result<bool> {
+        let router = Router::new(self, &self.resolved_destinations())?;
+        let (routing, dlq) = (&self.routing, &self.routing.dlq);
+        let rows = self.rules.rules.iter();
+        let rows = rows.filter_map(|row| row.set.get(SOURCE_FIELD)?.value.as_deref());
+        // A row may copy its source out of a record, so any name can come with the suffix.
+        let suffix = &*routing.topic_suffix;
+        let any = topic.strip_suffix(suffix).filter(|_| !suffix.is_empty());
+        let mut sources = rows
+            .chain(any)
+            .chain([&*routing.default_source])
+            .chain(routing.source_to_topic.keys().map(String::as_str));
+        let named = self.destinations.named.values();
+        let mut named = named
+            .filter_map(|spec| spec.kafka.as_ref()?.topic.as_ref())
+            .chain(self.webhook.callers.iter().map(|own| &own.topic))
+            .chain(router.listener_topics());
+        let dead = if dlq.topic.is_empty() {
+            !dlq.topic_suffix.is_empty() && topic.ends_with(&dlq.topic_suffix)
+        } else {
+            topic == dlq.topic
+        };
+        Ok(dead
+            || named.any(|own| own == topic)
+            || sources.any(|source| router.topic_of(source) == topic))
     }
 
     /// Validate the configuration.
@@ -513,6 +553,9 @@ impl Config {
             ));
         }
         self.webhook.validate()?;
+        self.wec
+            .validate(self)
+            .map_err(|e| Error::Config(format!("wec.{e}")))?;
         self.validate_autoparse()?;
         // The flow handler refuses this block at build, so it has to fail startup here.
         self.flow
@@ -600,6 +643,11 @@ impl Config {
             known_client_auth(scope, tls)?;
             one_source_each(scope, tls)?;
             exception_resolves(scope, tls)?;
+        }
+        let wec = self.wec.enabled.then_some(&self.wec.listeners);
+        for listener in wec.into_iter().flatten() {
+            one_source_each("wec.listeners", &listener.tls)?;
+            exception_resolves("wec.listeners", &listener.tls)?;
         }
 
         bearer_entries_parse("server", &self.server.auth)?;
@@ -2574,6 +2622,12 @@ pub struct DlqConfig {
     /// 30 days every rotated file has.
     pub file_max_files: u32,
 
+    /// Sync each write to the DLQ file to disk, so a dead letter that was
+    /// confirmed outlives a power cut. It costs a disk flush a write. Unset is
+    /// `true` when `wec.enabled` is, because a Windows host forgets what we
+    /// acknowledge, and `false` otherwise.
+    pub file_durable: Option<bool>,
+
     /// Kafka backend settings.
     pub kafka_enabled: bool,
 
@@ -2604,6 +2658,7 @@ impl Default for DlqConfig {
             file_path: DEFAULT_DLQ_FILE_PATH.to_string(),
             file_max_bytes: 32 << 20,
             file_max_files: 29,
+            file_durable: None,
             kafka_enabled: true,
             kafka_send_timeout_ms: None,
         }
@@ -2611,8 +2666,9 @@ impl Default for DlqConfig {
 }
 
 impl DlqConfig {
-    /// Convert to scalo DlqConfig for the unified DLQ module.
-    pub fn to_scalo_config(&self) -> scalo::dlq::DlqConfig {
+    /// Convert to scalo DlqConfig for the unified DLQ module. `wec` settles an
+    /// unset [`file_durable`](Self::file_durable).
+    pub fn to_scalo_config(&self, wec: &WecConfig) -> scalo::dlq::DlqConfig {
         use scalo::dlq::{DlqMode, FileDlqConfig, KafkaDlqConfig, RotationPeriod};
         use scalo::io::FileWriteOptions;
 
@@ -2657,6 +2713,7 @@ impl DlqConfig {
                 write: FileWriteOptions {
                     max_bytes: (self.file_max_bytes > 0).then_some(self.file_max_bytes),
                     max_files: (self.file_max_files > 0).then_some(self.file_max_files),
+                    durable: self.file_durable.unwrap_or(wec.enabled),
                     ..FileWriteOptions::default()
                 },
                 ..FileDlqConfig::default()
@@ -3404,6 +3461,8 @@ impl ScalingConfig {
                 self.saturation_connections,
             ),
             ScalingComponent::new("spill", self.weight_spill, self.saturation_spill),
+            // Already a share of what one replica takes, so it can ask alone.
+            ScalingComponent::new("wec", 1.0, 1.0),
         ]
     }
 
@@ -5125,7 +5184,7 @@ webhook:
             topic: "dfe_receiver_dlq".to_string(),
             ..DlqConfig::default()
         };
-        let rc = cfg.to_scalo_config();
+        let rc = cfg.to_scalo_config(&WecConfig::default());
         assert_eq!(rc.kafka.common_topic.as_deref(), Some("dfe_receiver_dlq"));
         assert_eq!(rc.kafka.routing, scalo::dlq::DlqRouting::Common);
     }
@@ -5136,7 +5195,7 @@ webhook:
             topic: String::new(),
             ..DlqConfig::default()
         };
-        let rc = cfg.to_scalo_config();
+        let rc = cfg.to_scalo_config(&WecConfig::default());
         assert_eq!(rc.kafka.routing, scalo::dlq::DlqRouting::PerTable);
         // An empty topic stays set, so scalo does not swap in its `<service>.dlq` default.
         assert_eq!(rc.kafka.common_topic.as_deref(), Some(""));
@@ -5148,7 +5207,7 @@ webhook:
             mode: "kafka-only".to_string(),
             ..DlqConfig::default()
         };
-        let rc = cfg.to_scalo_config();
+        let rc = cfg.to_scalo_config(&WecConfig::default());
         assert_eq!(rc.mode, scalo::dlq::DlqMode::Cascade);
         assert!(rc.enabled);
     }
@@ -5161,7 +5220,7 @@ webhook:
             scalo::yaml::Profile::Config,
         )
         .unwrap();
-        let rc = config.routing.dlq.to_scalo_config();
+        let rc = config.routing.dlq.to_scalo_config(&config.wec);
         assert_eq!(rc.kafka.send_timeout_ms, 250);
     }
 
@@ -5177,12 +5236,33 @@ webhook:
             (r#"{"file_max_bytes":0,"file_max_files":0}"#, None, None),
         ] {
             let dlq: DlqConfig = serde_json::from_str(set).unwrap();
-            let write = dlq.to_scalo_config().file.write;
+            let write = dlq.to_scalo_config(&WecConfig::default()).file.write;
             assert_eq!(
                 (write.max_bytes, write.max_files),
                 (max_bytes, max_files),
                 "{set}"
             );
+        }
+    }
+
+    #[test]
+    fn dead_letters_are_synced_to_disk_when_windows_events_are_on() {
+        for (set, windows, durable) in [
+            (None, false, false),
+            (None, true, true),
+            (Some(false), true, false),
+            (Some(true), false, true),
+        ] {
+            let dlq = DlqConfig {
+                file_durable: set,
+                ..DlqConfig::default()
+            };
+            let wec = WecConfig {
+                enabled: windows,
+                ..WecConfig::default()
+            };
+            let write = dlq.to_scalo_config(&wec).file.write;
+            assert_eq!(write.durable, durable, "{set:?}, wec {windows}");
         }
     }
 
@@ -5208,7 +5288,7 @@ webhook:
                 file_max_bytes,
                 ..DlqConfig::default()
             };
-            let got = dlq.to_scalo_config();
+            let got = dlq.to_scalo_config(&WecConfig::default());
             assert_eq!(
                 (got.max_payload_bytes, got.batch_size),
                 (cap, batch),
@@ -5219,7 +5299,7 @@ webhook:
 
     #[test]
     fn an_unset_dlq_kafka_send_timeout_keeps_the_scalo_default() {
-        let rc = DlqConfig::default().to_scalo_config();
+        let rc = DlqConfig::default().to_scalo_config(&WecConfig::default());
         assert_eq!(
             rc.kafka.send_timeout_ms,
             scalo::dlq::KafkaDlqConfig::default().send_timeout_ms

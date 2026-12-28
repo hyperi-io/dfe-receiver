@@ -120,6 +120,9 @@ fn hardened_http_builder(
         .keep_alive_timeout(KEEP_ALIVE_PING_TIMEOUT)
         .max_concurrent_streams(limits.http2_max_streams)
         .timer(hyper_util::rt::TokioTimer::new());
+    if limits.http1_only {
+        builder = builder.http1_only();
+    }
     builder
 }
 
@@ -560,12 +563,18 @@ impl Accept {
     /// Admit a connection from `peer`, counted open until it drops; `None`
     /// when the IP filter refuses it or the listener holds its most.
     pub(crate) fn admit(&self, peer: SocketAddr) -> Option<Admitted> {
+        self.admit_or(peer, || {})
+    }
+
+    /// [`admit`](Self::admit), calling `full` when the listener holds its most.
+    pub(crate) fn admit_or(&self, peer: SocketAddr, full: impl FnOnce()) -> Option<Admitted> {
         if !self.ip_filter.admits(peer, self.transport, &self.metrics) {
             return None;
         }
         let Some(slot) = self.limits.slot() else {
             self.metrics
                 .inc_connection_closed(self.transport, "over_limit");
+            full();
             return None;
         };
         Some(Admitted {
@@ -638,6 +647,9 @@ pub(crate) struct ConnectionLimits {
     pub(crate) idle: Duration,
     pub(crate) http2_keep_alive: Duration,
     pub(crate) http2_max_streams: u32,
+    /// Refuse HTTP/2 even from a client that starts with it unasked.
+    pub(crate) http1_only: bool,
+    most: usize,
 }
 
 impl ConnectionLimits {
@@ -653,7 +665,17 @@ impl ConnectionLimits {
             idle: Duration::from_millis(config.idle_timeout_ms),
             http2_keep_alive: Duration::from_millis(config.http2_keep_alive_interval_ms),
             http2_max_streams: config.http2_max_concurrent_streams,
+            http1_only: false,
+            most: places,
         }
+    }
+
+    /// How much of the cap is taken, from 0 to 1.
+    pub(crate) fn taken(&self) -> f64 {
+        let free = self.places.available_permits();
+        #[expect(clippy::cast_precision_loss, reason = "a share for a gauge")]
+        let free = free as f64 / self.most.max(1) as f64;
+        1.0 - free
     }
 
     /// A place under the cap until it drops, `None` when the listener holds its most.
@@ -696,7 +718,7 @@ impl Drop for InFlight {
 /// Serve one HTTP connection on `io` until it ends, closing it gracefully at
 /// shutdown or once it has had no request in flight for the idle timeout, and
 /// outright when the peer has not let the graceful close finish by the next check.
-async fn serve_connection<I>(
+pub(crate) async fn serve_connection<I>(
     io: I,
     app: Router,
     peer_addr: SocketAddr,
@@ -708,7 +730,8 @@ async fn serve_connection<I>(
     let activity = Arc::new(Activity::default());
     let service = connection_service(app, peer_addr, Arc::clone(&activity));
     let builder = hardened_http_builder(&accept.limits);
-    let conn = builder.serve_connection_with_upgrades(io, service);
+    // One that takes upgrades ignores `http1_only`.
+    let conn = builder.serve_connection(io, service);
     tokio::pin!(conn);
 
     let idle = accept.limits.idle;

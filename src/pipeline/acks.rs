@@ -29,6 +29,7 @@ use scalo::transport::ack::{
 use scalo::transport::grpc::hold_budget;
 use scalo::transport::hold::{HoldLadder, Rung};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 /// The receiver's rung on scalo's hold ladder: it is the first hop.
 #[allow(clippy::expect_used)]
@@ -83,6 +84,8 @@ pub fn max_held_bytes(memory_limit: u64) -> u64 {
 pub struct Acks {
     tickets: Option<Tickets>,
     max_hold: Duration,
+    /// Ends its holds in place of the pipeline's own token, once the receiver stops.
+    over: Option<CancellationToken>,
 }
 
 impl Acks {
@@ -92,6 +95,7 @@ impl Acks {
         Self {
             tickets: None,
             max_hold: max_hold(),
+            over: None,
         }
     }
 
@@ -111,6 +115,7 @@ impl Acks {
                 .enabled
                 .then(|| Tickets::new(transport, max_held_bytes)),
             max_hold: hold_budget(max_hold(), request_timeout),
+            over: None,
         };
         EffectiveGuarantee::of(Some(&ListenerAcks(config.enabled)), sink).publish_for(transport);
         acks
@@ -123,7 +128,23 @@ impl Acks {
         Self {
             tickets: self.tickets.clone(),
             max_hold: self.max_hold.min(max_hold),
+            over: self.over.clone(),
         }
+    }
+
+    /// The same setting, for a listener whose answers may outlast
+    /// [`SHUTDOWN_HOLD`] when the receiver stops, until `over`.
+    #[must_use]
+    pub(crate) fn held_until(self, over: CancellationToken) -> Self {
+        Self {
+            over: Some(over),
+            ..self
+        }
+    }
+
+    /// What ends its holds, where that isn't the pipeline's own token.
+    pub(crate) fn over(&self) -> Option<&CancellationToken> {
+        self.over.as_ref()
     }
 
     /// Whether this listener holds its answers.

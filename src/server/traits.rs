@@ -11,7 +11,7 @@
 //! All ingestion protocols (HTTP/JSON, gRPC/Vector, OTLP, Prometheus Remote
 //! Write, etc.) implement [`ProtocolHandler`]. The server orchestration layer
 //! starts all enabled handlers in parallel, and readiness waits on every
-//! listener they bind.
+//! listener they name.
 
 use std::future::Future;
 use std::net::SocketAddr;

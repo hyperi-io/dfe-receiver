@@ -14,7 +14,9 @@
 
 use std::future::Future;
 use std::net::IpAddr;
+use std::num::NonZeroU32;
 use std::pin::pin;
+use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, Waker};
 
 use bytes::{Bytes, BytesMut};
@@ -59,8 +61,18 @@ use dfe_receiver::server::splunk_hec::convert::{
 };
 use dfe_receiver::server::syslog::convert::syslog_to_json;
 use dfe_receiver::server::syslog::framing::SyslogFrameDecoder;
+use dfe_receiver::server::wec::envelope::{self, Bookmark, Event, Slots, System};
+use dfe_receiver::server::wec::kerberos::{
+    self, Check, Connection, Realm, Replays, account_salt, derive,
+};
+use dfe_receiver::server::wec::reply::{Fault, MAX_ENVELOPE};
 use http::{HeaderMap, HeaderName, HeaderValue};
+use jiff::{SignedDuration, Timestamp};
+use picky_asn1::wrapper::OctetStringAsn1;
+use picky_krb::crypto::CipherSuite;
+use picky_krb::messages::ApReq;
 use prost::Message;
+use scalo::memory::{MemoryGuard, MemoryGuardConfig};
 use tokio_util::codec::Decoder;
 
 /// Most events a batched `/ingest` body may split into.
@@ -358,4 +370,144 @@ pub fn routing(data: &[u8]) {
         org: write(selector >> 2),
     };
     let _ = header.write(payload);
+}
+
+/// A Windows host's message: the envelope, its events and bookmark, and that
+/// what we echo of it is still XML.
+pub fn wec_envelope(data: &[u8]) {
+    let Some((selector, body)) = pick(data) else {
+        return;
+    };
+    let kind = match selector % 4 {
+        0 => None,
+        1 => Some("application/soap+xml;charset=UTF-16"),
+        2 => Some("application/soap+xml;charset=utf-16be"),
+        _ => Some("application/soap+xml;charset=UTF-8"),
+    };
+    // No longer one gets this far.
+    if body.len() > MAX_ENVELOPE {
+        return;
+    }
+    let mut slots = Slots::new();
+    let Ok(decoded) = envelope::decode(body, kind) else {
+        return;
+    };
+    let text = &*decoded.text;
+    let _ = System::read(text, &mut slots);
+    if let Some(bookmark) = Bookmark::parse(text) {
+        assert_eq!(Bookmark::parse(&bookmark.to_string()), Some(bookmark));
+    }
+    let Ok(read) = envelope::read(text) else {
+        return;
+    };
+    let id = read.message_id.as_deref();
+    let mut faults = vec![Fault::ActionNotSupported(&read.action)];
+    faults.extend(read.not_understood.as_deref().map(Fault::NotUnderstood));
+    for fault in faults {
+        let answer = fault.to_xml(id);
+        assert!(envelope::read(&answer).is_ok(), "{answer}");
+    }
+    let _ = read.bookmark.and_then(Bookmark::parse);
+    if let envelope::Message::Events(events) = read.message {
+        for event in events {
+            if let Ok(Event::Xml(xml)) = event {
+                let _ = System::read(&xml, &mut slots);
+            }
+        }
+    }
+}
+
+/// A sign-in `wec_kerberos` starts from, made by a host at [`MADE`].
+const AP_REQ: &[u8] = include_bytes!("ap_req.bin");
+const MADE: &str = "2026-12-27T01:02:03.5Z";
+/// The session key in its ticket.
+const SESSION: [u8; 32] = [7; 32];
+
+struct Service {
+    realms: [Arc<Realm>; 1],
+    key: Vec<u8>,
+    connection: Connection,
+    guard: Arc<MemoryGuard>,
+    now: Timestamp,
+}
+
+static SERVICE: LazyLock<Option<Service>> = LazyLock::new(|| {
+    let (name, account) = ("CORP.ACME.EXAMPLE", "svc-dfe-wec");
+    let password = "a".repeat(64);
+    let salts = vec![account_salt(name, account)];
+    let key = CipherSuite::Aes256CtsHmacSha196
+        .key_generator()
+        .generate_key_from_password(password.as_bytes(), salts.first()?.as_bytes());
+    let realm = Realm {
+        name: name.to_owned(),
+        account: account.to_owned(),
+        keys: derive(&password, &salts).ok()?,
+        salts,
+        read: [0; 32],
+    };
+    Some(Service {
+        realms: [Arc::new(realm)],
+        key,
+        connection: Connection {
+            peer: IpAddr::from([192, 0, 2, 7]),
+            names: vec!["wec.corp.acme.example".to_owned()],
+            bindings: [[7; 16]; 3],
+        },
+        guard: Arc::new(MemoryGuard::new(MemoryGuardConfig::default())),
+        now: MADE.parse().ok()?,
+    })
+});
+
+/// `plain` sealed under `key`.
+fn seal(key: &[u8], usage: u32, plain: &[u8]) -> Option<OctetStringAsn1> {
+    let cipher = CipherSuite::Aes256CtsHmacSha196.encryptor(key, NonZeroU32::new(usage)?);
+    cipher.ok()?.encrypt(plain).ok().map(OctetStringAsn1)
+}
+
+/// A Kerberos sign-in: a whole token, or the inside of the ticket or of the
+/// authenticator, which only a key holder can write, sealed as it would be.
+pub fn wec_kerberos(data: &[u8]) {
+    let Some((selector, rest)) = pick(data) else {
+        return;
+    };
+    let Some(service) = SERVICE.as_ref() else {
+        panic!("the service's own keys don't derive");
+    };
+    let check = Check {
+        realms: &service.realms,
+        connection: &service.connection,
+        skew: SignedDuration::from_secs(300),
+        now: service.now,
+    };
+    let sealed = |whose: fn(&mut ApReq) -> &mut OctetStringAsn1, key: &[u8], usage| {
+        let Ok(mut request) = picky_asn1_der::from_bytes::<ApReq>(AP_REQ) else {
+            panic!("ap_req.bin isn't an AP-REQ");
+        };
+        *whose(&mut request) = seal(key, usage, rest)?;
+        picky_asn1_der::to_vec(&request).ok()
+    };
+    let request = match selector % 4 {
+        0 => {
+            let token = data_encoding::BASE64.encode(rest);
+            let header = HeaderValue::try_from(format!("Negotiate {token}")).ok();
+            let replays = Replays::new(&service.guard, None);
+            let _ = kerberos::sign_in(header.as_ref(), &check, |_, _| Ok(()), &replays);
+            return;
+        }
+        1 => sealed(
+            |request| &mut request.0.ticket.0.0.enc_part.0.cipher.0,
+            &service.key,
+            2,
+        ),
+        2 => sealed(
+            |request| &mut request.0.authenticator.0.cipher.0,
+            &SESSION,
+            11,
+        ),
+        _ => Some(rest.to_vec()),
+    };
+    if let Some(request) = request {
+        let checked = check.run(&request, |_, _| Ok(()));
+        assert!(request != AP_REQ || checked.is_ok(), "{checked:?}");
+    }
 }

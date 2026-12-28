@@ -26,6 +26,11 @@ const BACKLOG: u32 = 128;
 /// Listen on `addr` as [`TcpListener::bind`] does, with [`RECEIVE_BUFFER`] set
 /// before the listen so that every accepted connection inherits it.
 pub(crate) fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
+    listen_with(addr, RECEIVE_BUFFER)
+}
+
+/// [`listen`], with `receive_buffer` bytes for each connection.
+pub(crate) fn listen_with(addr: SocketAddr, receive_buffer: u32) -> io::Result<TcpListener> {
     let socket = match addr {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
@@ -33,7 +38,7 @@ pub(crate) fn listen(addr: SocketAddr) -> io::Result<TcpListener> {
     // On Windows the option lets another process take the port.
     #[cfg(not(windows))]
     socket.set_reuseaddr(true)?;
-    socket.set_recv_buffer_size(RECEIVE_BUFFER)?;
+    socket.set_recv_buffer_size(receive_buffer)?;
     socket.bind(addr)?;
     socket.listen(BACKLOG)
 }
