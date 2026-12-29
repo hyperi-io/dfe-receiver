@@ -41,7 +41,7 @@ use crate::common::{create_topic, kafka_backend, kafka_consume_next, kafka_consu
 
 /// Build a config wired to route via Kafka (rather than the in-memory loader).
 fn kafka_config(kf: &crate::common::KafkaTestConfig, topic: &str) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::None;
 

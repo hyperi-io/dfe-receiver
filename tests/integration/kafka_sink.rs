@@ -501,9 +501,9 @@ fn bus_to(
     overrides: &[(&str, &str)],
     dlq: Option<&std::path::Path>,
 ) -> dfe_receiver::config::Config {
-    use dfe_receiver::config::{Config, DestinationRef, DestinationSpec, KafkaDestination};
+    use dfe_receiver::config::{DestinationRef, DestinationSpec, KafkaDestination};
 
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.kafka = kf.to_receiver_kafka_config();
     // Compressed, the padding would fit under the topic's limit.

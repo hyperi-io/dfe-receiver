@@ -514,7 +514,7 @@ impl Batch {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::config::{Config, RawCapture, SharedConfig};
+    use crate::config::{RawCapture, SharedConfig};
 
     /// A full queue turns a read away with its datagram count, and takes one
     /// once the queue has room.
@@ -556,7 +556,7 @@ mod tests {
     /// itself and none behind it.
     #[tokio::test]
     async fn a_refusal_at_shutdown_leaves_the_queue_draining() {
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.destinations.default = "loader".into();
         config.loader.transport = "memory".to_string();
         config.validation.dlq_on_invalid = false;

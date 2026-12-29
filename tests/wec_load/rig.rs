@@ -9,6 +9,8 @@
 use std::fs;
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,9 +34,38 @@ use crate::host::{Done, Mode};
 /// The name every host dials.
 pub const NAME: &str = "wec.corp.acme.example";
 
-/// The image the receiver's own image is built from, so its libraries match.
+/// The image the receiver's own image is built from.
 const IMAGE: &str =
     "ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd";
+
+/// The libraries glibc brings, which have to be the image's own.
+const GLIBC: [&str; 6] = [
+    "libc.so",
+    "libm.so",
+    "libdl.so",
+    "librt.so",
+    "libpthread.so",
+    "libresolv.so",
+];
+
+/// Copy the libraries `binary` loads into `to`, glibc's left out.
+fn lend_libraries(binary: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    let listed = Command::new("ldd").arg(binary).output().unwrap();
+    assert!(listed.status.success(), "ldd reads {}", binary.display());
+    for line in String::from_utf8(listed.stdout).unwrap().lines() {
+        let Some((name, found)) = line.trim().split_once(" => ") else {
+            continue;
+        };
+        let lent = to.join(name);
+        // A receiver of this site may be running on the copy already there.
+        if GLIBC.iter().any(|own| name.starts_with(own)) || lent.exists() {
+            continue;
+        }
+        let path = found.split_whitespace().next().unwrap();
+        fs::copy(path, lent).unwrap_or_else(|e| panic!("{name} at {path}: {e}"));
+    }
+}
 
 fn free_port() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -322,19 +353,18 @@ impl Receiver {
 
         let name = shared_service::container_name(&SUITE, Some(tag), "receiver");
         let owner = fs::metadata(site.dir.path()).unwrap();
-        // librdkafka is linked dynamically and the image has none: lend the
-        // host's libraries, which need the host to run the image's release.
-        let libraries = format!("/usr/lib/{}-linux-gnu", std::env::consts::ARCH);
+        // A test build links librdkafka dynamically and the image has none.
+        lend_libraries(&set.binary, &site.dir.path().join("lib"));
         // `timeout` ends the receiver where this process is killed and can't
         // remove it.
         let run = format!(
             "run --detach --name {name} --network host --workdir /work --user {}:{} \
              --memory {memory}m --memory-swap {memory}m --ulimit nofile=65536:65536 \
              --volume {}:/usr/local/bin/dfe-receiver:ro --volume {}:/work \
-             --volume {libraries}:{libraries}:ro \
              --env DFE_RECEIVER_VERSION_CHECK__ENABLED=false \
              --env OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:1 \
-             {IMAGE} timeout --signal=KILL {} /usr/local/bin/dfe-receiver \
+             {IMAGE} timeout --signal=KILL {} \
+             env LD_LIBRARY_PATH=/work/lib /usr/local/bin/dfe-receiver \
              --config /work/receiver.yaml --metrics-addr 127.0.0.1:{} --log-format text",
             owner.uid(),
             owner.gid(),

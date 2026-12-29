@@ -2636,18 +2636,15 @@ fn dlq_backends(
 /// The most the DLQ's Kafka producer queues where its file can hold it.
 const DLQ_QUEUE: u64 = 64 * 1024 * 1024;
 
-/// Start the DLQ the config asks for, or `None` when it is disabled or fails
-/// to start.
+/// Start the DLQ the config asks for, or `None` when it is disabled.
 ///
-/// A backend that fails to start is left out, counted by scalo in
-/// `dlq_backend_start_failures_total{backend}`, and the receiver runs on with
-/// the others. With none started, a held dead letter is not taken, so its
-/// sender is told to retry.
+/// A backend that fails to start beside another is left out, counted by scalo
+/// in `dlq_backend_start_failures_total{backend}`.
 ///
 /// # Errors
 ///
 /// [`Error::Config`] when the Kafka config is refused, before any client is
-/// built: the main producer shares it and would be refused next.
+/// built, or when files are the only backend and the file can't be opened.
 fn spawn_dlq(config: &Config) -> Result<Option<Arc<Dlq>>> {
     if !config.routing.dlq.enabled {
         debug!("DLQ disabled by config");
@@ -2656,25 +2653,15 @@ fn spawn_dlq(config: &Config) -> Result<Option<Arc<Dlq>>> {
     let (dlq_config, kafka) = dlq_backends(config)?;
     // On a token of its own: a sink still dead-letters while it flushes at shutdown.
     let open = CancellationToken::new();
-    match Dlq::spawn(&dlq_config, "receiver", kafka.as_ref(), open) {
-        Ok(d) => {
-            info!(
-                mode = ?dlq_config.mode,
-                kafka_backend = dlq_config.kafka.enabled,
-                file_backend = dlq_config.file.enabled,
-                "DLQ enabled"
-            );
-            Ok(Some(Arc::new(d)))
-        }
-        Err(e) => {
-            error!(
-                error = %e,
-                "DLQ failed to start; running without one, so a record a destination \
-                 refuses for good is dropped"
-            );
-            Ok(None)
-        }
-    }
+    let dlq = Dlq::spawn(&dlq_config, "receiver", kafka.as_ref(), open)
+        .map_err(|e| Error::Config(format!("the DLQ can't start: {e}")))?;
+    info!(
+        mode = ?dlq_config.mode,
+        kafka_backend = dlq_config.kafka.enabled,
+        file_backend = dlq_config.file.enabled,
+        "DLQ enabled"
+    );
+    Ok(Some(Arc::new(dlq)))
 }
 
 /// The spool directory of gRPC destination `name`, relative to the spillover
@@ -2970,7 +2957,7 @@ mod tests {
     async fn a_batch_arriving_late_in_a_shutdown_gets_what_is_left_of_the_hold() {
         let totals = CounterTotals::default();
         let _recorder = metrics::set_default_local_recorder(&totals);
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.kafka.brokers = vec!["192.0.2.1:9092".to_string()];
         let shutdown = CancellationToken::new();
         let state = PipelineState::new(SharedConfig::new(config), shutdown.clone())
@@ -2996,14 +2983,18 @@ mod tests {
         assert_eq!(totals.total("transport_ack_released_total"), 1);
     }
 
+    /// Every write of the file DLQ under `dir` fails from here on.
+    fn break_dlq(dir: &Path) {
+        let service = dir.join("receiver");
+        let _ = std::fs::remove_dir_all(&service);
+        std::fs::write(&service, b"not a directory").unwrap();
+    }
+
     fn test_config() -> Config {
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         // Use loader destination to avoid needing Kafka brokers
         config.destinations.default = "loader".into();
         config.loader.transport = "memory".to_string();
-        // The shipped DLQ with a file path no backend can start under, so no
-        // test writes /var/spool, root or not.
-        config.routing.dlq.file_path = "/dev/null/dlq".to_string();
         config
     }
 
@@ -3957,41 +3948,17 @@ mod tests {
         config
     }
 
-    /// A DLQ backend that fails to start is counted by name and logged at
-    /// error, with the reason.
+    /// A dead-letter file that can't be opened, with no other backend, stops the
+    /// start and names the file.
     #[test]
-    fn a_dlq_that_fails_to_start_is_counted_and_logged_at_error() {
+    fn a_dlq_whose_only_file_cannot_open_stops_the_start() {
         let dir = tempfile::tempdir().unwrap();
-        let config = unstartable_dlq(dir.path());
-        let recorder = crate::buffer::rejects::CountedKeys::default();
-        let lines = crate::metrics::testing::capture_logs();
 
-        let dlq = metrics::with_local_recorder(&recorder, || spawn_dlq(&config));
+        let Err(Error::Config(message)) = spawn_dlq(&unstartable_dlq(dir.path())) else {
+            panic!("the start went on without a DLQ");
+        };
 
-        dlq.expect("a DLQ that fails to start is not fatal");
-        assert_eq!(
-            recorder.get("dlq_backend_start_failures_total{backend=file}"),
-            1
-        );
-        let log = lines.text();
-        assert!(log.contains("ERROR"), "{log}");
-        assert!(log.contains("no backend started"), "{log}");
-        assert!(
-            log.contains("failed to create DLQ writer"),
-            "the reason is not in the log: {log}"
-        );
-    }
-
-    /// The receiver builds and takes records with a DLQ that failed to start.
-    #[tokio::test]
-    async fn a_dlq_that_fails_to_start_leaves_the_receiver_running() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = test_state_with(unstartable_dlq(dir.path())).await;
-
-        state
-            .process(Bytes::from(r#"{"id":1}"#), &http())
-            .await
-            .unwrap();
+        assert!(message.contains("not-a-directory"), "{message}");
     }
 
     /// An archived source's records also reach the archiver, whose direct
@@ -4053,7 +4020,7 @@ mod tests {
     /// lands on the topic its source resolves to.
     #[test]
     fn the_loader_on_the_bus_takes_the_record_topic() {
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.destinations.default = "loader".into();
         config.loader.transport = "kafka".to_string();
 
@@ -4071,7 +4038,7 @@ mod tests {
     /// `loader.transport: grpc` resolves to the loader's own endpoint.
     #[test]
     fn the_loader_over_grpc_resolves_to_its_endpoint() {
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.destinations.default = "loader".into();
         config.loader.transport = "grpc".to_string();
 
@@ -4092,7 +4059,7 @@ mod tests {
     /// A declared `loader` destination wins over the built-in one.
     #[test]
     fn a_declared_loader_destination_is_left_alone() {
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.destinations.default = "loader".into();
         config.loader.transport = "kafka".to_string();
         config.destinations.named.insert(
@@ -4123,16 +4090,21 @@ mod tests {
     /// can hold is dropped and counted in the DLQ's drops.
     #[tokio::test]
     async fn an_unheld_dead_letter_with_no_dlq_backend_is_dropped_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
         let mut config = test_config();
+        config.routing.dlq.file_path = dir.path().display().to_string();
         config.validation.required_fields = vec!["org_id".to_string()];
         let state = test_state_with(config).await;
+        break_dlq(dir.path());
 
         state
             .process(Bytes::from(r#"{"a":1}"#), &http())
             .await
             .unwrap();
 
-        assert_eq!(state.dlq.as_ref().map(|dlq| dlq.dropped()), Some(1));
+        let dlq = state.dlq.as_ref().unwrap();
+        let _ = dlq.flush().await;
+        assert_eq!(dlq.dropped(), 1);
     }
 
     /// A body that is not JSON is refused for good and counted, never sent to
@@ -5313,13 +5285,16 @@ mod tests {
         assert_eq!(alpha.records(), 2);
     }
 
-    /// Held, a dead letter no DLQ backend started to hold is a retryable
-    /// failure, and the sender resends the whole batch.
+    /// Held, a dead letter no DLQ backend can hold is a retryable failure, and
+    /// the sender resends the whole batch.
     #[tokio::test]
     async fn a_held_dead_letter_with_no_dlq_backend_resends_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
         let mut config = test_config();
+        config.routing.dlq.file_path = dir.path().display().to_string();
         config.validation.required_fields = vec!["ok".to_string()];
         let state = test_state_with(config).await;
+        break_dlq(dir.path());
         let payloads = vec![
             Bytes::from(r#"{"ok":1}"#),
             Bytes::from(r#"{"not_ok":1}"#),

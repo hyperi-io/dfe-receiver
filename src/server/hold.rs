@@ -188,7 +188,7 @@ mod tests {
     use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
 
     use super::*;
-    use crate::config::{Config, SharedConfig};
+    use crate::config::SharedConfig;
     use crate::tenancy::Principal;
 
     /// Records a listener built, from a sender it cannot name.
@@ -199,7 +199,7 @@ mod tests {
     /// A pipeline on the memory transport whose guard counts only its own
     /// reservations, so a test can put it under pressure and take it off.
     async fn pipeline() -> Arc<PipelineState> {
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.destinations.default = "loader".into();
         config.loader.transport = "memory".to_string();
         let guard = MemoryGuard::with_usage_source(
@@ -231,7 +231,7 @@ mod tests {
             scalo::metrics::MetricsManager::with_config(scalo::metrics::MetricsConfig::offline(""));
         let scaling = Arc::new(crate::config::ScalingConfig::default().build_pressure());
         let metrics = Arc::new(Metrics::register_on(scaling, &manager));
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.destinations.default = "loader".into();
         config.loader.transport = "memory".to_string();
         let guard = MemoryGuard::with_usage_source(

@@ -951,7 +951,7 @@ mod tests {
         use scalo::transport::AcknowledgementsConfig;
         use tokio_util::sync::CancellationToken;
 
-        use crate::config::{Config, DestinationSpec, GrpcDestination, SharedConfig};
+        use crate::config::{DestinationSpec, GrpcDestination, SharedConfig};
         use crate::pipeline::PipelineState;
         use crate::sink::grpc::test_destination::TestDestination;
         use crate::tenancy::{Ingest, Principal};
@@ -963,7 +963,7 @@ mod tests {
             .build()
             .unwrap();
         let destination = elsewhere.block_on(async { TestDestination::start() });
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.destinations.default = "alpha".into();
         config.destinations.named.insert(
             "alpha".to_string(),

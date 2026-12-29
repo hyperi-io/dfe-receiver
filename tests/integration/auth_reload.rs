@@ -247,7 +247,7 @@ const HEADER: Credentials = Credentials {
 /// A reload revoking `credentials.old` and adding `credentials.new` reaches
 /// `listener` within [`RELOAD_DEADLINE`], with no restart.
 async fn revocation(listener: Listener, credentials: &Credentials) {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     listener.enable(&mut config);
     let auth = listener.auth(&mut config);
     auth.mode = credentials.mode;
@@ -309,7 +309,7 @@ async fn a_reload_into_mtls_over_plaintext_keeps_the_current_auth() {
 
     let mut failures: Vec<String> = Vec::new();
     for listener in listeners {
-        let mut config = Config::default();
+        let mut config = crate::common::config();
         listener.enable(&mut config);
         let auth = listener.auth(&mut config);
         auth.mode = BEARER.mode;

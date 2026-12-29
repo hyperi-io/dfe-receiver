@@ -439,7 +439,7 @@ mod tests {
     use scalo::memory::UsageSource;
 
     use crate::buffer::{MemoryGuard, MemoryGuardConfig};
-    use crate::config::{Config, DestinationSpec, GrpcDestination, SharedConfig};
+    use crate::config::{DestinationSpec, GrpcDestination, SharedConfig};
     use crate::server::flow::metrics::mock::{MockLabelledCounter, flow_metrics_for_test};
     use crate::sink::grpc::test_destination::TestDestination;
 
@@ -463,10 +463,9 @@ mod tests {
     /// A pipeline sending every record to `destination` alone, its memory
     /// guard counting only what the pipeline reserves against 1 MB.
     async fn pipeline_to(destination: &TestDestination) -> Arc<PipelineState> {
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.buffer.memory_limit = 1_000_000;
         config.loader.transport = "memory".to_string();
-        config.routing.dlq.file_path = "/dev/null/dlq".to_string();
         config.destinations.default = "alpha".into();
         config.destinations.named.insert(
             "alpha".to_string(),

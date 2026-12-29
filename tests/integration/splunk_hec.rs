@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Create a minimal config for testing with Splunk HEC enabled.
 fn test_config() -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     // HTTP server still needs a bind address (always enabled)
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::None;

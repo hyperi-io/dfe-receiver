@@ -31,7 +31,8 @@ struct Counts {
 impl Counts {
     fn refusal(&self) -> Result<(), Status> {
         if self.refusing.load(Ordering::Relaxed) {
-            return Err(Status::internal("refused"));
+            // scalo sends an `Internal` again as a passing fault.
+            return Err(Status::failed_precondition("refused"));
         }
         Ok(())
     }

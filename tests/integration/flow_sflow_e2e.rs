@@ -123,7 +123,7 @@ fn build_sflow_v5_packet() -> Vec<u8> {
 /// Construct a Config wired for Kafka delivery, with a row that routes by the
 /// flow envelope's own `_source: "sflow"`, to topic `sflow_land`.
 fn flow_kafka_config(kf: &crate::common::KafkaTestConfig, topic_suffix: &str) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::None;
 

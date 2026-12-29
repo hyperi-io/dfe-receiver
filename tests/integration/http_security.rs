@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Create a test config with specified settings.
 fn test_config(max_body_size: usize, timeout_ms: u64, auth_mode: AuthMode) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.max_body_size = max_body_size;
     config.server.request_timeout_ms = timeout_ms;

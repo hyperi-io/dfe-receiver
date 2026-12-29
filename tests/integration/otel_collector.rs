@@ -65,7 +65,7 @@ fn http(addr: SocketAddr, scheme: &str, tls: &str) -> String {
 }
 
 fn otlp_config(pki_listener_cfg: impl FnOnce(&mut Config)) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = free_addr().to_string();
     config.server.auth.mode = AuthMode::None;
     config.otlp.enabled = true;

@@ -383,7 +383,7 @@ pub(crate) mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::config::{Config, SharedConfig};
+    use crate::config::SharedConfig;
     use crate::pipeline::Acks;
     use crate::tenancy::{Ingest, Principal};
 
@@ -397,7 +397,7 @@ pub(crate) mod tests {
         limit: u64,
         max_request_memory: usize,
     ) -> PipelineState {
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.destinations.default = "loader".into();
         config.loader.transport = "memory".into();
         config.server.max_request_memory = max_request_memory;

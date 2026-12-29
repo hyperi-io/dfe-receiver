@@ -44,7 +44,7 @@ struct Listener {
 ///
 /// With `client_auth` other than `none`, each listener verifies client certificates against the CA.
 fn all_tls_config(pki: &Pki, client_auth: &str, secret: &str) -> (Config, Vec<Listener>) {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     let mut listeners: Vec<Listener> = Vec::new();
     let mut add = |name: &'static str| -> String {
         let addr = free_addr();

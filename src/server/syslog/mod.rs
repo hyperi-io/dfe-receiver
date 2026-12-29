@@ -317,12 +317,11 @@ mod tests {
     /// shutdown then ends the listener in time, with every one counted.
     #[tokio::test]
     async fn a_stalled_pipeline_stops_neither_the_reads_nor_the_exit() {
-        use crate::config::{Config, DestinationSpec, GrpcDestination, SharedConfig};
+        use crate::config::{DestinationSpec, GrpcDestination, SharedConfig};
         use crate::server::drain::CONNECTION_DRAIN;
 
         let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut config = Config::default();
-        config.routing.dlq.file_path = "/dev/null/dlq".to_string();
+        let mut config = crate::config::test_config();
         config.destinations.default = "alpha".into();
         config.destinations.named.insert(
             "alpha".to_string(),
@@ -372,9 +371,9 @@ mod tests {
     async fn a_datagram_the_pipeline_cannot_take_is_counted_as_dropped() {
         use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
 
-        use crate::config::{Config, SharedConfig};
+        use crate::config::SharedConfig;
 
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.destinations.default = "loader".into();
         config.loader.transport = "memory".to_string();
         let guard = MemoryGuard::with_usage_source(

@@ -40,6 +40,7 @@ async fn test_full_startup_lifecycle() {
     let mut config = Config::default();
     config.destinations.default = "loader".into();
     config.loader.transport = "memory".to_string();
+    config.routing.dlq.file_path = concat!(env!("CARGO_TARGET_TMPDIR"), "/dlq-smoke").into();
 
     // Step 2: Create the manager and register the DFE groups on it -- the manager
     // installs the global recorder. If this panics with SetRecorderError, the bug is back.

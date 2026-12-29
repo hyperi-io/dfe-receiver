@@ -17,6 +17,13 @@ use std::env;
 
 pub mod peers;
 
+/// The default config with a dead-letter folder this user can write.
+pub fn config() -> dfe_receiver::config::Config {
+    let mut config = dfe_receiver::config::Config::default();
+    config.routing.dlq.file_path = concat!(env!("CARGO_TARGET_TMPDIR"), "/dlq").into();
+    config
+}
+
 /// Test backend mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestMode {

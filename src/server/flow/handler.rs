@@ -357,13 +357,13 @@ impl ProtocolHandler for FlowHandler {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::config::{Config, SharedConfig};
+    use crate::config::SharedConfig;
     use crate::server::flow::metrics::mock::flow_metrics_for_test;
 
     /// Build a real `PipelineState` for tests. Uses the loader memory transport
     /// so no Kafka broker is required.
     async fn test_pipeline() -> Arc<PipelineState> {
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.destinations.default = "loader".into();
         config.loader.transport = "memory".to_string();
         let state = PipelineState::new(SharedConfig::new(config), CancellationToken::new())

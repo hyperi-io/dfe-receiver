@@ -216,7 +216,7 @@ mod tests {
                         bind_address: any,
                         ..GrpcConfig::default()
                     },
-                    ..Config::default()
+                    ..crate::config::test_config()
                 };
                 let handler = GrpcVectorHandler::new(config, pipeline, metrics);
                 let bound = handler.bound_addr();
@@ -350,7 +350,7 @@ mod tests {
         }
         let mut left = Vec::new();
         for (name, state, sent) in cases {
-            let mut config = Config::default();
+            let mut config = crate::config::test_config();
             config.kafka.brokers = vec!["192.0.2.1:9092".to_string()];
             let shutdown = CancellationToken::new();
             let pipeline = Arc::new(
@@ -417,7 +417,7 @@ mod tests {
     /// A listener on a pipeline whose memory guard counts reservations alone,
     /// up to `limit_bytes` of them.
     async fn serving(name: &str, limit_bytes: u64) -> (TcpStream, Arc<Metrics>, CancellationToken) {
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.destinations.default = "loader".into();
         config.loader.transport = "memory".to_string();
         let guard = MemoryGuard::with_usage_source(
