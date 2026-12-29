@@ -11,7 +11,7 @@ The receiver serves Prometheus metrics on its metrics listener (`metrics.address
 | `receiver_request_duration_seconds` | Histogram | `transport` | Time from receipt to the answer |
 | `receiver_bytes_received_total` | Counter | `transport` | Bytes ingested |
 | `receiver_active_connections` | Gauge | `transport` | Open inbound connections |
-| `receiver_messages_waiting` | Gauge | `transport` | GELF and Fluent Forward messages read whole that wait for memory ([hardening.md](hardening.md)) |
+| `receiver_messages_waiting` | Gauge | `transport` | GELF and Fluent Forward messages read whole, and one-way UDP batches, that wait for memory ([hardening.md](hardening.md)) |
 | `receiver_connections_closed_total` | Counter | `transport`, `reason` | Connections closed for a limit: `over_limit`, `no_first_byte`, `frame_timeout`, `write_timeout`, `idle`, and on Windows event collection `not_signed_in` (too many connections with no host yet) and `host_connections` (a ninth for one host) |
 | `receiver_autoparse_hits_total` | Counter | `transport`, `format` | Records [autoparse](protocols.md#autoparse) sent as the fields of the format that took them |
 | `receiver_autoparse_misses_total` | Counter | `transport` | Records autoparse offered that no format took, sent as they came |
@@ -23,11 +23,17 @@ The receiver serves Prometheus metrics on its metrics listener (`metrics.address
 | `receiver_request_timeouts_total`, `receiver_body_size_rejected_total` | Counter | `transport` | 408s and 413s, the second with gRPC messages over their size limit and Fluent Forward messages over a size, entry or memory limit |
 | `backpressure_events_total` | Counter | | Requests and frames told to retry, and each try of a message that waits for room |
 | `receiver_rate_limited_total` | Counter | `transport` | 429s from `server.rate_limit` |
-| `receiver_ip_filter_rejected_total` | Counter | `transport` | Connections and datagrams the IP filter refused |
+| `receiver_ip_filter_rejected_total` | Counter | `transport` | Connections and datagrams the IP filter refused. One-way UDP's are on `transport_dropped_total{transport="udp",reason="ip_filter"}` |
 | `receiver_unsupported_encoding_total` | Counter | `transport` | 415s for a `Content-Encoding` or media type the receiver does not read, and gRPC calls in an encoding other than gzip |
 | `receiver_tls_handshake_failures_total` | Counter | | Handshakes that failed or timed out |
 | `receiver_header_replaced_total` | Counter | `path` | Records whose `_timestamp_received`, `_source` or `_org_id` a sender wrote and the receiver replaced: `swap` where only the time was swapped in place, `parse` where the record was read for every key first |
-| `receiver_records_dropped_total` | Counter | `transport`, `reason` | Records dropped with no way to tell the sender: `unavailable` (the pipeline couldn't take a UDP record, or a GELF or Fluent Forward message had no room in memory), `rejected` (it can never be taken, or read), `shutdown`, `oversize`, `kernel`, `incomplete` (part of a frame in hand when a syslog TCP, GELF or Fluent Forward connection ended), `queue_full` (a syslog UDP read that didn't fit in `syslog.udp_queue_size`) |
+| `receiver_records_dropped_total` | Counter | `transport`, `reason` | Records dropped with no way to tell the sender: `unavailable` (the pipeline couldn't take a UDP record, or a GELF or Fluent Forward message or a one-way UDP record had no room in memory), `filtered` (a one-way UDP record a filter dead-letters, with no dead-letter queue), `rejected` (it can never be taken, or read), `shutdown`, `oversize`, `kernel`, `incomplete` (part of a frame in hand when a syslog TCP, GELF or Fluent Forward connection ended), `queue_full` (a syslog UDP read that didn't fit in `syslog.udp_queue_size`) |
+| `udp_messages_total` | Counter | `outcome` | [One-way UDP](one-way-udp.md) messages: `received`, `repaired`, `incomplete`, `lost`, `refused` or `corrupt` |
+| `udp_records_lost_total` | Counter | | Records in one-way UDP messages that didn't arrive |
+| `udp_sessions` | Gauge | | One-way UDP senders now |
+| `udp_sessions_ended_total` | Counter | `tail` | One-way UDP senders that ended: `known` where the last heartbeat heard covers every message seen, `unknown` where it doesn't. A message lost along with every heartbeat after it goes unseen either way |
+| `udp_sessions_joined_late_total` | Counter | | One-way UDP senders already under way when first heard |
+| `transport_dropped_total` | Counter | `transport`, `reason` | One-way UDP packets (`transport="udp"`) turned away: `kernel`, `ip_filter`, `version`, `crc`, `malformed`, `too_large`, `mismatch`, `repeat`, `late` or `sessions_full` |
 | `records_received_total` | Counter | | Records, counted once when a listener first offers each to the pipeline |
 | `records_processed_total` / `records_delivered_total` | Counter | | Records the pipeline took |
 | `records_error_total` | Counter | | Records refused for good |
@@ -132,7 +138,11 @@ groups:
         labels:
           severity: info
       - alert: IpFilterRejecting
-        expr: sum by (transport) (rate(receiver_ip_filter_rejected_total[5m])) > 0
+        expr: >-
+          sum by (transport) (
+            rate(receiver_ip_filter_rejected_total[5m])
+            or rate(transport_dropped_total{reason="ip_filter"}[5m])
+          ) > 0
         for: 15m
         labels:
           severity: info

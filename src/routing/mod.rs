@@ -497,6 +497,14 @@ impl Router {
         self.bindings.binds(ingest.principal())
     }
 
+    /// The binding that holds the records of `ingest`: the one it is pinned to,
+    /// else its principal's.
+    pub(crate) fn binding<'b>(&'b self, ingest: &'b Ingest) -> &'b Binding {
+        ingest
+            .pinned()
+            .unwrap_or_else(|| self.bindings.resolve(ingest.principal()))
+    }
+
     /// Route one record from `ingest`: run the rules, hold its `_org_id` to
     /// the sender's binding, write its header fields, and pick its destinations.
     ///
@@ -509,17 +517,17 @@ impl Router {
     ///
     /// [`Error::Validation`] when a header field must be replaced and the
     /// record does not parse as a JSON object.
-    pub fn route<'r>(
+    pub fn route<'r: 'b, 'b>(
         &'r self,
         payload: Bytes,
-        ingest: &Ingest,
+        ingest: &'b Ingest,
         received_ms: u128,
         tally: &mut Batch<'r>,
-    ) -> Result<Routed<'r>> {
+    ) -> Result<Routed<'b>> {
         let bytes = payload.clone();
         let json = JsonPayload::trusted(&bytes);
         let found = self.found(&json, &bytes, self.enrichment_enabled);
-        let binding = self.bindings.resolve(ingest.principal());
+        let binding = self.binding(ingest);
         let record = Record::new(&json, &found, ingest);
         let clamp = Clamp::new(self.org, binding.orgs(), binding.default_org());
         let outcome = tally.evaluate_clamped(&record, &clamp);
@@ -565,12 +573,12 @@ impl Router {
     ///
     /// [`Error::Validation`] when the record holds another `_org_id` and does
     /// not parse as a JSON object.
-    pub fn assign_org<'r>(
+    pub fn assign_org<'r: 'b, 'b>(
         &'r self,
         payload: Bytes,
-        ingest: &Ingest,
+        ingest: &'b Ingest,
         tally: &mut Batch<'r>,
-    ) -> Result<(Bytes, &'r str)> {
+    ) -> Result<(Bytes, &'b str)> {
         self.assign(payload, ingest, None, tally)
     }
 
@@ -583,31 +591,31 @@ impl Router {
     ///
     /// [`Error::Validation`] when a header field must be replaced and the
     /// record does not parse as a JSON object.
-    pub fn stamp_for_topic<'r>(
+    pub fn stamp_for_topic<'r: 'b, 'b>(
         &'r self,
         payload: Bytes,
-        ingest: &Ingest,
+        ingest: &'b Ingest,
         source: &str,
         received_ms: u128,
         tally: &mut Batch<'r>,
-    ) -> Result<(Bytes, &'r str)> {
+    ) -> Result<(Bytes, &'b str)> {
         let stamp = self.enrichment_enabled.then_some((source, received_ms));
         self.assign(payload, ingest, stamp, tally)
     }
 
     /// Clamp and write `_org_id`, and `_source` and `_timestamp_received` from
     /// `stamp` when given.
-    fn assign<'r>(
+    fn assign<'r: 'b, 'b>(
         &'r self,
         payload: Bytes,
-        ingest: &Ingest,
+        ingest: &'b Ingest,
         stamp: Option<(&str, u128)>,
         tally: &mut Batch<'r>,
-    ) -> Result<(Bytes, &'r str)> {
+    ) -> Result<(Bytes, &'b str)> {
         let bytes = payload.clone();
         let json = JsonPayload::trusted(&bytes);
         let found = self.found(&json, &bytes, stamp.is_some());
-        let binding = self.bindings.resolve(ingest.principal());
+        let binding = self.binding(ingest);
         let record = Record::new(&json, &found, ingest);
         let clamp = Clamp::new(self.org, binding.orgs(), binding.default_org());
         let outcome = tally.evaluate_clamped(&record, &clamp);
@@ -682,16 +690,16 @@ impl Router {
 
     /// The org a record lands in: the clamped assignment, else the record's
     /// own value the clamp kept.
-    fn final_org<'r>(
-        &'r self,
+    fn final_org<'b>(
+        &self,
         outcome: &Outcome<'_>,
         found: &Found<'_>,
-        binding: &'r Binding,
-    ) -> &'r str {
+        binding: &'b Binding,
+    ) -> &'b str {
         outcome
             .value(self.org)
             .or_else(|| text(&found.org))
-            .and_then(|org| self.bindings.org(org))
+            .and_then(|org| binding.org(org))
             .unwrap_or(binding.default_org())
     }
 
@@ -1016,8 +1024,9 @@ mod tests {
         )]));
         let record = r#"{"_source":"crates_audit","_timestamp_received":1757000000000}"#;
         let mut tally = r.tally();
+        let ingest = listener("grpc");
         let routed = r
-            .route(Bytes::from(record), &listener("grpc"), NOW, &mut tally)
+            .route(Bytes::from(record), &ingest, NOW, &mut tally)
             .unwrap();
         let text = std::str::from_utf8(&routed.payload).unwrap();
         assert_eq!(text.matches("\"_source\"").count(), 1, "{text}");
@@ -1057,8 +1066,9 @@ mod tests {
             ("{\"\\u005ftimestamp_received\":5}", &[("_original", 5)]),
         ] {
             let mut tally = r.tally();
+            let ingest = listener("http");
             let routed = r
-                .route(Bytes::from(record), &listener("http"), NOW, &mut tally)
+                .route(Bytes::from(record), &ingest, NOW, &mut tally)
                 .expect("routes");
             let held: Vec<u64> = sonic_rs::to_object_iter(&routed.payload[..])
                 .map(|pair| pair.expect("a top-level field"))
@@ -1075,10 +1085,11 @@ mod tests {
 
         // The common relayed record is swapped in its bytes, not parsed.
         let mut tally = r.tally();
+        let ingest = listener("http");
         let routed = r
             .route(
                 Bytes::from(r#"{"_timestamp_received":5, "a":1}"#),
-                &listener("http"),
+                &ingest,
                 NOW,
                 &mut tally,
             )
@@ -1164,10 +1175,11 @@ mod tests {
         config.rules = config.rules.lookup("jobs", [("n1", "node")]);
         let r = router(&config);
         let mut tally = r.tally();
+        let ingest = listener("http");
         let routed = r
             .route(
                 Bytes::from(r#"{"_source":7,"job":"n1"}"#),
-                &listener("http"),
+                &ingest,
                 NOW,
                 &mut tally,
             )
@@ -1385,9 +1397,8 @@ mod tests {
                 record
             };
             let mut tally = r.tally();
-            let routed = r
-                .route(payload, &credential("acme-agents"), NOW, &mut tally)
-                .expect("routes");
+            let ingest = credential("acme-agents");
+            let routed = r.route(payload, &ingest, NOW, &mut tally).expect("routes");
             let value: serde_json::Value = serde_json::from_slice(&routed.payload).unwrap();
             assert_eq!(routed.org, "acme", "{source_org_id:?}");
             assert_eq!(value["_source"], "main", "{source_org_id:?}");
@@ -1598,8 +1609,9 @@ mod tests {
         ] {
             let payload = Bytes::from(record);
             let mut tally = r.tally();
+            let ingest = credential(id);
             let (out, _) = r
-                .assign_org(payload.clone(), &credential(id), &mut tally)
+                .assign_org(payload.clone(), &ingest, &mut tally)
                 .expect("assigns");
             assert_eq!(out.as_ptr(), payload.as_ptr(), "{record} was rewritten");
         }
@@ -1720,10 +1732,11 @@ mod tests {
     fn the_org_pass_writes_the_org_and_leaves_the_rest() {
         let r = router(&with_bindings(Config::default()));
         let mut tally = r.tally();
+        let ingest = credential("beta-agents");
         let (payload, org) = r
             .assign_org(
                 Bytes::from(r#"{"_source":"runzero","a":1}"#),
-                &credential("beta-agents"),
+                &ingest,
                 &mut tally,
             )
             .unwrap();

@@ -73,6 +73,9 @@ mod lumberjack;
 mod named_destinations;
 #[path = "integration/one_line.rs"]
 mod one_line;
+#[cfg(target_os = "linux")]
+#[path = "integration/one_way_udp.rs"]
+mod one_way_udp;
 #[path = "integration/original_event.rs"]
 mod original_event;
 #[cfg(feature = "otlp")]

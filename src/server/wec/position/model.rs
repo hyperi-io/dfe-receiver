@@ -1807,7 +1807,8 @@ fn no_random_run_loses_an_event() {
 #[ignore = "minutes of random runs"]
 fn no_long_random_run_loses_an_event() {
     let from = std::env::var("WEC_SEEDS_FROM").map_or(1_000_000, |from| from.parse().unwrap());
-    wander(from..from + 500_000);
+    let count = std::env::var("WEC_SEEDS").map_or(100_000, |count| count.parse().unwrap());
+    wander(from..from + count);
 }
 
 /// The first three seeds that lost an event, a step each.

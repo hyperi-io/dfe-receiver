@@ -52,6 +52,7 @@ EXPOSE 9090 8080
 #   6514/tcp syslog-tls -- when config.syslog.enabled is "true"
 #   24224/tcp fluent -- when config.fluent.enabled is "true"
 #   12201/tcp gelf -- when config.gelf.enabled is "true"
+#   7400/udp one-way-udp -- when config.one_way_udp.enabled is "true"
 #   2055/udp netflow -- when config.flow.enabled is "true"
 #   4739/udp netflow-ipfix -- when config.flow.enabled is "true"
 #   6343/udp sflow -- when config.flow.enabled is "true"

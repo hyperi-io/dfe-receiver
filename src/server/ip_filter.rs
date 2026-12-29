@@ -12,11 +12,11 @@
 //! blocked) modes. The CIDRs compile to one sorted range list, so a lookup is
 //! one binary search per connection.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv6Net};
 use scalo::grippo::ip::{Families, IpSet};
 use scalo::logger::log_debounced;
 use tracing::{error, info};
@@ -49,15 +49,54 @@ enum IpFilterInner {
 /// it maps, since a peer is looked up by its canonical address. The families
 /// stay apart, so `::/0` holds no IPv4 peer.
 pub(crate) fn parse_cidrs(cidrs: &[String]) -> Result<IpSet, String> {
-    let mut nets: Vec<String> = Vec::with_capacity(cidrs.len());
-    for cidr in cidrs {
-        let net: IpNet = cidr
-            .trim()
-            .parse()
-            .map_err(|e| format!("'{cidr}' is not a CIDR ({e})"))?;
-        nets.push(canonical(net).to_string());
-    }
+    let nets: Vec<String> = canonical_nets(cidrs)?
+        .iter()
+        .map(ToString::to_string)
+        .collect();
     IpSet::with_families(&nets, Families::Apart).map_err(|e| format!("CIDR list: {e}"))
+}
+
+/// `cidrs` written so scalo's own IP filter lists the peers [`parse_cidrs`]
+/// does. That filter refuses a prefix length on an IPv4-mapped address, and an
+/// IPv6 CIDR around those addresses lists every IPv4 peer in it.
+pub(crate) fn cidrs_for_scalo(cidrs: &[String]) -> Result<Vec<String>, String> {
+    Ok(canonical_nets(cidrs)?
+        .into_iter()
+        .flat_map(|net| match net {
+            IpNet::V6(net) => without_mapped(net).into_iter().map(IpNet::V6).collect(),
+            IpNet::V4(_) => vec![net],
+        })
+        .map(|net| net.to_string())
+        .collect())
+}
+
+/// The CIDRs that hold every address of `net` outside `::ffff:0:0/96`.
+fn without_mapped(net: Ipv6Net) -> Vec<Ipv6Net> {
+    let mapped = Ipv4Addr::UNSPECIFIED.to_ipv6_mapped();
+    if !net.contains(&mapped) {
+        return vec![net];
+    }
+    // Each prefix length adds the half that doesn't hold them.
+    (net.prefix_len() + 1..=96)
+        .filter_map(|prefix| {
+            let other_half = mapped.to_bits() ^ (1 << (128 - prefix));
+            Ipv6Net::new(other_half.into(), prefix).ok()
+        })
+        .map(|half| half.trunc())
+        .collect()
+}
+
+fn canonical_nets(cidrs: &[String]) -> Result<Vec<IpNet>, String> {
+    cidrs
+        .iter()
+        .map(|cidr| {
+            let net: IpNet = cidr
+                .trim()
+                .parse()
+                .map_err(|e| format!("'{cidr}' is not a CIDR ({e})"))?;
+            Ok(canonical(net))
+        })
+        .collect()
 }
 
 /// `net` as an IPv4 CIDR when it lies wholly inside `::ffff:0:0/96`.

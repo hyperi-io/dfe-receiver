@@ -21,7 +21,7 @@
 #![allow(clippy::expect_used)]
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use dfe_receiver::config::AuthMode;
@@ -416,15 +416,25 @@ const LAST: u64 = 99;
 /// The records a topic holds, read to its end.
 async fn topic_records(kf: &crate::common::KafkaTestConfig, topic: &str) -> Vec<Vec<u8>> {
     use rdkafka::consumer::Consumer;
+    use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 
     let consumer = kafka_consumer(kf, topic).expect("consumer setup");
     // The broker call blocks, and every row shares this runtime.
     let asked = topic.to_string();
     let (consumer, end) = tokio::task::spawn_blocking(move || {
-        let (_, end) = consumer
-            .fetch_watermarks(&asked, 0, Duration::from_secs(10))
-            .expect("the topic's end");
-        (consumer, end)
+        // A topic just created has no leader for a moment.
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            match consumer.fetch_watermarks(&asked, 0, Duration::from_secs(10)) {
+                Ok((_, end)) => break (consumer, end),
+                Err(KafkaError::MetadataFetch(RDKafkaErrorCode::UnknownPartition))
+                    if Instant::now() < until =>
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(error) => panic!("the end of {asked}: {error}"),
+            }
+        }
     })
     .await
     .expect("watermark task");
