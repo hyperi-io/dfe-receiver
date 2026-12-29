@@ -122,6 +122,10 @@ pub fn contract() -> DeploymentContract {
                 .when_equals("config.gelf.enabled", "true")
                 .bound_from("gelf.bind_address")
                 .public(),
+            PortContract::udp("one-way-udp", 7400)
+                .when_equals("config.one_way_udp.enabled", "true")
+                .bound_from("one_way_udp.listen.address")
+                .public(),
             // Unified flow mode only: split mode binds its own operator-chosen ports.
             PortContract::udp("netflow", 2055)
                 .when_equals("config.flow.enabled", "true")
@@ -199,7 +203,7 @@ pub fn contract() -> DeploymentContract {
 
 /// The config keys the contract advertises as the deployment default. Each
 /// value is read from `Config::default()`, so the two cannot drift.
-const DEFAULT_CONFIG_KEYS: [&str; 46] = [
+const DEFAULT_CONFIG_KEYS: [&str; 48] = [
     "/server/bind_address",
     "/server/max_body_size",
     "/server/max_request_memory",
@@ -227,6 +231,8 @@ const DEFAULT_CONFIG_KEYS: [&str; 46] = [
     "/fluent/bind_address",
     "/gelf/enabled",
     "/gelf/bind_address",
+    "/one_way_udp/enabled",
+    "/one_way_udp/listen/address",
     "/flow/enabled",
     "/flow/bind_address",
     "/flow/ports",
@@ -354,6 +360,7 @@ fn capabilities() -> Vec<scalo::deployment::Capability> {
                 ingest("prometheus_rw", "Prometheus Remote Write."),
                 ingest("fluent", "Fluent Forward protocol."),
                 ingest("gelf", "Graylog Extended Log Format."),
+                ingest("one_way_udp", "scalo one-way UDP, for links with no path back."),
                 ingest("flow", "NetFlow v5/v9 + IPFIX + sFlow v5."),
                 ingest("webhook", "Generic authenticated webhook intake: POST /webhook/{caller}, per-caller HMAC or static-header auth, per-caller topic."),
                 ingest("wec", "Windows event collection: Windows hosts push their event logs under Group Policy, signed in with Kerberos or a machine certificate."),
@@ -515,6 +522,7 @@ mod tests {
                 "syslog-tls",
                 "fluent",
                 "gelf",
+                "one-way-udp",
                 "netflow",
                 "netflow-ipfix",
                 "sflow",
@@ -527,7 +535,16 @@ mod tests {
             .filter(|p| p.protocol == "UDP")
             .map(|p| p.name.as_str())
             .collect();
-        assert_eq!(udp, ["syslog-udp", "netflow", "netflow-ipfix", "sflow"]);
+        assert_eq!(
+            udp,
+            [
+                "syslog-udp",
+                "one-way-udp",
+                "netflow",
+                "netflow-ipfix",
+                "sflow"
+            ]
+        );
     }
 
     /// The public ports are the ingest surface a load balancer may expose, so

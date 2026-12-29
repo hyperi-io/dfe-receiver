@@ -109,7 +109,7 @@ Each listener's answer, and the protocol rule behind it, is in [internals.md](in
 
 ## The answer waits for the destination
 
-A listener with an answer in its protocol holds it until every destination confirmed the request's records: a Kafka delivery report, a gRPC destination's answer, or a dead-letter write the DLQ confirmed. That is `acknowledgements.enabled`, default on, per listener: `server`, `grpc`, `otlp`, `splunk_hec`, `lumberjack`, `fluent`, `webhook`, `prometheus_rw`. Syslog, GELF and flow have no answer to hold.
+A listener with an answer in its protocol holds it until every destination confirmed the request's records: a Kafka delivery report, a gRPC destination's answer, or a dead-letter write the DLQ confirmed. That is `acknowledgements.enabled`, default on, per listener: `server`, `grpc`, `otlp`, `splunk_hec`, `lumberjack`, `fluent`, `webhook`, `prometheus_rw`. Syslog, GELF, one-way UDP and flow have no answer to hold.
 
 A held answer waits for the destination and bypasses the buffer, and an enqueue answer is given at once. Once shutdown starts, a request still held 2 s later gets the retryable answer. Each HTTP, gRPC and raw TCP listener gives its connections 3 s to finish, then closes the rest unanswered.
 
@@ -241,7 +241,7 @@ After a size refusal each record of the batch is sent once more on its own. Any 
 
 ## The dead-letter queue
 
-The file DLQ keeps a record whole up to just under three quarters of `routing.dlq.file_max_bytes`, 24 MiB by default, and never less than 1 KiB. A Kafka-only DLQ keeps 512 KiB of a payload. A longer record is cut to that where its sender was already answered, sends on a protocol with no refusal (syslog, GELF, Lumberjack, Fluent Forward), or posted it in a body where another record was taken. Any other sender hears it rejected.
+The file DLQ keeps a record whole up to just under three quarters of `routing.dlq.file_max_bytes`, 24 MiB by default, and never less than 1 KiB. A Kafka-only DLQ keeps 512 KiB of a payload. A longer record is cut to that where its sender was already answered, sends on a protocol with no refusal (syslog, GELF, one-way UDP, Lumberjack, Fluent Forward), or posted it in a body where another record was taken. Any other sender hears it rejected.
 
 A Fluent Forward message that isn't one, and an entry that isn't a time and a map, go to the DLQ as they came. An entry past the memory one request may take goes as its first 4 KiB. The ack follows once the DLQ has them, or once they count in `receiver_records_dropped_total{reason="rejected"}` where no DLQ can hold them. The connection closes on a value that isn't an array, once that one is kept. It closes on bytes that aren't MessagePack too, and those aren't kept.
 
@@ -255,7 +255,7 @@ The sink builds a `ThreadedProducer` instead of using scalo's `KafkaProducer`, b
 
 ## Buffering is for answers given at enqueue
 
-A held answer sends straight to the destination's sink: the sender still has the record, so nothing buffers or spools it. A buffer, and its spool, are built when some enabled listener answers at enqueue -- one with `acknowledgements.enabled: false`, or syslog, GELF or flow. With every listener holding, `buffer.spillover.enabled` opens no spool.
+A held answer sends straight to the destination's sink: the sender still has the record, so nothing buffers or spools it. A buffer, and its spool, are built when some enabled listener answers at enqueue -- one with `acknowledgements.enabled: false`, or syslog, GELF, one-way UDP or flow. With every listener holding, `buffer.spillover.enabled` opens no spool.
 
 For answers given at enqueue, the default backend is an in-memory buffer behind a circuit breaker, with no disk involved. For the Kubernetes deployment that is the right trade -- OOMKill plus KEDA answers a backlog by adding pods, and a spool on an ephemeral volume buys little. Admission does not wait on a destination: the buffer queues while its sink is down and answers the retry signal once it is full, and a held record bound for a down destination is refused at once, unsent. Records bound for other destinations are taken meanwhile.
 

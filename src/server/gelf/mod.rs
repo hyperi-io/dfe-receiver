@@ -38,7 +38,7 @@ use crate::pipeline::{Acks, PipelineState, Reservation};
 use crate::server::estimate::{self, UNCOUNTED};
 use crate::server::frame_clock::{Clocked, Framing, Quiet, next_frame};
 use crate::server::frame_scan::FrameScan;
-use crate::server::hold::{hold_until_settled, reserve_when_free};
+use crate::server::hold::{Stop, hold_until_settled, reserve_when_free};
 use crate::server::http::Accept;
 use crate::server::listen::{Sampled, listen};
 use crate::server::raw_tcp::{RawTcp, Serve};
@@ -119,7 +119,8 @@ async fn room(
     }
     match estimate::admit(estimate::gelf(raw), "GELF message", pipeline.request_cap()) {
         Ok(bytes) => {
-            reserve_when_free(pipeline, raw.len(), bytes, metrics, TRANSPORT, shutdown).await
+            let stop = Stop::BetweenOffers(shutdown);
+            reserve_when_free(pipeline, raw.len(), bytes, metrics, TRANSPORT, stop).await
         }
         Err(e) => Some(Err(e)),
     }

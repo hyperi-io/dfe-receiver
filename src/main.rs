@@ -468,6 +468,12 @@ mod tests {
                 &["transport", "mode"],
             ),
             ("transport_drops_total", Counter, &["transport", "reason"]),
+            ("udp_messages_total", Counter, &["outcome"]),
+            ("udp_records_lost_total", Counter, &[]),
+            ("udp_sessions", Gauge, &[]),
+            ("udp_sessions_ended_total", Counter, &["tail"]),
+            ("udp_sessions_joined_late_total", Counter, &[]),
+            ("transport_dropped_total", Counter, &["transport", "reason"]),
         ] {
             let entry = manifest
                 .metrics

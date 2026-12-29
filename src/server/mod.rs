@@ -35,6 +35,7 @@ mod listen;
 pub mod lumberjack;
 mod metric_record;
 pub mod netflow;
+pub mod one_way_udp;
 #[cfg(feature = "otlp")]
 pub mod otlp;
 pub mod prometheus_rw;
@@ -67,6 +68,7 @@ use crate::server::gelf::GelfHandler;
 use crate::server::grpc::GrpcVectorHandler;
 use crate::server::http::HttpHandler;
 use crate::server::lumberjack::LumberjackHandler;
+use crate::server::one_way_udp::OneWayUdpHandler;
 #[cfg(feature = "otlp")]
 use crate::server::otlp::OtlpHandler;
 use crate::server::prometheus_rw::PrometheusRwHandler;
@@ -227,6 +229,15 @@ impl Server {
             )));
         }
 
+        // One-way UDP handler (if enabled)
+        if config.one_way_udp.enabled {
+            handlers.push(Box::new(OneWayUdpHandler::new(
+                config.one_way_udp.clone(),
+                self.state.clone(),
+                self.metrics.clone(),
+            )));
+        }
+
         // Webhook intake on its own listener. With no bind_address the routes
         // ride the HTTP handler's listener instead (see http::run_server).
         if config.webhook.enabled && config.webhook.bind_address.is_some() {
@@ -275,6 +286,7 @@ impl Server {
         for (listener, enabled) in [
             ("syslog", config.syslog.enabled),
             ("gelf", config.gelf.enabled),
+            ("one_way_udp", config.one_way_udp.enabled),
             ("flow", config.flow.enabled || config.flow.split.is_some()),
         ] {
             if enabled {

@@ -541,6 +541,9 @@ pub(crate) struct Offered(Option<Weak<Routes>>);
 enum Target<'a> {
     /// Enriched and routed to the destinations the routing rules pick.
     Routed,
+    /// Dead-lettered for this reason, as a filter of the listener's asks, and
+    /// offered only where there is a DLQ.
+    Filtered(&'a str),
     /// Sent to `topic`, which the listener chose, stamped with `source` and
     /// the receive time as a routed record is, and with no routing. `unread`
     /// is the index of each record the listener could not read as JSON, in order.
@@ -1085,6 +1088,11 @@ impl PipelineState {
         }
     }
 
+    /// The governor's pressure latch, for a transport that sheds on its own.
+    pub(crate) fn pressure(&self) -> Option<Arc<UnifiedPressure>> {
+        self.pressure.clone()
+    }
+
     /// Check if backpressure should be applied.
     pub fn should_apply_backpressure(&self) -> bool {
         self.under_pressure()
@@ -1203,23 +1211,19 @@ impl PipelineState {
 
     /// [`process_reserved`](Self::process_reserved) for a stream listener's
     /// records, which may be offered again. The caller counts them as received.
+    /// `filtered` dead-letters them all for that reason.
     pub(crate) async fn offer_reserved(
         &self,
         reserved: &mut Reservation,
         payloads: &[Bytes],
         acks: &Acks,
         ingest: &Ingest,
+        filtered: Option<&str>,
     ) -> BatchOutcome {
         let (routes, hold) = (self.routes(), Some((acks, None)));
-        self.run_under(
-            &routes,
-            payloads,
-            Target::Routed,
-            ingest,
-            hold,
-            Some(reserved),
-        )
-        .await
+        let target = filtered.map_or(Target::Routed, Target::Filtered);
+        self.run_under(&routes, payloads, target, ingest, hold, Some(reserved))
+            .await
     }
 
     /// The same for a batch whose every offer goes where its first went. `None` once a reload has changed the routes
@@ -1324,6 +1328,13 @@ impl PipelineState {
             .await;
         self.count_settled(&outcome);
         outcome
+    }
+
+    /// `ingest` held to its principal's binding as it stands, so records that
+    /// wait out a reload land in the orgs they came in under.
+    pub(crate) fn pin(&self, ingest: Ingest) -> Ingest {
+        let binding = self.routes().router.binding(&ingest).clone();
+        ingest.held_to(binding)
     }
 
     /// Count records a listener offered for the first time.
@@ -1620,6 +1631,12 @@ impl PipelineState {
             return Err(Error::Validation(validation::NOT_JSON.into()));
         }
 
+        // The filter has decided, so the validator has no say and counts nothing.
+        if let Target::Filtered(reason) = target {
+            trace!(reason, "Message dead-lettered by a filter");
+            return self.send_to_dlq(&payload, reason, ingest, dispatch).await;
+        }
+
         // Validate (read guard dropped before any .await)
         let validation = self.validator.read().validate(&payload);
 
@@ -1671,6 +1688,7 @@ impl PipelineState {
         }
 
         match target {
+            Target::Filtered(_) => unreachable!("invariant: a filtered record returned above"),
             Target::Routed => self.process_routed(payload, ingest, dispatch).await,
             // The memory transport has no broker for a topic the listener picked.
             Target::Topic { .. } if self.kafka.is_none() && dispatch.discards() => Ok(()),
@@ -2013,6 +2031,11 @@ impl PipelineState {
             }
             .map(drop)
         }
+    }
+
+    /// Whether there is a dead letter queue.
+    pub(crate) fn has_dlq(&self) -> bool {
+        self.dlq.is_some()
     }
 
     /// Get memory guard for external access.
@@ -3696,10 +3719,13 @@ mod tests {
         let mut config = test_config();
         file_dlq(&mut config, dir.path());
         let shutdown = CancellationToken::new();
-        let orchestrator =
-            Orchestrator::new(config, Arc::new(Metrics::default()), shutdown.clone())
-                .await
-                .unwrap();
+        let orchestrator = Box::pin(Orchestrator::new(
+            config,
+            Arc::new(Metrics::default()),
+            shutdown.clone(),
+        ))
+        .await
+        .unwrap();
         let rejects = Rejects::new(orchestrator.state().dlq.clone(), None);
         let record = Bytes::from_static(b"{}");
         let dispose = || rejects.dispose("events", &record, "refused", Keep::Start);

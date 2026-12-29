@@ -80,6 +80,7 @@ server:
   # webhook intake, splunk_hec, prometheus_rw, OTLP HTTP, the gRPC ports (grpc,
   # and OTLP on 4317), lumberjack, fluent, gelf, and syslog (per connection on
   # TCP and TLS, per datagram on UDP). flow has its own optional flow.ip_filter.
+  # one_way_udp takes this one while its listen.ip_filter is disabled.
   #
   # ONE filter governs every listener above. Widen cidrs to cover every sender,
   # or its events are dropped in the accept loop.

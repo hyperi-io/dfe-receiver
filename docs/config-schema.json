@@ -425,6 +425,32 @@
         "idle_timeout_ms": 0
       }
     },
+    "one_way_udp": {
+      "description": "One-way UDP receiver configuration.",
+      "$ref": "#/$defs/OneWayUdpConfig",
+      "default": {
+        "enabled": false,
+        "listen": {
+          "address": "0.0.0.0:7400",
+          "ip_filter": {
+            "mode": "disabled",
+            "cidrs": []
+          },
+          "recv_buffer_bytes": 8388608,
+          "batch_size": 64,
+          "max_message_bytes": 1048576,
+          "max_in_flight_bytes": 0,
+          "max_session_bytes": 0,
+          "max_sessions": 2000,
+          "message_idle_ms": 3000,
+          "message_max_ms": 30000,
+          "session_idle_ms": 60000,
+          "decoders": 2,
+          "recv_timeout_ms": 100,
+          "filters_in": []
+        }
+      }
+    },
     "flow": {
       "description": "Flow (NetFlow v5/v9 + IPFIX + sFlow v5) receiver configuration.",
       "$ref": "#/$defs/FlowConfig",
@@ -892,7 +918,7 @@
       }
     },
     "IpFilterConfig": {
-      "description": "IP filter (allowlist / denylist) configuration.\n\nEnforced in the accept loop, before the TLS handshake and before any\nprotocol work: `/ingest`, the webhook intake, Splunk HEC, Prometheus remote\nwrite, OTLP HTTP, the gRPC ports (`grpc`, and OTLP on 4317), syslog (UDP per\ndatagram, TCP and TLS per connection), Lumberjack, Fluent Forward and GELF.\nFlow has its own optional `flow.ip_filter` per listener.\n\nOne filter governs every listener, so an allowlist written for the `/ingest`\nsenders also decides which sources syslog, Lumberjack, Fluent Forward, GELF,\nSplunk HEC, Prometheus remote write, OTLP HTTP and the gRPC ports are\naccepted from. Widen `cidrs` to cover every sender, or those events are\ndropped in the accept loop.\n\nEach refusal counts on `receiver_ip_filter_rejected_total`, labelled with\nthe listener's transport.\n\nStartup is refused for an unknown `mode`, an entry in `cidrs` that is not a\nCIDR, or an `allowlist` with no `cidrs`.",
+      "description": "IP filter (allowlist / denylist) configuration.\n\nEnforced in the accept loop, before the TLS handshake and before any\nprotocol work: `/ingest`, the webhook intake, Splunk HEC, Prometheus remote\nwrite, OTLP HTTP, the gRPC ports (`grpc`, and OTLP on 4317), syslog (UDP per\ndatagram, TCP and TLS per connection), Lumberjack, Fluent Forward and GELF.\nFlow has its own optional `flow.ip_filter` per listener, and one-way UDP\ntakes this one where `one_way_udp.listen.ip_filter` is `disabled`.\n\nOne filter governs every listener, so an allowlist written for the `/ingest`\nsenders also decides which sources syslog, Lumberjack, Fluent Forward, GELF,\nSplunk HEC, Prometheus remote write, OTLP HTTP and the gRPC ports are\naccepted from. Widen `cidrs` to cover every sender, or those events are\ndropped in the accept loop.\n\nEach refusal counts on `receiver_ip_filter_rejected_total`, labelled with\nthe listener's transport, or for one-way UDP on\n`transport_dropped_total{transport=\"udp\",reason=\"ip_filter\"}`.\n\nStartup is refused for an unknown `mode`, an entry in `cidrs` that is not a\nCIDR, or an `allowlist` with no `cidrs`.",
       "type": "object",
       "properties": {
         "mode": {
@@ -2403,6 +2429,212 @@
         }
       }
     },
+    "OneWayUdpConfig": {
+      "description": "One-way UDP receiver, for senders on a network with no path back.\n\nNothing sent to it is confirmed. The records' org comes from\n`ingest_bindings.listeners.one_way_udp`.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Enable the listener.",
+          "type": "boolean",
+          "default": false
+        },
+        "listen": {
+          "description": "scalo's `udp.listen` settings. Here `address` defaults to\n`0.0.0.0:7400`, and `max_in_flight_bytes` and `max_session_bytes` to 0,\nwhich takes them from the memory limit: in all a quarter of the most one\nrequest may take (`server.max_request_memory`), up to 256 MiB, and for\none sender session 32 MiB of that, or two messages of `max_message_bytes` where\nthat is more. Four such messages have to fit in a total taken this way,\nand a limit set by hand is at most half of what one request may take. A\n`disabled` `ip_filter` takes `server.ip_filter`.",
+          "type": "object",
+          "properties": {
+            "address": {
+              "description": "Listen address, `ip:port`. Default `0.0.0.0:7400`.",
+              "type": "string",
+              "default": "0.0.0.0:7400"
+            },
+            "ip_filter": {
+              "description": "Which senders datagrams are taken from. It's the only check there is: nothing is signed. Default `disabled`, which takes `server.ip_filter`.",
+              "$ref": "#/$defs/IpFilterConfig2",
+              "default": {
+                "mode": "disabled",
+                "cidrs": []
+              }
+            },
+            "recv_buffer_bytes": {
+              "description": "Socket receive buffer (`SO_RCVBUF`), in bytes. The kernel may grant\nless, and the listener logs what it got. Default 8 MiB.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0,
+              "default": 8388608
+            },
+            "batch_size": {
+              "description": "Most datagrams read in one wake, 1 to 1024. Each takes a 64 KiB buffer\nat bind. Default 64.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0,
+              "default": 64
+            },
+            "max_message_bytes": {
+              "description": "Largest message taken. Default 1048576.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0,
+              "default": 1048576
+            },
+            "max_in_flight_bytes": {
+              "description": "Bytes held at once, from a message's first packet until its records are read. A message that doesn't fit is lost, and counted `refused`. Default 0, a quarter of the most one request may take, up to 256 MiB. Set by hand, at most half of it.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0,
+              "default": 0
+            },
+            "max_session_bytes": {
+              "description": "The same for one sender session, so one can't use up what the rest need, though a host may run several. Default 0: 32 MiB, or two messages of `max_message_bytes` where that is more, and no more than `max_in_flight_bytes`. Set by hand, at most half of what one request may take.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0,
+              "default": 0
+            },
+            "max_sessions": {
+              "description": "Most senders at once. Default 2000.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0,
+              "default": 2000
+            },
+            "message_idle_ms": {
+              "description": "A message with no new packet for this long, in ms, is given up, and one\nnever seen is lost once a later one has been here this long. Default 3000.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "default": 3000
+            },
+            "message_max_ms": {
+              "description": "A message is given up this long after its first packet, in ms.\nDefault 30000.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "default": 30000
+            },
+            "session_idle_ms": {
+              "description": "A sender is over after this long with no packet, in ms. Default 60000.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "default": 60000
+            },
+            "decoders": {
+              "description": "Messages with lost packets repaired at once, each on a thread of its\nown. Default 2.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0,
+              "default": 2
+            },
+            "recv_timeout_ms": {
+              "description": "How long `recv` waits for a first record, in ms. Default 100.",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "default": 100
+            },
+            "filters_in": {
+              "description": "Inbound message filters, applied on `recv`.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/FilterRule"
+              },
+              "default": []
+            }
+          },
+          "default": {
+            "address": "0.0.0.0:7400",
+            "ip_filter": {
+              "mode": "disabled",
+              "cidrs": []
+            },
+            "recv_buffer_bytes": 8388608,
+            "batch_size": 64,
+            "max_message_bytes": 1048576,
+            "max_in_flight_bytes": 0,
+            "max_session_bytes": 0,
+            "max_sessions": 2000,
+            "message_idle_ms": 3000,
+            "message_max_ms": 30000,
+            "session_idle_ms": 60000,
+            "decoders": 2,
+            "recv_timeout_ms": 100,
+            "filters_in": []
+          }
+        }
+      }
+    },
+    "IpFilterConfig2": {
+      "description": "Which senders a listener takes traffic from.\n\n```yaml\nip_filter:\n  mode: allowlist\n  cidrs: [\"10.0.0.0/8\", \"fd00::/8\", \"192.0.2.7\", \"loopback\"]\n```",
+      "type": "object",
+      "properties": {
+        "mode": {
+          "description": "`disabled` (default), `allowlist` or `denylist`.",
+          "$ref": "#/$defs/IpFilterMode",
+          "default": "disabled"
+        },
+        "cidrs": {
+          "description": "IPv4 and IPv6 CIDRs such as `10.0.0.0/8`, bare addresses, and range\nnames such as `private` or `loopback` (grippo's `IpSet` lists them).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      }
+    },
+    "IpFilterMode": {
+      "description": "How [`IpFilterConfig::cidrs`] is read.",
+      "oneOf": [
+        {
+          "description": "Every sender is taken, and `cidrs` is not read.",
+          "type": "string",
+          "const": "disabled"
+        },
+        {
+          "description": "Only a sender inside one of `cidrs` is taken.",
+          "type": "string",
+          "const": "allowlist"
+        },
+        {
+          "description": "Every sender but those inside one of `cidrs` is taken.",
+          "type": "string",
+          "const": "denylist"
+        }
+      ]
+    },
+    "FilterRule": {
+      "description": "A single filter rule -- CEL expression + disposition action.\n\nWritten in CEL syntax regardless of execution tier. The engine determines\nthe optimal execution strategy at construction time.\n\n# Examples\n\n```yaml\n- expression: 'has(_table)'\n  action: drop\n- expression: 'status == \"poison\"'\n  action: dlq\n```",
+      "type": "object",
+      "properties": {
+        "expression": {
+          "description": "CEL expression to evaluate against each message payload.",
+          "type": "string"
+        },
+        "action": {
+          "description": "Action to take when the expression matches. Defaults to `drop`.",
+          "$ref": "#/$defs/FilterAction",
+          "default": "drop"
+        }
+      },
+      "required": [
+        "expression"
+      ]
+    },
+    "FilterAction": {
+      "description": "Disposition action when a filter matches.",
+      "oneOf": [
+        {
+          "description": "Silently discard the message (counted in metrics).",
+          "type": "string",
+          "const": "drop"
+        },
+        {
+          "description": "Route the message to the dead-letter queue (counted + security audit).",
+          "type": "string",
+          "const": "dlq"
+        }
+      ]
+    },
     "FlowConfig": {
       "description": "Unified-mode listener config -- one block applies to all decoders on\nconfigured ports.",
       "type": "object",
@@ -3641,7 +3873,7 @@
           "default": {}
         },
         "listeners": {
-          "description": "By listener, for a request that carries no credential the receiver can\nname: `http`, `grpc`, `otlp`, `splunk_hec`, `prometheus_rw`, `syslog`,\n`fluent`, `lumberjack`, `gelf`, `netflow`, `sflow`.",
+          "description": "By listener, for a request that carries no credential the receiver can\nname: `http`, `grpc`, `otlp`, `splunk_hec`, `prometheus_rw`, `syslog`,\n`fluent`, `lumberjack`, `gelf`, `one_way_udp`, `netflow`, `sflow`.",
           "type": "object",
           "properties": {
             "fluent": {
@@ -3660,6 +3892,9 @@
               "$ref": "#/$defs/OrgBinding"
             },
             "netflow": {
+              "$ref": "#/$defs/OrgBinding"
+            },
+            "one_way_udp": {
               "$ref": "#/$defs/OrgBinding"
             },
             "otlp": {

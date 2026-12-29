@@ -61,10 +61,11 @@ An HTTP or gRPC request over 64 KiB, or one whose body arrives in parts, reserve
 - The request timeout ends a slow body and gives its reservation back.
 - A gRPC call holds one message, and a second one ends it with `INVALID_ARGUMENT`.
 
-Fluent Forward and GELF can't answer a 503, so their messages wait, and `receiver_messages_waiting` has how many:
+Fluent Forward, GELF and one-way UDP can't answer a 503, so their messages wait, and `receiver_messages_waiting` has how many:
 
 - A Fluent Forward message with a `chunk` waits for room up to `server.connections.frame_timeout_ms`. Then its connection closes with no ack and the sender resends it. One past the cap closes the connection at once.
 - A GELF message, or a Fluent Forward one without a `chunk`, waits until there is room, because its sender keeps no copy. One that couldn't fit beside the other waiting messages, whatever else is freed, is dropped after 30 seconds and counted `unavailable`. One past the cap is dropped at once and counted `rejected`. The connection goes on either way.
+- One-way UDP records wait the same way, in batches. One with no room even alone is dropped and counted `unavailable`, or `oversize` where it never could fit.
 
 What a pod at the default limit takes is in [resources.md](resources.md).
 
@@ -195,7 +196,7 @@ server:
 
 ## Which listener gets which control
 
-`server.ip_filter` runs in every accept loop the receiver owns, so an allowlist written for the `/ingest` senders DROPS syslog, Beats, Fluent Forward, GELF, HEC, remote write, OTLP HTTP, gRPC or OTLP gRPC from any other range. Each drop counts on `receiver_ip_filter_rejected_total{transport}`. Widen `cidrs` to cover every sender, or set `mode: disabled` and restrict at the network edge. `server.rate_limit` is a tower layer over an HTTP request, so it
+`server.ip_filter` runs in every accept loop the receiver owns, so an allowlist written for the `/ingest` senders DROPS syslog, Beats, Fluent Forward, GELF, HEC, remote write, OTLP HTTP, gRPC or OTLP gRPC from any other range. The one-way UDP listener takes it too, and has a filter of its own only when `one_way_udp.listen.ip_filter.mode` is `allowlist` or `denylist`. Each drop counts on `receiver_ip_filter_rejected_total{transport}`, and a one-way UDP packet's on `transport_dropped_total{transport="udp",reason="ip_filter"}`. Widen `cidrs` to cover every sender, or set `mode: disabled` and restrict at the network edge. `server.rate_limit` is a tower layer over an HTTP request, so it
 reaches HTTP alone. Each HTTP listener builds a separate governor: the configured
 rate is per source IP PER LISTENER, not a receiver-wide total.
 
@@ -222,6 +223,7 @@ default) makes every client behind one node share its budget: set
 | Lumberjack / Beats | yes | no -- no HTTP request to count | `lumberjack.tls.client_auth: required`, or `lumberjack.accept_unauthenticated: true` |
 | Fluent Forward | yes | no -- no HTTP request to count | `fluent.tls.client_auth: required`, or `fluent.accept_unauthenticated: true` |
 | GELF | yes | no -- no HTTP request to count | `gelf.tls.client_auth: required`, or `gelf.accept_unauthenticated: true` |
+| One-way UDP | its own `allowlist` or `denylist`, else yes (per packet) | no -- no HTTP request to count | none -- UDP, restrict by source |
 | Flow (NetFlow / sFlow) | `flow.ip_filter` | `flow.rate_limit` | none -- UDP, restrict by source |
 
 An allowlist says where a client may connect from, not who it is, so it is not in
@@ -569,6 +571,7 @@ TCP protocols need different treatment.
 | Syslog TLS | 6514 | TCP+TLS | NLB, no L7 proxy |
 | Fluent | 24224 | TCP | NLB, no L7 proxy |
 | GELF | 12201 | TCP | NLB, no L7 proxy |
+| One-way UDP | 7400 | UDP | None. Keep it on the one-way link |
 | Flow (NetFlow, IPFIX, sFlow) | 2055 / 4739 / 6343 | UDP | NLB, no L7 proxy |
 
 Cloudflare proxies its listed ports and no others. 8080 is one of its HTTP ports, HTTPS takes 443, 2053, 2083, 2087, 2096 and 8443, and no other receiver port is listed. A sender reaches Cloudflare on a listed port, and an Origin Rule's destination port override, which every plan has, forwards to the receiver's port. gRPC through Cloudflare needs gRPC turned on for the zone and an endpoint on 443 with TLS and HTTP/2 advertised over ALPN. The deployment contract marks the gRPC port internal, so the load balancers dfe-infra renders leave it out.

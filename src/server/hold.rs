@@ -16,6 +16,8 @@
 //! again until the pipeline takes it. A listener that holds its answers reads
 //! on only once every destination confirmed the records.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use scalo::backoff::Backoff;
 use tokio_util::sync::CancellationToken;
@@ -31,9 +33,57 @@ use crate::tenancy::Ingest;
 pub(crate) enum Held {
     /// Every record was settled, and this many were refused for good.
     Settled { rejected: usize },
-    /// Shutdown came first, with this many refused or not yet taken, all of
-    /// them dropped.
-    Shutdown { dropped: usize },
+    /// Shutdown came first, with `dropped` refused or not yet taken, all of them
+    /// dropped, and `left` of those not yet taken.
+    Shutdown { dropped: usize, left: usize },
+}
+
+/// The longest wait between offers once shutdown has begun.
+const DRAIN_PAUSE: Duration = Duration::from_millis(500);
+
+/// When a hold gives up at shutdown.
+#[derive(Clone, Copy)]
+pub(crate) enum Stop<'a> {
+    /// Between offers, once the one under way ends by itself.
+    BetweenOffers(&'a CancellationToken),
+    /// At once when `overdue` is cancelled, waiting [`DRAIN_PAUSE`] at most
+    /// between offers from `shutdown` on. A record the cut offer had handed on
+    /// counts as dropped and may still arrive.
+    AtOnce {
+        shutdown: &'a CancellationToken,
+        overdue: &'a CancellationToken,
+    },
+}
+
+impl Stop<'_> {
+    /// The offer's outcome, `None` where it was cut.
+    async fn offer<T>(self, offer: impl Future<Output = T>) -> Option<T> {
+        match self {
+            Self::BetweenOffers(_) => Some(offer.await),
+            Self::AtOnce { overdue, .. } => overdue.run_until_cancelled(offer).await,
+        }
+    }
+
+    /// Wait before the next offer, `None` where the hold gives up first.
+    async fn pause(self, wait: Duration) -> Option<()> {
+        let wait = tokio::time::sleep(wait);
+        match self {
+            Self::BetweenOffers(shutdown) => shutdown.run_until_cancelled(wait).await,
+            Self::AtOnce { shutdown, overdue } => {
+                let capped = async {
+                    shutdown.cancelled().await;
+                    tokio::time::sleep(DRAIN_PAUSE).await;
+                };
+                let first = async {
+                    tokio::select! {
+                        () = wait => {}
+                        () = capped => {}
+                    }
+                };
+                overdue.run_until_cancelled(first).await
+            }
+        }
+    }
 }
 
 /// Offer `payloads` from `ingest` to the pipeline until every one is settled
@@ -41,6 +91,7 @@ pub(crate) enum Held {
 /// reads, until then.
 ///
 /// `reserved` is what the records hold already, and shrinks as they settle.
+/// `filtered` dead-letters them all for that reason.
 ///
 /// Counts every record dropped. The pipeline counts each record as received on
 /// the first offer alone. The caller counts the request, and on
@@ -52,22 +103,24 @@ pub(crate) async fn hold(
     payloads: &[Bytes],
     metrics: &Metrics,
     transport: &'static str,
-    shutdown: &CancellationToken,
+    stop: Stop<'_>,
     acks: &Acks,
     ingest: &Ingest,
+    filtered: Option<&str>,
 ) -> Held {
     let mut pending = payloads;
     let mut rejected = 0;
     let mut failures = 0_u32;
     pipeline.count_received(payloads.len());
-    loop {
-        let outcome = pipeline
-            .offer_reserved(reserved, pending, acks, ingest)
-            .await;
+    let left = loop {
+        let offer = pipeline.offer_reserved(reserved, pending, acks, ingest, filtered);
+        let Some(outcome) = stop.offer(offer).await else {
+            break pending.len();
+        };
         rejected += outcome.rejected;
         let settled = outcome.settled();
         let Some(e) = outcome.unavailable else {
-            break;
+            break 0;
         };
         pending = &pending[settled..];
         failures = failures.saturating_add(1);
@@ -78,20 +131,23 @@ pub(crate) async fn hold(
             held = pending.len(),
             "Pipeline could not take the records; holding the connection"
         );
-        tokio::select! {
-            biased;
-            () = shutdown.cancelled() => {
-                metrics.add_records_dropped(transport, DropReason::Rejected, rejected as u64);
-                metrics.add_records_dropped(transport, DropReason::Shutdown, pending.len() as u64);
-                return Held::Shutdown { dropped: rejected + pending.len() };
-            }
-            () = tokio::time::sleep(Backoff::TRANSIENT.delay(failures)) => {}
+        let wait = Backoff::TRANSIENT.delay(failures);
+        if stop.pause(wait).await.is_none() {
+            break pending.len();
         }
-    }
+    };
 
     // Nothing in these protocols can carry a refusal back to the sender.
     metrics.add_records_dropped(transport, DropReason::Rejected, rejected as u64);
-    Held::Settled { rejected }
+    metrics.add_records_dropped(transport, DropReason::Shutdown, left as u64);
+    if left == 0 {
+        Held::Settled { rejected }
+    } else {
+        Held::Shutdown {
+            dropped: rejected + left,
+            left,
+        }
+    }
 }
 
 /// [`hold`], counting the whole batch as one request. Returns false when
@@ -107,8 +163,9 @@ pub(crate) async fn hold_until_settled(
     acks: &Acks,
     ingest: &Ingest,
 ) -> bool {
+    let stop = Stop::BetweenOffers(shutdown);
     match hold(
-        pipeline, reserved, payloads, metrics, transport, shutdown, acks, ingest,
+        pipeline, reserved, payloads, metrics, transport, stop, acks, ingest, None,
     )
     .await
     {
@@ -129,7 +186,7 @@ pub(crate) async fn hold_until_settled(
 
 /// Reserve `bytes` for a message of `held` bytes its sender can't be told to
 /// send again, waiting until there is room and holding the socket until then.
-/// `None` means shutdown came first. An error is for good: retryable where the
+/// `None` means `stop` came first. An error is for good: retryable where the
 /// message was given up because it couldn't fit beside the others that wait.
 pub(crate) async fn reserve_when_free(
     pipeline: &PipelineState,
@@ -137,7 +194,7 @@ pub(crate) async fn reserve_when_free(
     bytes: usize,
     metrics: &Metrics,
     transport: &'static str,
-    shutdown: &CancellationToken,
+    stop: Stop<'_>,
 ) -> Option<Result<Reservation>> {
     let mut failures = 0_u32;
     let mut waiting = None;
@@ -150,8 +207,7 @@ pub(crate) async fn reserve_when_free(
                 }
                 failures = failures.saturating_add(1);
                 metrics.record_backpressure();
-                let wait = tokio::time::sleep(Backoff::TRANSIENT.delay(failures));
-                shutdown.run_until_cancelled(wait).await?;
+                stop.pause(Backoff::TRANSIENT.delay(failures)).await?;
             }
             settled => return Some(settled),
         }
@@ -183,7 +239,6 @@ pub(crate) async fn until_ready(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
 
     use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
 
@@ -356,6 +411,110 @@ mod tests {
         assert_eq!(metrics.get_requests_success(), 0);
     }
 
+    /// Only a stop at once cuts the offer under way.
+    #[tokio::test]
+    async fn a_stop_at_once_cuts_the_offer_under_way() {
+        let (shutdown, overdue) = (CancellationToken::new(), CancellationToken::new());
+        shutdown.cancel();
+        let slow = || tokio::time::sleep(Duration::from_millis(50));
+        let at_once = Stop::AtOnce {
+            shutdown: &shutdown,
+            overdue: &overdue,
+        };
+        assert!(at_once.offer(slow()).await.is_some(), "cut at shutdown");
+        overdue.cancel();
+        assert!(at_once.offer(slow()).await.is_none());
+        assert!(Stop::BetweenOffers(&shutdown).offer(slow()).await.is_some());
+    }
+
+    /// From shutdown on, a wait ends within half a second, one begun before it
+    /// included. Any other wait runs its course.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_past_shutdown_is_half_a_second_at_most() {
+        let ms = Duration::from_millis;
+        for (stopped_at, wait, took) in [
+            (0, 2000, 500),
+            (0, 200, 200),
+            (1000, 2000, 1500),
+            (1800, 2000, 2000),
+            (5000, 2000, 2000),
+        ] {
+            let (shutdown, overdue) = (CancellationToken::new(), CancellationToken::new());
+            let stop = Stop::AtOnce {
+                shutdown: &shutdown,
+                overdue: &overdue,
+            };
+            let from = tokio::time::Instant::now();
+            let pause = async {
+                let ended = stop.pause(ms(wait)).await;
+                (ended, from.elapsed())
+            };
+            let stopping = async {
+                tokio::time::sleep(ms(stopped_at)).await;
+                shutdown.cancel();
+            };
+            let ((ended, elapsed), ()) = tokio::join!(pause, stopping);
+            assert_eq!(ended, Some(()), "{stopped_at} {wait}");
+            // The paused clock rounds each sleep up to a millisecond.
+            assert!(
+                (ms(took)..=ms(took + 5)).contains(&elapsed),
+                "stopped at {stopped_at}, {wait} took {elapsed:?}"
+            );
+            overdue.cancel();
+            assert!(stop.pause(ms(wait)).await.is_none());
+        }
+    }
+
+    /// From shutdown on, records and messages that wait are taken within half a
+    /// second of the pressure going.
+    #[tokio::test]
+    async fn a_hold_past_shutdown_soon_sees_the_pressure_go() {
+        let pipeline = pipeline().await;
+        let metrics = Metrics::default();
+        let (shutdown, overdue) = (CancellationToken::new(), CancellationToken::new());
+        shutdown.cancel();
+        let stop = Stop::AtOnce {
+            shutdown: &shutdown,
+            overdue: &overdue,
+        };
+        tokio::time::pause();
+        // The waits are jittered, so one round could pass by chance.
+        for for_room in [true, false].repeat(5) {
+            pipeline.memory_guard().add_bytes(900_000);
+            let waiting = async {
+                if for_room {
+                    let room = reserve_when_free(&pipeline, 1, 400_000, &metrics, "test", stop);
+                    drop(room.await.unwrap().unwrap());
+                } else {
+                    let mut reserved = pipeline.reservation();
+                    let payloads = [Bytes::from_static(br#"{"held":true}"#)];
+                    let (acks, ingest) = (Acks::at_enqueue(), test_ingest());
+                    let held = hold(
+                        &pipeline,
+                        &mut reserved,
+                        &payloads,
+                        &metrics,
+                        "test",
+                        stop,
+                        &acks,
+                        &ingest,
+                        None,
+                    );
+                    assert_eq!(held.await, Held::Settled { rejected: 0 });
+                }
+                tokio::time::Instant::now()
+            };
+            let going = async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                pipeline.memory_guard().release(900_000);
+                tokio::time::Instant::now()
+            };
+            let (taken, gone) = tokio::join!(waiting, going);
+            let late = taken.duration_since(gone);
+            assert!(late <= Duration::from_millis(510), "{for_room} {late:?}");
+        }
+    }
+
     /// A message waits for the memory it takes until others give it back or the
     /// listener stops, and one that could never have it isn't waited for.
     #[tokio::test]
@@ -363,7 +522,8 @@ mod tests {
         let pipeline = pipeline().await;
         let metrics = Metrics::default();
         let shutdown = CancellationToken::new();
-        let reserve = || reserve_when_free(&pipeline, 1_000, 400_000, &metrics, "gelf", &shutdown);
+        let stop = Stop::BetweenOffers(&shutdown);
+        let reserve = || reserve_when_free(&pipeline, 1_000, 400_000, &metrics, "gelf", stop);
 
         pipeline.memory_guard().add_bytes(700_000);
         let waited = tokio::time::timeout(Duration::from_millis(300), reserve()).await;

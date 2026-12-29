@@ -156,7 +156,7 @@ The released chart scales on CPU alone: 80% use, 1 to 10 replicas. In a DFE depl
 | Listeners | The sender is answered | A record that isn't confirmed |
 |---|---|---|
 | `server`, `grpc`, `otlp`, `splunk_hec`, `lumberjack`, `fluent`, `webhook`, `prometheus_rw`, `wec`, with `acknowledgements.enabled` (the default) | Once every destination confirms the request's records, within the hold | Gets the protocol's retry signal, and the sender keeps it and sends it again |
-| syslog, GELF and flow, which have no answer to hold, and any listener with acknowledgements off | As soon as the record is queued | Is kept by the receiver, in its buffer and, with spillover on, its spool |
+| syslog, GELF, one-way UDP and flow, which have no answer to hold, and any listener with acknowledgements off | As soon as the record is queued | Is kept by the receiver, in its buffer and, with spillover on, its spool |
 
 A retry can deliver a record twice, because a destination can take a record and then miss the hold. Duplicates, never loss. An answer given at enqueue isn't a delivery receipt: a kill loses whatever the producer and the buffer held.
 

@@ -44,6 +44,7 @@ A record the pipeline could not take -- memory pressure, a full queue, a destina
 | Fluent Forward with `chunk` | no ack, then the connection closes | acknowledged, counted dropped | Forward v1: a client SHOULD resend a chunk if its request got no `ack` |
 | Syslog TCP/TLS, GELF TCP, Fluent Forward without `chunk` | the socket is held unread and the record offered again, backing off to 2s. A GELF or Fluent Forward message too big for the memory left can be dropped ([hardening.md](hardening.md#request-memory)) | counted dropped | none of these has an acknowledgement, so TCP flow control is the one signal a sender reads |
 | Syslog UDP | counted dropped | counted dropped | a datagram has no answer |
+| One-way UDP | nothing. The records are offered again, backing off to 2s, and what doesn't fit meanwhile is [counted](one-way-udp.md#what-to-watch) | counted dropped | its sender has no path back |
 
 No answer reveals the receiver's internals: a refused record is told why when the record itself is at fault. Every other cause is logged and answered with the protocol's generic wording.
 

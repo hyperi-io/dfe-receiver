@@ -19,12 +19,14 @@
 //! 7. Hard-coded defaults
 
 pub mod autoparse;
+mod one_way_udp;
 pub mod raw_capture;
 mod shared;
 pub mod utc_offset;
 pub mod wec;
 
 pub use autoparse::AutoparseConfig;
+pub use one_way_udp::OneWayUdpConfig;
 pub use raw_capture::{OversizePolicy, RawCapture, RawCaptureConfig};
 pub use shared::SharedConfig;
 pub use utc_offset::UtcOffset;
@@ -91,6 +93,9 @@ pub struct Config {
 
     /// GELF receiver configuration.
     pub gelf: GelfConfig,
+
+    /// One-way UDP receiver configuration.
+    pub one_way_udp: OneWayUdpConfig,
 
     /// Flow (NetFlow v5/v9 + IPFIX + sFlow v5) receiver configuration.
     pub flow: crate::server::flow::config::FlowConfig,
@@ -176,6 +181,7 @@ impl Default for Config {
             prometheus_rw: PrometheusRwConfig::default(),
             fluent: FluentConfig::default(),
             gelf: GelfConfig::default(),
+            one_way_udp: OneWayUdpConfig::default(),
             flow: crate::server::flow::config::FlowConfig::default(),
             webhook: WebhookConfig::default(),
             wec: Box::default(),
@@ -376,11 +382,13 @@ impl Config {
     /// Whether some enabled listener answers once a record is queued, so each
     /// destination needs its buffer, and its spool when spillover is on.
     ///
-    /// Syslog, GELF and flow carry no acknowledgement, so they always count.
+    /// Syslog, GELF, one-way UDP and flow carry no acknowledgement, so they
+    /// always count.
     #[must_use]
     pub fn answers_at_enqueue(&self) -> bool {
         self.syslog.enabled
             || self.gelf.enabled
+            || self.one_way_udp.enabled
             || self.flow.enabled
             || self.flow.split.is_some()
             || self.ack_capable_listeners().any(|acks| !acks.enabled)
@@ -537,6 +545,10 @@ impl Config {
 
         self.validate_auth()?;
         self.validate_ip_filters()?;
+        if self.one_way_udp.enabled {
+            let cap = crate::pipeline::reserve::cap_at_load(self.server.max_request_memory)?;
+            self.one_way_udp.resolved(&self.server.ip_filter, cap)?;
+        }
         crate::server::client_ip::TrustedProxies::parse(&self.server.trusted_proxies)
             .map_err(|e| Error::Config(format!("server.trusted_proxies: {e}")))?;
         crate::server::xml::validate(&self.server.xml)
@@ -1378,7 +1390,8 @@ impl Default for RateLimitConfig {
 /// protocol work: `/ingest`, the webhook intake, Splunk HEC, Prometheus remote
 /// write, OTLP HTTP, the gRPC ports (`grpc`, and OTLP on 4317), syslog (UDP per
 /// datagram, TCP and TLS per connection), Lumberjack, Fluent Forward and GELF.
-/// Flow has its own optional `flow.ip_filter` per listener.
+/// Flow has its own optional `flow.ip_filter` per listener, and one-way UDP
+/// takes this one where `one_way_udp.listen.ip_filter` is `disabled`.
 ///
 /// One filter governs every listener, so an allowlist written for the `/ingest`
 /// senders also decides which sources syslog, Lumberjack, Fluent Forward, GELF,
@@ -1387,7 +1400,8 @@ impl Default for RateLimitConfig {
 /// dropped in the accept loop.
 ///
 /// Each refusal counts on `receiver_ip_filter_rejected_total`, labelled with
-/// the listener's transport.
+/// the listener's transport, or for one-way UDP on
+/// `transport_dropped_total{transport="udp",reason="ip_filter"}`.
 ///
 /// Startup is refused for an unknown `mode`, an entry in `cidrs` that is not a
 /// CIDR, or an `allowlist` with no `cidrs`.
@@ -2542,7 +2556,7 @@ pub struct IngestBindingsConfig {
 
     /// By listener, for a request that carries no credential the receiver can
     /// name: `http`, `grpc`, `otlp`, `splunk_hec`, `prometheus_rw`, `syslog`,
-    /// `fluent`, `lumberjack`, `gelf`, `netflow`, `sflow`.
+    /// `fluent`, `lumberjack`, `gelf`, `one_way_udp`, `netflow`, `sflow`.
     pub listeners: std::collections::BTreeMap<Listener, OrgBinding>,
 }
 
@@ -5681,6 +5695,24 @@ kafka:
         }
     }
 
+    /// A number under `one_way_udp.listen` is read from the env, beside the
+    /// listener's own defaults.
+    #[test]
+    fn a_one_way_udp_number_reaches_the_config_from_the_env() {
+        for name in [
+            "DFE_RECEIVER_ONE_WAY_UDP__LISTEN__MAX_SESSION_BYTES",
+            "DFE_RECEIVER__ONE_WAY_UDP__LISTEN__MAX_SESSION_BYTES",
+        ] {
+            let config =
+                temp_env::with_var(name, Some("3145728"), || Config::from_cascade(&cascade()))
+                    .unwrap();
+            let listen = config.one_way_udp.listen;
+            assert_eq!(listen.max_session_bytes, 3 << 20, "{name}");
+            assert_eq!(listen.address, "0.0.0.0:7400", "{name}");
+            assert_eq!(listen.max_in_flight_bytes, 0, "{name}");
+        }
+    }
+
     /// `autowash` reads as `autoparse` in a file. Both in one block, or an
     /// environment override spelt AUTOWASH, fails with an error naming both.
     #[test]
@@ -5701,10 +5733,10 @@ kafka:
             })
         };
         for (case, got) in [
-            ("both in the file", load(both)),
+            ("both in the file", load(both).map(drop)),
             (
                 "AUTOWASH in the env",
-                env("DFE_RECEIVER_SYSLOG__AUTOWASH__ENABLED"),
+                env("DFE_RECEIVER_SYSLOG__AUTOWASH__ENABLED").map(drop),
             ),
         ] {
             let err = got.unwrap_err().to_string();

@@ -34,6 +34,8 @@ scalo = { version = ">=2.15.1, <3", features = [
     "http-server",
     "transport-kafka",
     "transport-grpc",
+    # The one-way UDP listener.
+    "transport-udp",
     "dlq-kafka",
     "tiered-sink",
     "secrets",

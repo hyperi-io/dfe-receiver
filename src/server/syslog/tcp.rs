@@ -35,7 +35,7 @@ use crate::error::{Error, Result};
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::{Acks, PipelineState, trim};
 use crate::server::frame_clock::{Clocked, ClockedDecoder, Framing, next_frame};
-use crate::server::hold::{Held, hold};
+use crate::server::hold::{Held, Stop, hold};
 use crate::server::http::{Accept, ConnectionLimits};
 use crate::server::ip_filter::IpFilter;
 use crate::server::listen::{Sampled, listen};
@@ -191,14 +191,17 @@ impl Reader {
                     &payloads,
                     &self.metrics,
                     TRANSPORT,
-                    &self.shutdown,
+                    Stop::BetweenOffers(&self.shutdown),
                     &Acks::at_enqueue(),
                     &listener_ingest(),
+                    None,
                 )
                 .await;
                 // A frame is a request, as a datagram is on UDP.
-                let (Held::Settled { rejected: failed } | Held::Shutdown { dropped: failed }) =
-                    held;
+                let (Held::Settled { rejected: failed }
+                | Held::Shutdown {
+                    dropped: failed, ..
+                }) = held;
                 let taken = payloads.len() - failed;
                 self.metrics.add_requests_success(TRANSPORT, taken as u64);
                 self.metrics.add_requests_error(TRANSPORT, failed as u64);

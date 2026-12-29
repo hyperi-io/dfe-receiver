@@ -18,6 +18,7 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use scalo::config::flat_env::flat_env_parsed;
 use scalo::logger::log_debounced;
 use scalo::memory::{MemoryGuard, MemoryGuardConfig, detect_memory_high, detect_memory_limit};
 use tokio::time::Instant;
@@ -129,6 +130,38 @@ pub(super) fn ceiling() -> u64 {
     let set = set.into_iter().find(|&limit| limit > 0);
     let pod = [Some(detect_memory_limit()), detect_memory_high()];
     lowest(set, pod.into_iter().flatten().filter(|&limit| limit > 0))
+}
+
+/// [`PipelineState::request_cap`] before there is a pipeline, from the memory
+/// settings scalo's runtime builds its guard from.
+///
+/// # Errors
+///
+/// [`Error::Config`] for a `memory` section that doesn't parse.
+pub(crate) fn cap_at_load(max_request_memory: usize) -> Result<usize> {
+    let mut memory = MemoryGuardConfig::from_cascade().map_err(|e| Error::Config(e.to_string()))?;
+    if let Some(limit) = flat_env_parsed(ENV_PREFIX, "MEMORY_LIMIT_BYTES") {
+        memory.limit_bytes = limit;
+    }
+    if let Some(headroom) = flat_env_parsed(ENV_PREFIX, "MEMORY_CGROUP_HEADROOM") {
+        memory.cgroup_headroom = headroom;
+    }
+    let limit = MemoryGuard::new(memory).limit_bytes();
+    Ok(cap_under(limit, max_request_memory))
+}
+
+/// `max_request_memory` held to three quarters of the memory guard's `limit`.
+fn cap_under(limit: u64, max_request_memory: usize) -> usize {
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let most = if limit == 0 {
+        DEFAULT_CAP
+    } else {
+        limit / 4 * 3
+    };
+    match max_request_memory {
+        0 => most,
+        set => set.min(most),
+    }
 }
 
 /// [`ceiling`] of the limit `set` and every limit on the `pod`.
@@ -263,16 +296,7 @@ impl PipelineState {
     /// three quarters of the memory guard's limit.
     #[must_use]
     pub fn request_cap(&self) -> usize {
-        let limit = usize::try_from(self.memory_guard.limit_bytes()).unwrap_or(usize::MAX);
-        let most = if limit == 0 {
-            DEFAULT_CAP
-        } else {
-            limit / 4 * 3
-        };
-        match self.max_request_memory {
-            0 => most,
-            set => set.min(most),
-        }
+        cap_under(self.memory_guard.limit_bytes(), self.max_request_memory)
     }
 
     /// Reserve `bytes` for one request.
@@ -425,6 +449,23 @@ pub(crate) mod tests {
             let got = pipeline(limit, set).await.request_cap();
             assert_eq!(got, want, "limit {limit}, set {set}");
         }
+    }
+
+    /// The cap a config is checked against follows the memory variables the
+    /// runtime's guard is built from.
+    #[test]
+    fn the_cap_at_load_reads_the_memory_variables() {
+        let cap = |name: &str, value: &str, set| {
+            let vars = ["LIMIT_BYTES", "CGROUP_HEADROOM"].map(|var| {
+                let held = (var == name).then_some(value);
+                (format!("{ENV_PREFIX}_MEMORY_{var}"), held)
+            });
+            temp_env::with_vars(vars, || cap_at_load(set).unwrap())
+        };
+        assert_eq!(cap("LIMIT_BYTES", "1000", 0), 750);
+        assert_eq!(cap("LIMIT_BYTES", "1000", 500), 500);
+        let whole = cap("CGROUP_HEADROOM", "1.0", 0);
+        assert!(cap("CGROUP_HEADROOM", "0.1", 0) < whole / 2, "{whole}");
     }
 
     /// The first request is taken whatever it needs, one beside it only where

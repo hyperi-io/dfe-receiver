@@ -47,6 +47,7 @@ pub enum Listener {
     Fluent,
     Lumberjack,
     Gelf,
+    OneWayUdp,
     Netflow,
     Sflow,
 }
@@ -65,6 +66,7 @@ impl Listener {
             Self::Fluent => "fluent",
             Self::Lumberjack => "lumberjack",
             Self::Gelf => "gelf",
+            Self::OneWayUdp => "one_way_udp",
             Self::Netflow => "netflow",
             Self::Sflow => "sflow",
         }
@@ -94,6 +96,7 @@ pub struct Ingest {
     stamp: Option<&'static str>,
     hears_refusals: bool,
     one_answer: bool,
+    pinned: Option<Binding>,
 }
 
 impl Ingest {
@@ -105,6 +108,7 @@ impl Ingest {
             stamp: None,
             hears_refusals: true,
             one_answer: false,
+            pinned: None,
         }
     }
 
@@ -118,6 +122,7 @@ impl Ingest {
             stamp: Some(stamp),
             hears_refusals: true,
             one_answer: false,
+            pinned: None,
         }
     }
 
@@ -140,6 +145,20 @@ impl Ingest {
             one_answer: true,
             ..self
         }
+    }
+
+    /// The same held to `binding`, whatever a reload binds its principal to.
+    #[must_use]
+    pub(crate) fn held_to(self, binding: Binding) -> Self {
+        Self {
+            pinned: Some(binding),
+            ..self
+        }
+    }
+
+    /// The binding [`held_to`](Self::held_to) gave it.
+    pub(crate) fn pinned(&self) -> Option<&Binding> {
+        self.pinned.as_ref()
     }
 
     /// Whether one answer covers every record of a request.
@@ -168,17 +187,21 @@ impl Ingest {
 }
 
 /// The orgs one principal's records may land in, and the org they take otherwise.
-#[derive(Debug, Clone)]
+/// A clone shares them.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
-    orgs: FxHashSet<String>,
-    default_org: String,
+    orgs: Arc<FxHashSet<String>>,
+    default_org: Arc<str>,
 }
 
 impl Binding {
     fn new(orgs: impl IntoIterator<Item = String>, default_org: String) -> Self {
         let mut orgs: FxHashSet<String> = orgs.into_iter().collect();
         orgs.insert(default_org.clone());
-        Self { orgs, default_org }
+        Self {
+            orgs: Arc::new(orgs),
+            default_org: default_org.into(),
+        }
     }
 
     /// The orgs a record may land in, the default included.
@@ -192,6 +215,12 @@ impl Binding {
     pub fn default_org(&self) -> &str {
         &self.default_org
     }
+
+    /// `name` as the binding holds it, `None` when it is not one of its orgs.
+    #[must_use]
+    pub fn org(&self, name: &str) -> Option<&str> {
+        self.orgs.get(name).map(String::as_str)
+    }
 }
 
 /// Every principal's binding, resolved once per config.
@@ -200,8 +229,6 @@ pub struct Bindings {
     credentials: FxHashMap<Box<str>, Binding>,
     listeners: FxHashMap<Box<str>, Binding>,
     unbound: Binding,
-    /// Every org any binding names, so a record's org is held without a copy.
-    names: FxHashSet<Box<str>>,
 }
 
 impl Bindings {
@@ -228,18 +255,10 @@ impl Bindings {
             .map(|(listener, binding)| (Box::from(listener.label()), build(binding)))
             .collect();
         let unbound = Binding::new([], default_org_id.to_string());
-        let names = credentials
-            .values()
-            .chain(listeners.values())
-            .chain(std::iter::once(&unbound))
-            .flat_map(|binding| binding.orgs.iter())
-            .map(|org| Box::from(org.as_str()))
-            .collect();
         Self {
             credentials,
             listeners,
             unbound,
-            names,
         }
     }
 
@@ -258,12 +277,6 @@ impl Bindings {
     #[must_use]
     pub fn binds(&self, principal: &Principal) -> bool {
         !std::ptr::eq(self.resolve(principal), &raw const self.unbound)
-    }
-
-    /// `name` as the bindings hold it, `None` when no binding names it.
-    #[must_use]
-    pub fn org(&self, name: &str) -> Option<&str> {
-        self.names.get(name).map(AsRef::as_ref)
     }
 }
 
@@ -391,12 +404,15 @@ mod tests {
     }
 
     #[test]
-    fn every_bound_org_is_held_once() {
+    fn a_binding_names_its_own_orgs_alone() {
         let bindings = Bindings::new(&config(), "default");
-        for org in ["acme", "acme-dev", "beta", "netops", "default"] {
-            assert_eq!(bindings.org(org), Some(org));
+        let bound = bindings.resolve(&Principal::Credential(Arc::from("acme-agents")));
+        for org in ["acme", "acme-dev"] {
+            assert_eq!(bound.org(org), Some(org));
         }
-        assert_eq!(bindings.org("victim"), None);
+        for org in ["beta", "netops", "default", "victim"] {
+            assert_eq!(bound.org(org), None);
+        }
     }
 
     #[test]
@@ -434,6 +450,7 @@ mod tests {
             "fluent",
             "lumberjack",
             "gelf",
+            "one_way_udp",
             "netflow",
             "sflow",
         ] {

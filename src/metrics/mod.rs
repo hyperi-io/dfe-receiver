@@ -171,7 +171,8 @@ pub enum DropReason {
     Rejected,
     /// Shutdown came while the record was held for a retry.
     Shutdown,
-    /// Over the listener's message size limit.
+    /// Over the listener's message size limit, or too big for the memory one
+    /// request may take.
     Oversize,
     /// Lost by the kernel before the listener read it: a full UDP receive buffer.
     Kernel,
@@ -180,6 +181,8 @@ pub enum DropReason {
     QueueFull,
     /// Part of a frame in hand when its connection ended.
     Incomplete,
+    /// Matched a listener's `dlq` filter with no dead letter queue to take it.
+    Filtered,
 }
 
 impl DropReason {
@@ -192,6 +195,7 @@ impl DropReason {
             Self::Kernel => "kernel",
             Self::QueueFull => "queue_full",
             Self::Incomplete => "incomplete",
+            Self::Filtered => "filtered",
         }
     }
 }
@@ -333,6 +337,7 @@ impl Metrics {
         let bp = BackpressureMetrics::new(manager);
         let dfe = ServiceMetrics::register(manager);
         register_series(manager, RECEIVER_SERIES, "receiver");
+        register_series(manager, ONE_WAY_UDP_SERIES, "one_way_udp");
         // The flow series too, so the manifest is the same whether flow runs or not.
         crate::server::flow::metrics::register_series_on(manager);
 
@@ -1036,6 +1041,45 @@ pub(crate) type SeriesSpec = (
     &'static str,
 );
 
+const ONE_WAY_UDP_SERIES: &[SeriesSpec] = &[
+    (
+        "udp_messages_total",
+        MetricType::Counter,
+        &["outcome"],
+        "One-way UDP messages received, repaired, incomplete, lost, refused or corrupt",
+    ),
+    (
+        "udp_records_lost_total",
+        MetricType::Counter,
+        &[],
+        "Records in one-way UDP messages that didn't arrive",
+    ),
+    (
+        "udp_sessions",
+        MetricType::Gauge,
+        &[],
+        "One-way UDP senders now",
+    ),
+    (
+        "udp_sessions_ended_total",
+        MetricType::Counter,
+        &["tail"],
+        "One-way UDP senders that ended, by whether a heartbeat covered every message seen",
+    ),
+    (
+        "udp_sessions_joined_late_total",
+        MetricType::Counter,
+        &[],
+        "One-way UDP senders already under way when first heard",
+    ),
+    (
+        "transport_dropped_total",
+        MetricType::Counter,
+        &["transport", "reason"],
+        "Packets or records a transport dropped, by reason",
+    ),
+];
+
 /// Every series the receiver records under its own name.
 const RECEIVER_SERIES: &[SeriesSpec] = &[
     (
@@ -1084,7 +1128,7 @@ const RECEIVER_SERIES: &[SeriesSpec] = &[
         "receiver_records_dropped_total",
         MetricType::Counter,
         &["transport", "reason"],
-        "Records dropped with no way to tell the sender, by transport and reason: unavailable, rejected, shutdown, oversize, kernel, queue_full, incomplete",
+        "Records dropped with no way to tell the sender, by transport and reason: unavailable, rejected, shutdown, oversize, kernel, queue_full, incomplete, filtered",
     ),
     (
         "receiver_prometheus_rw_unrecorded_total",
@@ -1108,7 +1152,7 @@ const RECEIVER_SERIES: &[SeriesSpec] = &[
         "receiver_messages_waiting",
         MetricType::Gauge,
         &["transport"],
-        "GELF and Fluent Forward messages read whole that wait for memory",
+        "GELF, Fluent Forward and one-way UDP messages read whole that wait for memory",
     ),
     (
         "receiver_auth_failures_total",
@@ -1543,7 +1587,8 @@ pub(crate) mod testing {
         LogCapture(lines)
     }
 
-    /// Sums each counter across its label sets, as a `sum()` over the name reads it.
+    /// Sums each counter across its label sets, as a `sum()` over the name reads it,
+    /// and keeps a `reason` label apart.
     ///
     /// Install it with `metrics::set_default_local_recorder` before the metrics
     /// are built: a metric group binds its handles when it is built.
@@ -1557,7 +1602,17 @@ pub(crate) mod testing {
         pub(crate) fn total(&self, name: &str) -> u64 {
             self.counters
                 .lock()
-                .get(name)
+                .iter()
+                .filter(|(held, _)| held.split(':').next() == Some(name))
+                .map(|(_, cell)| cell.load(Ordering::Relaxed))
+                .sum()
+        }
+
+        /// What counter `name` holds under `reason`.
+        pub(crate) fn reason(&self, name: &str, reason: &str) -> u64 {
+            self.counters
+                .lock()
+                .get(&format!("{name}:{reason}"))
                 .map_or(0, |cell| cell.load(Ordering::Relaxed))
         }
     }
@@ -1592,12 +1647,14 @@ pub(crate) mod testing {
             key: &metrics::Key,
             _: &metrics::Metadata<'_>,
         ) -> metrics::Counter {
-            let cell = Arc::clone(
-                self.counters
-                    .lock()
-                    .entry(key.name().to_string())
-                    .or_default(),
-            );
+            let held = key
+                .labels()
+                .find(|label| label.key() == "reason")
+                .map_or_else(
+                    || key.name().to_string(),
+                    |label| format!("{}:{}", key.name(), label.value()),
+                );
+            let cell = Arc::clone(self.counters.lock().entry(held).or_default());
             metrics::Counter::from_arc(cell)
         }
 
@@ -2053,6 +2110,7 @@ mod tests {
         assert_eq!(metrics.get_records_dropped(), 8);
         assert_eq!(DropReason::QueueFull.label(), "queue_full");
         assert_eq!(DropReason::Incomplete.label(), "incomplete");
+        assert_eq!(DropReason::Filtered.label(), "filtered");
     }
 
     #[test]
