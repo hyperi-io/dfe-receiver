@@ -1428,7 +1428,7 @@ async fn readiness_handler(State(state): State<HttpState>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AcceptedHeader, AuthConfig, BearerConfig, Config};
+    use crate::config::{AcceptedHeader, AuthConfig, BearerConfig};
     use crate::server::tls::tests::Localhost;
     use scalo::transport::AcknowledgementsConfig;
 
@@ -1437,7 +1437,7 @@ mod tests {
     async fn ingest_with_an_unreachable_broker(
         acknowledgements: AcknowledgementsConfig,
     ) -> axum::response::Response {
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.kafka.brokers = vec!["192.0.2.1:9092".to_string()];
         // A local timeout, so the failed delivery report lands in a second.
         config
@@ -1545,7 +1545,7 @@ mod tests {
         acknowledgements: AcknowledgementsConfig,
         secure: bool,
     ) -> Serving {
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.kafka.brokers = vec!["192.0.2.1:9092".to_string()];
         config.server.acknowledgements = acknowledgements;
         let pipeline = Arc::new(

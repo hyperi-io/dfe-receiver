@@ -30,7 +30,7 @@ const PEAK_RSS_KIB: u64 = 256 * 1024;
 
 /// A config with only the HTTP listener, on a free port.
 fn base_config() -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = free_addr().to_string();
     config.server.auth.mode = AuthMode::None;
     config

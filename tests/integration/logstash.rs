@@ -19,7 +19,6 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use dfe_receiver::config::AuthMode;
-use dfe_receiver::config::Config;
 
 use crate::common::peers::{
     Cases, LOGSTASH_IMAGE, PEER_DIR, Peer, PeerSpec, Pki, Receiver, Sink, free_addr,
@@ -71,7 +70,7 @@ async fn logstash_ships_over_tls_with_http_and_lumberjack_outputs() {
 
     let (mut mtls_receiver, mtls_http) = Receiver::start(&sink, || {
         let mtls_http = free_addr();
-        let mut mtls_config = Config::default();
+        let mut mtls_config = crate::common::config();
         mtls_config.server.bind_address = mtls_http.to_string();
         mtls_config.server.auth.mode = AuthMode::None;
         mtls_config.server.tls = pki.server_tls("required");
@@ -90,7 +89,7 @@ async fn logstash_ships_over_tls_with_http_and_lumberjack_outputs() {
 
     let (mut tls_receiver, (tls_http, tls_lumberjack)) = Receiver::start(&sink, || {
         let (tls_http, tls_lumberjack) = (free_addr(), free_addr());
-        let mut tls_config = Config::default();
+        let mut tls_config = crate::common::config();
         tls_config.server.bind_address = tls_http.to_string();
         tls_config.server.auth.mode = AuthMode::None;
         tls_config.server.tls = pki.server_tls("none");

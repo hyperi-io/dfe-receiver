@@ -46,7 +46,7 @@ use tokio_util::sync::CancellationToken;
 
 /// A config that starts, with nothing but the always-on HTTP listener enabled.
 fn base_config() -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::None;
     // The loader on its memory transport: accepted, sent nowhere, no broker.

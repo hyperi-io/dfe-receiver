@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Start the HTTP server routing every event to `loader_endpoint`.
 fn receiver_config(loader_endpoint: &str) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.destinations.default = DestinationRef::One("loader".to_string());
     config.loader.transport = "grpc".to_string();

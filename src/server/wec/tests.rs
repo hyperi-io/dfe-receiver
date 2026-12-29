@@ -197,7 +197,7 @@ fn config_in(dir: &std::path::Path, own: &Pair, rows: Rows<'_>) -> Config {
         }
         Rows::Certificate(ca) => row.ca_files = vec![file("ca.pem", &ca.pem())],
     }
-    let mut config = Config::default();
+    let mut config = crate::config::test_config();
     config.destinations.default = "loader".into();
     config.loader.transport = "memory".to_owned();
     config.wec.enabled = true;
@@ -1441,7 +1441,7 @@ async fn the_largest_event_is_dead_lettered_whole() {
 async fn a_batch_ends_once_for_its_host_and_once_for_its_subscription() {
     const NO: Later = Later::new("no", "no");
     const NOT_CONFIRMED: &str = "The events were not confirmed in time.";
-    let mut config = Config::default();
+    let mut config = crate::config::test_config();
     config.destinations.default = "loader".into();
     config.loader.transport = "memory".to_owned();
     // (when the destinations end it, how, whether the host has hung up, when

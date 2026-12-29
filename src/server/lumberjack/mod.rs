@@ -661,10 +661,10 @@ mod tests {
     async fn a_window_past_the_held_byte_limit_is_acked_in_parts() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        use crate::config::{Config, SharedConfig};
+        use crate::config::SharedConfig;
 
         const EVENT: usize = 6 * 1024 * 1024;
-        let mut config = Config::default();
+        let mut config = crate::config::test_config();
         config.destinations.default = "loader".into();
         config.loader.transport = "memory".to_string();
         let pipeline = PipelineState::new(SharedConfig::new(config), CancellationToken::new())

@@ -937,7 +937,7 @@ mod tests {
 
     /// A pipeline that dead-letters to files under `dir`.
     async fn dead_lettering(dir: &std::path::Path) -> Arc<PipelineState> {
-        let mut config = crate::config::Config::default();
+        let mut config = crate::config::test_config();
         config.destinations.default = "loader".into();
         config.loader.transport = "memory".into();
         config.routing.dlq.mode = "file_only".into();

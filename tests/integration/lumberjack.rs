@@ -94,7 +94,7 @@ async fn filebeat_ships_lumberjack_over_tls_and_plaintext() {
 
     let config_for = |client_auth: Option<&str>| -> (Config, Vec<SocketAddr>, SocketAddr) {
         let addr = free_addr();
-        let mut config = Config::default();
+        let mut config = crate::common::config();
         config.server.bind_address = free_addr().to_string();
         config.server.auth.mode = AuthMode::None;
         config.lumberjack.enabled = true;

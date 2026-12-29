@@ -42,7 +42,7 @@ const RECOVERY_BUDGET: Duration = Duration::from_secs(90);
 /// A receiver config routing every record to the gRPC destination at
 /// `loader_endpoint`, with the shipped acknowledgement default.
 fn receiver_config(loader_endpoint: &str) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.destinations.default = DestinationRef::One("loader".to_string());
     config.loader.transport = "grpc".to_string();

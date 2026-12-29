@@ -109,7 +109,7 @@ async fn start_receiver_http_counted(
 
 /// A receiver-based source: routed on a field of its own, not on `_source`.
 fn kvproof_config(loader_endpoint: String) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::None;
     config.destinations.default = "loader".into();
@@ -141,7 +141,7 @@ async fn drain_loader(server: &GrpcTransport, want: usize) -> Vec<bytes::Bytes> 
 async fn test_grpc_push_forwards_source_to_the_loader() {
     let (loader_endpoint, loader) = crate::common::grpc_destination().await;
 
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.grpc.enabled = true;
     config.grpc.bind_address = "127.0.0.1:0".to_string();
     config.destinations.default = "loader".into();
@@ -195,7 +195,7 @@ async fn test_grpc_push_forwards_source_to_the_loader() {
 async fn test_grpc_push_accepts_gzip() {
     let (loader_endpoint, loader) = crate::common::grpc_destination().await;
 
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.grpc.enabled = true;
     config.grpc.bind_address = "127.0.0.1:0".to_string();
     config.destinations.default = "loader".into();
@@ -221,7 +221,7 @@ async fn test_grpc_push_accepts_gzip() {
 async fn test_grpc_push_takes_ten_mebibytes() {
     let (loader_endpoint, loader) = crate::common::grpc_destination().await;
 
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.grpc.enabled = true;
     config.grpc.bind_address = "127.0.0.1:0".to_string();
     config.destinations.default = "loader".into();

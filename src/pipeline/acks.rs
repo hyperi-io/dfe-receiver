@@ -253,7 +253,7 @@ mod tests {
     /// delivery is confirmed rather than answered retry.
     #[test]
     fn every_default_request_timeout_holds_past_the_downstream_deadlines() {
-        let config = crate::config::Config::default();
+        let config = crate::config::test_config();
         for (listener, timeout_ms) in [
             ("server", config.server.request_timeout_ms),
             ("splunk_hec", config.splunk_hec.request_timeout_ms),

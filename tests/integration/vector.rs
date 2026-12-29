@@ -19,7 +19,6 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use dfe_receiver::config::AuthMode;
-use dfe_receiver::config::Config;
 
 use crate::common::peers::{
     Cases, PEER_DIR, Peer, PeerSpec, Pki, Receiver, Sink, VECTOR_IMAGE, free_addr,
@@ -81,7 +80,7 @@ async fn vector_ships_over_http_and_grpc_with_and_without_tls() {
 
     let (mut tls_receiver, (tls_http, tls_grpc)) = Receiver::start(&sink, || {
         let (tls_http, tls_grpc) = (free_addr(), free_addr());
-        let mut tls_config = Config::default();
+        let mut tls_config = crate::common::config();
         tls_config.server.bind_address = tls_http.to_string();
         tls_config.server.auth.mode = AuthMode::None;
         tls_config.server.tls = pki.server_tls("none");
@@ -98,7 +97,7 @@ async fn vector_ships_over_http_and_grpc_with_and_without_tls() {
     std::fs::write(&token_file, TOKEN).unwrap();
     let (mut plain_receiver, (plain_http, plain_grpc)) = Receiver::start(&sink, || {
         let (plain_http, plain_grpc) = (free_addr(), free_addr());
-        let mut plain_config = Config::default();
+        let mut plain_config = crate::common::config();
         plain_config.server.bind_address = plain_http.to_string();
         plain_config.server.auth.mode = AuthMode::Bearer;
         plain_config.server.auth.bearer.secret_source =

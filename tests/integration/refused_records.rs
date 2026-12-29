@@ -78,7 +78,7 @@ const PRODUCER_HOLDS: u64 = 1;
 
 /// A config routing every record to a bus that takes nothing.
 fn bus_config() -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::None;
     config.destinations.default = BUS_DESTINATION.into();
@@ -141,7 +141,7 @@ async fn refusing_bus(config: &Config) -> Arc<PipelineState> {
 
 /// A brokerless config that refuses, for good, any record without `must_have`.
 fn requiring_config() -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::None;
     config.destinations.default = "loader".into();
@@ -163,7 +163,7 @@ async fn pipeline_for(config: &Config) -> Arc<PipelineState> {
 
 /// A config delivering every record to the gRPC destination at `endpoint`.
 fn delivering_config(endpoint: &str) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::None;
     config.destinations.default = "loader".into();
@@ -314,19 +314,21 @@ async fn hec_answers_busy_when_part_of_a_batch_is_not_taken() {
 /// and nothing of the cause, so no receiver error text reaches the body.
 #[tokio::test]
 async fn hec_raw_refusal_carries_no_internal_detail() {
-    // A DLQ directory under a plain file cannot be made, even as root, so the
-    // DLQ fails to start and a dead letter falls back to a bus there is none of.
-    let not_a_dir = tempfile::NamedTempFile::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut config = requiring_config();
     config.validation.dlq_on_invalid = true;
     config.routing.dlq.enabled = true;
     config.routing.dlq.mode = "file_only".to_string();
     config.routing.dlq.kafka_enabled = false;
-    config.routing.dlq.file_path = not_a_dir.path().join("dlq").display().to_string();
+    config.routing.dlq.file_path = dir.path().display().to_string();
     config.splunk_hec.enabled = true;
     config.splunk_hec.bind_address = "127.0.0.1:0".to_string();
     config.splunk_hec.auth.mode = AuthMode::None;
     let pipeline = pipeline_for(&config).await;
+    // A plain file where the DLQ's folder was fails its writes, even as root.
+    let service = dir.path().join("receiver");
+    let _ = std::fs::remove_dir_all(&service);
+    std::fs::write(&service, b"not a directory").unwrap();
     let metrics = Arc::new(Metrics::default());
     let handler = SplunkHecHandler::new(
         config.splunk_hec.clone(),

@@ -41,7 +41,7 @@ fn test_config() -> Config {
 
 /// Create a config with a specific output mode.
 fn test_config_with_mode(mode: PrometheusRwMode) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::None;
     config.prometheus_rw.enabled = true;

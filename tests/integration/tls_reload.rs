@@ -204,7 +204,7 @@ struct Running {
 }
 
 fn base_config() -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     // The loader on its memory transport: accepted, sent nowhere, no broker.
     config.destinations.default = "loader".into();
     config.loader.transport = "memory".to_string();

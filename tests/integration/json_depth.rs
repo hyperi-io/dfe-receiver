@@ -91,7 +91,7 @@ fn nested_object(depth: usize) -> String {
 
 /// The ingest listener on the loader's memory transport.
 pub(super) fn ingest_config() -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::None;
     config.destinations.default = "loader".into();

@@ -162,7 +162,7 @@ async fn a_netflow_packet_over_the_record_cap_is_cut_at_it() {
 /// Construct a Config wired for Kafka delivery, with a row that routes by the
 /// flow envelope's own `_source: "netflow"`, to topic `netflow_land`.
 fn flow_kafka_config(kf: &crate::common::KafkaTestConfig, topic_suffix: &str) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     // The HTTP server still needs a bind address, though this test never starts it.
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::None;

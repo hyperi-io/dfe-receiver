@@ -1403,6 +1403,7 @@ async fn two_requests_are_both_taken_only_where_both_fit() {
         let mut config = Config::default();
         config.destinations.default = "loader".into();
         config.loader.transport = "memory".into();
+        config.routing.dlq.enabled = false;
         let pipeline = PipelineState::with_governor(
             SharedConfig::new(config),
             CancellationToken::new(),

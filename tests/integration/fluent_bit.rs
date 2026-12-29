@@ -23,7 +23,6 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use dfe_receiver::config::AuthMode;
-use dfe_receiver::config::Config;
 
 use crate::common::peers::{
     Cases, FLUENT_BIT_IMAGE, PEER_DIR, Peer, PeerSpec, Pki, Receiver, Sink, free_addr,
@@ -121,7 +120,7 @@ async fn fluent_bit_ships_to_every_listener_over_tls() {
     // Receiver with TLS: forward and syslog require a client certificate, the rest only serve one.
     let (mut tls_receiver, (http, forward, syslog, hec, prom, gelf, otlp_http)) =
         Receiver::start(&sink, || {
-            let mut tls_cfg = Config::default();
+            let mut tls_cfg = crate::common::config();
             let http = free_addr();
             let forward = free_addr();
             let syslog = free_addr();
@@ -170,7 +169,7 @@ async fn fluent_bit_ships_to_every_listener_over_tls() {
 
     // Receiver in plaintext, for the protocol cases that do not depend on TLS.
     let (mut plain_receiver, (plain_forward, plain_gelf)) = Receiver::start(&sink, || {
-        let mut plain_cfg = Config::default();
+        let mut plain_cfg = crate::common::config();
         let plain_http = free_addr();
         let plain_forward = free_addr();
         let plain_gelf = free_addr();

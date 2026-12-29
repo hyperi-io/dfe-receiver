@@ -166,6 +166,12 @@ impl Decoder for SyslogFrameDecoder {
         if self.state != State::Start || matches!(self.opening(&rest), Opening::Counted { .. }) {
             return Ok(None);
         }
+        // An unfinished count past the limit is the one place this differs from
+        // the decoder it copies, which handed it over.
+        if rest.len() > self.max_length {
+            self.discarded += 1;
+            return Ok(None);
+        }
         let rest = rest.trim_ascii();
         if rest.is_empty() {
             return Ok(None);

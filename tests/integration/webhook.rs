@@ -81,7 +81,7 @@ fn header_caller(name: &str, source: &str) -> WebhookCallerConfig {
 
 /// A config with the webhook intake on its own listener, no broker.
 fn own_listener_config(callers: Vec<WebhookCallerConfig>) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::None;
     config.webhook.enabled = true;
@@ -96,7 +96,7 @@ fn own_listener_config(callers: Vec<WebhookCallerConfig>) -> Config {
 /// A config with the webhook routes on the shared ingest listener, which
 /// itself requires a bearer token the webhook callers do not carry.
 fn shared_listener_config(callers: Vec<WebhookCallerConfig>) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::Bearer;
     config.server.auth.bearer.tokens = vec!["ingest-token".into()];

@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Create a minimal config for testing with OTLP enabled.
 fn test_config() -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::None;
     config.otlp.enabled = true;

@@ -44,7 +44,7 @@ use tokio_util::sync::CancellationToken;
 const ANY: &str = "127.0.0.1:0";
 
 fn config(loader: String) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.destinations.default = "loader".into();
     config.loader.transport = "grpc".into();
     config.loader.grpc_endpoint = Some(loader);

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dfe_receiver::config::AuthMode;
-use dfe_receiver::config::{Config, SharedConfig};
+use dfe_receiver::config::SharedConfig;
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
 use dfe_receiver::server::gelf::GelfHandler;
@@ -38,7 +38,7 @@ fn gelf(marker: &str) -> Vec<u8> {
 #[tokio::test]
 async fn gelf_carries_on_past_oversize_messages() {
     let (loader_endpoint, loader) = grpc_destination().await;
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::None;
     config.destinations.default = "loader".into();

@@ -56,7 +56,7 @@ fn app_rule(value: &str) -> RuleConfig {
 
 /// A brokerless receiver sending everything to the loader at `loader`.
 fn loader_only(loader: &str) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.bind_address = "127.0.0.1:0".to_string();
     config.server.auth.mode = AuthMode::None;
     config.routing.dlq.enabled = false;

@@ -3476,6 +3476,15 @@ impl ScalingConfig {
     }
 }
 
+/// The default config with a dead-letter folder a test can write.
+#[cfg(test)]
+pub(crate) fn test_config() -> Config {
+    let mut config = Config::default();
+    let folder = std::env::temp_dir().join("dfe-receiver-tests/dlq");
+    config.routing.dlq.file_path = folder.display().to_string();
+    config
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

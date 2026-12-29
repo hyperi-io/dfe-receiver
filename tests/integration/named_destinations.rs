@@ -74,7 +74,7 @@ fn config_with(
     named: HashMap<String, DestinationSpec>,
     routes: Vec<(RuleConfig, String, DestinationRef)>,
 ) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.server.auth.mode = AuthMode::None;
     config.routing.dlq.enabled = false;
     config.destinations.default = "loader".into();

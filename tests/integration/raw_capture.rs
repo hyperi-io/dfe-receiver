@@ -34,7 +34,7 @@ use serde_json::Value;
 /// A config with capture turned on for one transport only, via the
 /// per-transport override -- the common block stays at its default (off).
 fn config_with(transport: fn(&mut Config) -> &mut RawCaptureConfig) -> Config {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     let slot = transport(&mut config);
     slot.enabled = Some(true);
     config
@@ -59,7 +59,7 @@ fn captured_json(event: &Value) -> Value {
 
 #[test]
 fn common_block_switches_on_every_capturing_transport() {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.raw_capture.enabled = Some(true);
     config.raw_capture.max_bytes = Some(4096);
 
@@ -77,7 +77,7 @@ fn common_block_switches_on_every_capturing_transport() {
 
 #[test]
 fn a_transport_can_opt_out_of_a_common_opt_in() {
-    let mut config = Config::default();
+    let mut config = crate::common::config();
     config.raw_capture.enabled = Some(true);
     config.splunk_hec.raw_capture.enabled = Some(false);
 
