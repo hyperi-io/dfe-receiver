@@ -87,7 +87,7 @@ rdkafka = { version = ">=0.40.0, <0.41", features = ["dynamic-linking"] }
 # Direct, for the labelled counter!/gauge! macros.
 metrics = "0.24.6"
 
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["rt", "codec"] }
 tokio-stream = "0.1.19"
 
@@ -196,7 +196,7 @@ pcap-file = ">=3.0.0, <4"
 chrono = "0.4.46"
 sha2 = ">=0.11.3, <0.12"
 # The paused clock the timing tests run on, which `full` leaves out.
-tokio = { version = "1.54.2", features = ["test-util"] }
+tokio = { version = "1.55.0", features = ["test-util"] }
 # Allocation counts for benches/syslog_allocs.rs and tests/request_memory.rs.
 allocation-counter = "0.8.1"
 
