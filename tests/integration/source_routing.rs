@@ -15,8 +15,9 @@
 //! Every record also leaves with the `_org_id` its sender's binding allows.
 //!
 //! The gRPC tests drive the receiver's own listener with scalo's
-//! `VectorCompatClient`, the client dfe-fetcher's extractors use. The HTTP
-//! tests POST to `/ingest`. Both assert what reaches the loader.
+//! `VectorCompatClient`, the client dfe-fetcher's extractors use, and with its
+//! `GrpcTransport`, which another receiver sends with. The HTTP tests POST to
+//! `/ingest`. Both assert what reaches the loader.
 
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::expect_used)]
@@ -36,9 +37,13 @@ use dfe_receiver::server::grpc::GrpcVectorHandler;
 use dfe_receiver::server::http::HttpHandler;
 use dfe_receiver::server::traits::ProtocolHandler;
 use dfe_receiver::tenancy::Listener;
+use scalo::compression::{Codec, Compression};
 use scalo::rules::{MatchConfig, RuleConfig, SetAction};
-use scalo::transport::grpc::GrpcTransport;
-use scalo::transport::{TransportReceiver, VectorCompatClient};
+use scalo::transport::grpc::{GrpcConfig, GrpcTransport};
+use scalo::transport::{
+    PayloadFormat, Record, RecordMeta, SendResult, TransportReceiver, TransportSender,
+    VectorCompatClient,
+};
 use tokio_util::sync::CancellationToken;
 
 /// A row setting `target` to `set` on a record whose `field` equals `value`.
@@ -61,6 +66,26 @@ fn fetcher_record(source: &str) -> serde_json::Value {
         "_source": source,
         "_source_fetcher": "crates_io.crates",
     })
+}
+
+/// scalo's sender to the receiver at `addr`, gzipping what it sends.
+async fn native_sender(addr: SocketAddr) -> GrpcTransport {
+    let config = GrpcConfig::client(&format!("http://{addr}"))
+        .with_compression(Compression::new(Codec::Gzip))
+        .with_max_message_size(64 << 20);
+    GrpcTransport::new(&config).await.expect("a sender")
+}
+
+/// Push `record` gzipped over Vector's protocol, then over scalo's own.
+async fn push_both(addr: SocketAddr, record: &serde_json::Value) {
+    VectorCompatClient::connect_lazy(&format!("http://{addr}"))
+        .expect("vector client")
+        .send_events(std::slice::from_ref(record))
+        .await
+        .expect("push_events must be taken");
+    let sent = native_sender(addr).await;
+    let sent = sent.send("ignored", record.to_string().into()).await;
+    assert!(sent.is_ok(), "{sent:?}");
 }
 
 /// Start the receiver's gRPC listener over a pipeline built from `config`.
@@ -132,7 +157,8 @@ async fn drain_loader(server: &GrpcTransport, want: usize) -> Vec<bytes::Bytes> 
     out
 }
 
-/// A record pushed over gRPC reaches the loader with its `_source` intact.
+/// A record pushed over either gRPC protocol reaches the loader with its
+/// `_source` intact.
 ///
 /// This is the no-Kafka forward: `destinations.default = loader` with
 /// `loader.transport = grpc`. The loader maps `_source` to the table, so the
@@ -152,47 +178,39 @@ async fn test_grpc_push_forwards_source_to_the_loader() {
 
     let (addr, shutdown) = start_receiver_grpc(config).await;
 
-    let client =
-        VectorCompatClient::connect_lazy(&format!("http://{addr}")).expect("vector client");
-    client
-        .send_events(&[fetcher_record("crates_audit")])
-        .await
-        .expect("push_events");
+    push_both(addr, &fetcher_record("crates_audit")).await;
 
-    let received = drain_loader(&loader, 1).await;
+    let received = drain_loader(&loader, 2).await;
     shutdown.cancel();
 
-    assert_eq!(
-        received.len(),
-        1,
-        "loader should receive exactly one record"
-    );
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&received[0]).expect("loader payload is JSON");
-    assert_eq!(parsed["_source"], "crates_audit");
-    assert!(parsed.get("_source_original").is_none(), "{parsed}");
-    assert_eq!(parsed["_source_fetcher"], "crates_io.crates");
-    assert_eq!(parsed["crate"], "dfe-fetcher");
-    // The receiver writes its own receive time, once, and keeps the sender's beside it.
-    assert!(
-        parsed["_timestamp_received"].as_u64() > Some(1_757_000_000_000),
-        "{parsed}"
-    );
-    assert_eq!(
-        parsed["_timestamp_received_original"],
-        1_757_000_000_000_u64
-    );
-    assert_eq!(parsed["_org_id"], "default");
-    let body = std::str::from_utf8(&received[0]).expect("utf8");
-    assert_eq!(body.matches("\"_timestamp_received\"").count(), 1, "{body}");
+    assert_eq!(received.len(), 2, "one record from each protocol");
+    for payload in &received {
+        let parsed: serde_json::Value =
+            serde_json::from_slice(payload).expect("loader payload is JSON");
+        assert_eq!(parsed["_source"], "crates_audit");
+        assert!(parsed.get("_source_original").is_none(), "{parsed}");
+        assert_eq!(parsed["_source_fetcher"], "crates_io.crates");
+        assert_eq!(parsed["crate"], "dfe-fetcher");
+        // The receiver writes its own receive time, once, and keeps the sender's beside it.
+        assert!(
+            parsed["_timestamp_received"].as_u64() > Some(1_757_000_000_000),
+            "{parsed}"
+        );
+        assert_eq!(
+            parsed["_timestamp_received_original"],
+            1_757_000_000_000_u64
+        );
+        assert_eq!(parsed["_org_id"], "default");
+        let body = std::str::from_utf8(payload).expect("utf8");
+        assert_eq!(body.matches("\"_timestamp_received\"").count(), 1, "{body}");
+    }
 }
 
-/// The gRPC ingest accepts a gzip-compressed PushEvents.
-///
-/// `VectorCompatClient` compresses unconditionally, so a server without the
-/// encoding enabled rejects every scalo-originated push.
+/// A batch from scalo's own sender lands whole but for the records that never
+/// can: the sender dead-letters one over `grpc.max_message_size`, and hears why
+/// one that isn't JSON was rejected.
 #[tokio::test]
-async fn test_grpc_push_accepts_gzip() {
+async fn a_native_batch_lands_whole_but_for_the_records_that_never_can() {
     let (loader_endpoint, loader) = crate::common::grpc_destination().await;
 
     let mut config = crate::common::config();
@@ -205,14 +223,37 @@ async fn test_grpc_push_accepts_gzip() {
 
     let (addr, shutdown) = start_receiver_grpc(config).await;
 
-    let client =
-        VectorCompatClient::connect_lazy(&format!("http://{addr}")).expect("vector client");
-    let result = client.send_events(&[fetcher_record("main")]).await;
-    let received = drain_loader(&loader, 1).await;
+    let record = |payload: String| Record {
+        payload: payload.into(),
+        key: None,
+        headers: Vec::new(),
+        metadata: RecordMeta {
+            timestamp_ms: None,
+            format: PayloadFormat::Json,
+        },
+    };
+    let good = |n: u64| record(serde_json::json!({ "n": n }).to_string());
+    let too_large = record(format!(r#"{{"blob":"{}"}}"#, "x".repeat(20 << 20)));
+    let batch = [
+        good(1),
+        too_large,
+        good(2),
+        record("not json".into()),
+        good(3),
+    ];
+    let results = native_sender(addr).await.send_batch_each(&batch).await;
+    let received = drain_loader(&loader, 3).await;
     shutdown.cancel();
 
-    result.expect("gzip-compressed push_events must be accepted");
-    assert_eq!(received.len(), 1);
+    let refused: Vec<usize> = (0..batch.len()).filter(|&n| !results[n].is_ok()).collect();
+    assert_eq!(refused, [1, 3], "{results:?}");
+    assert!(matches!(results[1], SendResult::FilteredDlq), "{results:?}");
+    assert!(matches!(results[3], SendResult::Reject(_)), "{results:?}");
+    let landed: Vec<serde_json::Value> = received
+        .iter()
+        .map(|payload| serde_json::from_slice::<serde_json::Value>(payload).unwrap()["n"].take())
+        .collect();
+    assert_eq!(landed, [1, 2, 3]);
 }
 
 /// A 10 MiB push is taken: the gRPC listener decodes up to
@@ -233,14 +274,11 @@ async fn test_grpc_push_takes_ten_mebibytes() {
 
     let mut record = fetcher_record("main");
     record["blob"] = serde_json::Value::String("x".repeat(10 * 1024 * 1024));
-    let client =
-        VectorCompatClient::connect_lazy(&format!("http://{addr}")).expect("vector client");
-    let result = client.send_events(&[record]).await;
-    let received = drain_loader(&loader, 1).await;
+    push_both(addr, &record).await;
+    let received = drain_loader(&loader, 2).await;
     shutdown.cancel();
 
-    result.expect("a 10 MiB push_events must be taken");
-    assert_eq!(received.len(), 1);
+    assert_eq!(received.len(), 2);
 }
 
 /// A receiver-based source reaches the loader with `_source` written in.
@@ -394,6 +432,7 @@ fn allowing(loader_endpoint: String, orgs: &[&str]) -> Config {
             OrgBinding {
                 orgs: orgs.iter().map(ToString::to_string).collect(),
                 default_org: None,
+                relay: None,
             },
         );
     }
@@ -449,6 +488,7 @@ fn bearer_tenancy(loader_endpoint: String) -> Config {
         OrgBinding {
             orgs: vec!["acme".to_string()],
             default_org: None,
+            relay: None,
         },
     );
     config.rules.rules.extend([

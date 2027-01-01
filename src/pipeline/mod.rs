@@ -16,7 +16,10 @@
 //! that answers at enqueue sends through the buffer in front of the sink.
 
 pub mod acks;
+mod relayed;
 pub mod reserve;
+#[cfg(feature = "otlp")]
+mod site;
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -42,17 +45,24 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace, warn};
 
 pub use acks::Acks;
+pub(crate) use relayed::unconfirmed_destination;
 pub use reserve::Reservation;
 use reserve::{Growth, SMALL};
 
 use crate::buffer::rejects::{self, DeadLetter, Disposal, Keep, Refusal};
+#[cfg(feature = "otlp")]
+use crate::buffer::tiered::FLUSH_DEADLINE;
 use crate::buffer::{
     InMemoryBuffer, InMemoryBufferStats, MemoryGuard, MemoryGuardConfig, MemoryPressure, Rejects,
     SinkBackend,
 };
-use crate::config::{BufferConfig, Config, DestinationsConfig, SharedConfig};
+use crate::config::{
+    BufferConfig, Config, DestinationsConfig, KafkaConfig, KafkaInConfig, SharedConfig,
+};
 use crate::error::{Error, Result};
 use crate::metrics::{Metrics, ValidationFailureReason};
+use crate::relay;
+use crate::relay::site::{Fault, Site, Tallies};
 use crate::routing::{self, RouteResult, Routed, Router};
 use crate::server::budget;
 use crate::server::traits::BoundAddr;
@@ -177,12 +187,18 @@ pub struct BatchOutcome {
     /// The refused records no DLQ holds, of a request answered as taken because
     /// other records in it were.
     pub dropped: usize,
+    /// The refused records no DLQ took, of a source that keeps its records.
+    pub(crate) left: Vec<Refusal>,
     /// The failure that stopped the batch. The record it names and every one
     /// after it were not taken.
     pub unavailable: Option<Error>,
+    /// The topic a held record was refused over, as the cluster does not serve it.
+    pub(crate) unserved: Option<String>,
+    /// What became of each site's records in a relay's block.
+    pub(crate) tallies: Tallies,
     /// The batch needs more memory than the receiver has, so no record in it
     /// was read and all of them count as refused.
-    unread: bool,
+    pub(crate) unread: bool,
 }
 
 impl BatchOutcome {
@@ -453,6 +469,23 @@ impl Wiring {
     }
 }
 
+/// What the weakest of `destinations` confirms. A record can reach any of
+/// them, so a listener confirms no more.
+fn confirms(destinations: &DestinationSet) -> SinkConfirmation {
+    destinations
+        .values()
+        .map(|destination| destination.wiring.confirms())
+        .fold(SinkConfirmation::Remote, acks::weakest)
+}
+
+/// The first of `destinations` that doesn't confirm delivery.
+fn unconfirmed(destinations: &DestinationSet) -> Option<&str> {
+    destinations
+        .iter()
+        .find(|(_, destination)| destination.wiring.confirms() == SinkConfirmation::None)
+        .map(|(name, _)| name.as_ref())
+}
+
 /// A named destination's sink and the wiring it was built from.
 struct Destination {
     wiring: Wiring,
@@ -507,9 +540,11 @@ impl Destination {
 type DestinationSet = FxHashMap<Arc<str>, Arc<Destination>>;
 
 /// What a request routes by: the rules and the destinations they name, swapped
-/// together so a request never routes to a name its set lacks.
+/// together so a request never routes to a name its set lacks, and what its
+/// records are validated by.
 struct Routes {
     router: Arc<Router>,
+    validator: Arc<Validator>,
     destinations: DestinationSet,
 }
 
@@ -579,6 +614,15 @@ struct Dispatch<'a> {
     off_bus: Vec<usize>,
     /// The records refused for good, kept for a request with one answer.
     refused: Vec<Refusal>,
+    /// The site of a relay's block, and when the block reached here.
+    relay: Option<(&'a Site, u64)>,
+    /// What became of each site's records in the relay's block.
+    tallies: Tallies,
+    /// A topic a record needed that the cluster does not serve.
+    unserved: Option<String>,
+    /// What a site stores in its queue.
+    #[cfg(feature = "otlp")]
+    site: site::Pending,
 }
 
 /// The retryable refusal of a held record bound for destination `name`, whose
@@ -603,15 +647,16 @@ struct HeldOnBus {
 }
 
 impl<'a> Dispatch<'a> {
-    fn new(ticket: Option<&'a Ticket>, routes: &'a Routes, ingest: &Ingest) -> Self {
+    fn new(
+        ticket: Option<&'a Ticket>,
+        routes: &'a Routes,
+        ingest: &Ingest,
+        relay: Option<(&'a Site, u64)>,
+    ) -> Self {
         Self {
             ticket,
             routes,
-            keep: if ingest.hears_refusals() {
-                Keep::Whole
-            } else {
-                Keep::Start
-            },
+            keep: ingest.keep(),
             tally: routes.router.tally(),
             grpc: Vec::new(),
             bus: Vec::new(),
@@ -620,6 +665,11 @@ impl<'a> Dispatch<'a> {
             bus_usage: Vec::new(),
             off_bus: Vec::new(),
             refused: Vec::new(),
+            relay,
+            tallies: Tallies::default(),
+            unserved: None,
+            #[cfg(feature = "otlp")]
+            site: site::Pending::default(),
         }
     }
 
@@ -692,10 +742,12 @@ impl Usage {
 /// Shared pipeline state accessible from handlers.
 pub struct PipelineState {
     shared_config: SharedConfig,
-    validator: RwLock<Validator>,
     /// The routing rules and the destination set, swapped whole by a reload.
     routes: ArcSwap<Routes>,
     kafka: Option<Delivery<KafkaSink>>,
+    /// A site's queue, in place of every sender and the DLQ.
+    #[cfg(feature = "otlp")]
+    outbound: Option<relay::outbound::Outbound>,
     /// What a destination a reload adds is built with.
     settings: DeliverySettings,
     /// The token the drains run under, once the orchestrator started them, so
@@ -728,8 +780,13 @@ pub struct PipelineState {
     dlq: Option<Arc<Dlq>>,
     /// Where a record a destination refuses for good goes.
     rejects: Rejects,
-    /// What the weakest destination a record can reach confirms.
-    sink_confirmation: SinkConfirmation,
+    /// What the listeners' guarantee metric says of the routes as they stand.
+    reach: Mutex<acks::Reach>,
+    /// The delivery settings it started with, which no reload changes.
+    started_with: relay::Delivery,
+    /// The topics the receiver reads and the brokers it writes to, neither of
+    /// which a reload changes.
+    kafka_at_start: (KafkaInConfig, KafkaConfig),
     /// The listeners readiness waits on, `None` until the server declares them.
     listeners: RwLock<Option<Vec<BoundAddr>>>,
     /// The handlers that failed, by name. A handler's listeners are bound once
@@ -797,12 +854,15 @@ impl PipelineState {
         metrics: Option<Arc<Metrics>>,
     ) -> Result<Self> {
         let config = shared_config.get();
-        config.health.apply();
+        relay::sending::apply_health(&config);
         let validator = Validator::new(config.validation.clone());
         // The built-in `loader` is compiled into a declared destination here, so
         // the router and the sink set below both see one kind of destination.
         let destinations_config = config.resolved_destinations();
         let router = Router::new(&config, &destinations_config)?;
+        relay::metrics::expect_contact(None, &config.ingest_bindings);
+        let mut started_with = relay::Delivery::of(&config);
+        let kafka_at_start = (config.kafka_in.clone(), config.kafka.clone());
         // Memory guard + pressure source of truth.
         //
         // Production injects the runtime's guard (the one the governor's HARD
@@ -836,6 +896,7 @@ impl PipelineState {
         };
 
         let dlq = spawn_dlq(&config)?;
+        started_with.check_start(&config).map_err(Error::Config)?;
         // Records a destination refuses for good go to the same DLQ.
         let rejects = Rejects::new(dlq.clone(), metrics.clone());
 
@@ -853,6 +914,16 @@ impl PipelineState {
             buffer: config.buffer.clone(),
             at_enqueue,
             memory: spool_memory_guard,
+        };
+        #[cfg(feature = "otlp")]
+        let outbound = match &config.relay {
+            Some(site) => {
+                relay::sending::check_folders(site, scalo::Environment::detect())
+                    .await
+                    .map_err(Error::Config)?;
+                Some(relay::outbound::open(site).await?)
+            }
+            None => None,
         };
         let mut spools = FxHashSet::default();
         let kafka = if config.kafka.brokers.is_empty() {
@@ -872,16 +943,12 @@ impl PipelineState {
 
         // Build the named destination set: one sink per destination the config
         // actually refers to, so an unused declaration opens no connection.
-        // A record can reach any of them, so a listener confirms no more than
-        // the weakest does.
         let mut destinations = DestinationSet::default();
-        let mut sink_confirmation = SinkConfirmation::Remote;
         for name in destinations_config.referenced_names() {
             if destinations.contains_key(name) {
                 continue;
             }
             let wiring = Wiring::of(name, &destinations_config, config.loader.timeout_ms)?;
-            sink_confirmation = acks::weakest(sink_confirmation, wiring.confirms());
             let destination =
                 Destination::build(name, wiring, &settings, &rejects, &mut spools).await?;
             destinations.insert(Arc::from(name), Arc::new(destination));
@@ -902,12 +969,15 @@ impl PipelineState {
 
         Ok(Self {
             shared_config,
-            validator: RwLock::new(validator),
+            reach: Mutex::new(acks::Reach::new(confirms(&destinations))),
             routes: ArcSwap::from_pointee(Routes {
                 router: Arc::new(router),
+                validator: Arc::new(validator),
                 destinations,
             }),
             kafka,
+            #[cfg(feature = "otlp")]
+            outbound,
             settings,
             drains: OnceLock::new(),
             reloading: tokio::sync::Mutex::new(()),
@@ -924,7 +994,8 @@ impl PipelineState {
             pressure,
             dlq,
             rejects,
-            sink_confirmation,
+            started_with,
+            kafka_at_start,
             listeners: RwLock::new(None),
             failed_handlers: Mutex::new(BTreeSet::new()),
             windows: AtomicU64::new(u64::from(!config.wec.enabled)),
@@ -956,13 +1027,22 @@ impl PipelineState {
         config: AcknowledgementsConfig,
         request_timeout: Option<Duration>,
     ) -> Acks {
+        // Held to the end, so a reload can't change it before it's published.
+        let mut reach = self.reach.lock();
+        reach.add(transport, config);
         Acks::new(
             transport,
             config,
             request_timeout,
             acks::max_held_bytes(self.memory_guard.limit_bytes()),
-            self.sink_confirmation,
+            reach.sink(),
         )
+    }
+
+    /// Have each listener report the guarantee the routes now give it.
+    fn publish_reach(&self) {
+        let sink = confirms(&self.routes().destinations);
+        self.reach.lock().set(sink);
     }
 
     /// Admission check for a request: shed with 503 when this is false.
@@ -978,8 +1058,20 @@ impl PipelineState {
         !self.under_pressure()
     }
 
+    /// What a protocol's health check answers: [`is_ready`](Self::is_ready),
+    /// and on a site its queue takes records.
+    pub fn is_healthy(&self) -> bool {
+        #[cfg(feature = "otlp")]
+        if let Some(ref outbound) = self.outbound
+            && !outbound.takes_records()
+        {
+            return false;
+        }
+        self.is_ready()
+    }
+
     /// What `/readyz` answers: every listener the server enabled is bound and
-    /// serving, and there is no pressure. NOT sink health.
+    /// serving, and [`is_healthy`](Self::is_healthy). NOT sink health.
     ///
     /// False until [`watch_listeners`](Self::watch_listeners) declares the
     /// listeners, so a probe that lands before the server starts cannot pass.
@@ -996,14 +1088,17 @@ impl PipelineState {
             .as_deref()
             .is_some_and(|listeners| listeners.iter().all(BoundAddr::is_serving));
 
-        // Not ready under high pressure (originator brake source of truth).
-        serving && !self.under_pressure()
+        serving && self.is_healthy()
     }
 
     /// What `/readyz` on the metrics port adds to the health registry:
     /// [`probe_ready`](Self::probe_ready), and some destination can still take
-    /// a record.
+    /// a record. On a site that's its queue, whatever its link does.
     pub fn takes_records(&self) -> bool {
+        #[cfg(feature = "otlp")]
+        if let Some(ref outbound) = self.outbound {
+            return self.probe_ready() && outbound.takes_records();
+        }
         self.probe_ready() && !self.every_destination_full()
     }
 
@@ -1136,26 +1231,8 @@ impl PipelineState {
     /// [`process_batch`](Self::process_batch).
     #[inline]
     pub async fn process(&self, payload: Bytes, ingest: &Ingest) -> Result<()> {
-        self.count_received(1);
-        let mut outcome = BatchOutcome::default();
-        let _ = outcome.record(self.process_one(payload, ingest).await);
-        self.count_settled(&outcome);
+        let outcome = self.process_batch(&[payload], ingest).await;
         outcome.into_error().map_or(Ok(()), Err)
-    }
-
-    /// [`process`](Self::process), uncounted.
-    #[inline]
-    async fn process_one(&self, payload: Bytes, ingest: &Ingest) -> Result<()> {
-        // Tracked for the life of this future.
-        let _lease = self.lease(payload.len() as u64)?;
-
-        let routes = self.routes();
-        let mut dispatch = Dispatch::new(None, &routes, ingest);
-        self.process_inner(payload, Target::Routed, ingest, &mut dispatch)
-            .await?;
-        self.send_grpc(&mut dispatch).await?;
-        std::mem::take(&mut dispatch.usage).commit();
-        Ok(())
     }
 
     /// Process a batch of datagrams from `ingest`, answered at enqueue. A
@@ -1368,6 +1445,25 @@ impl PipelineState {
         if payloads.is_empty() {
             return outcome;
         }
+        // A reload can make or unmake a relay between its login and here.
+        let relay = match routes.router.relay(ingest) {
+            Ok(relay) => relay,
+            Err(e) => {
+                outcome.rejected = payloads.len();
+                outcome.first_rejection = Some(e);
+                return outcome;
+            }
+        };
+        if relay.is_some()
+            && !self.is_site()
+            && let Some(name) = unconfirmed(&routes.destinations)
+        {
+            warn!(destination = %name, "A relay's block was refused, as this destination doesn't confirm delivery");
+            outcome.unavailable = Some(Error::Transport(format!(
+                "destination '{name}' doesn't confirm delivery"
+            )));
+            return outcome;
+        }
         let total_bytes: u64 = payloads.iter().map(|p| p.len() as u64).sum();
         // Held until the answer: what the request's reservation comes to for the
         // send, or one lease for a batch too small to have made one.
@@ -1393,6 +1489,8 @@ impl PipelineState {
                 outcome.unavailable = Some(e);
                 return outcome;
             }
+            // Its bytes are in hand, and no smaller part of it could be offered.
+            Err(_) if matches!(target, Target::Filtered(_)) => None,
             Err(e) => {
                 outcome.rejected = payloads.len();
                 outcome.first_rejection = Some(e);
@@ -1413,8 +1511,9 @@ impl PipelineState {
         };
 
         let Some(ticket) = ticket else {
+            let dispatch = Dispatch::new(None, routes, ingest, relay);
             let usage = self
-                .dispatch(routes, payloads, target, ingest, None, &mut outcome)
+                .dispatch(dispatch, payloads, target, ingest, &mut outcome)
                 .await;
             if outcome.accepted > 0 {
                 usage.commit();
@@ -1426,8 +1525,8 @@ impl PipelineState {
             .unwrap_or(&self.hold_over);
         // A slow destination must not hold the answer past the sender's deadline.
         let hold_ends = ticket.deadline();
-        let ticketed = Some(&ticket);
-        let dispatched = self.dispatch(routes, payloads, target, ingest, ticketed, &mut outcome);
+        let dispatch = Dispatch::new(Some(&ticket), routes, ingest, relay);
+        let dispatched = self.dispatch(dispatch, payloads, target, ingest, &mut outcome);
         // A send cut off here may still land: the resend is a duplicate, never a loss.
         let dispatched = tokio::select! {
             biased;
@@ -1470,25 +1569,31 @@ impl PipelineState {
         outcome
     }
 
-    /// Route and send each record of a batch, then send the gRPC destinations
-    /// their share, recording in `outcome` what was taken. Returns the usage
+    /// Route and send each record of a batch, then send what they left to go
+    /// together, recording in `outcome` what was taken. Returns the usage
     /// of the records taken, for the caller to count once the batch settles.
     async fn dispatch(
         &self,
-        routes: &Routes,
+        mut dispatch: Dispatch<'_>,
         payloads: &[Bytes],
         target: Target<'_>,
         ingest: &Ingest,
-        ticket: Option<&Ticket>,
         outcome: &mut BatchOutcome,
     ) -> Usage {
-        let mut dispatch = Dispatch::new(ticket, routes, ingest);
+        let relayed = dispatch.relay.is_some();
         let mut taken = Vec::with_capacity(payloads.len());
         for (index, payload) in payloads.iter().enumerate() {
             dispatch.record = index;
             let result = self
                 .process_inner(payload.clone(), target, ingest, &mut dispatch)
                 .await;
+            #[cfg(feature = "otlp")]
+            let result = match result {
+                Err(e) if self.outbound.is_some() => {
+                    site::settle_refusal(e, payload, target, ingest, &mut dispatch)
+                }
+                result => result,
+            };
             taken.push(result.is_ok());
             if ingest.has_one_answer()
                 && let Err(e) = &result
@@ -1500,11 +1605,16 @@ impl PipelineState {
                 break;
             }
         }
-        if let Err(e) = self.send_grpc(&mut dispatch).await {
+        #[cfg(feature = "otlp")]
+        if self.outbound.is_some() {
+            site::add_refused(payloads, target, ingest, &mut dispatch, outcome);
+        }
+        if let Err(e) = self.send_collected(&mut dispatch).await {
             outcome.retry_all(e);
         }
         if outcome.unavailable.is_none() {
             let held = std::mem::take(&mut dispatch.bus);
+            let refused_before = dispatch.refused.len();
             let uncounted = self
                 .settle_bus(
                     held,
@@ -1520,30 +1630,66 @@ impl PipelineState {
                     dispatch.usage.remove(org, *bytes);
                 }
             }
+            if relayed {
+                let counted = &dispatch.refused[..refused_before];
+                for record in &uncounted {
+                    if counted
+                        .binary_search_by_key(record, Refusal::record)
+                        .is_err()
+                    {
+                        dispatch.tallies.fault(*record, Fault::Destination);
+                    }
+                }
+            }
         }
         if ingest.has_one_answer() {
-            self.settle_beside(payloads, &dispatch.refused, outcome)
+            let refused = std::mem::take(&mut dispatch.refused);
+            self.settle_beside(payloads, refused, relayed, dispatch.keep, outcome)
                 .await;
+        }
+        outcome.tallies = std::mem::take(&mut dispatch.tallies);
+        if let Some(topic) = dispatch.unserved.take() {
+            outcome.unserved = Some(topic);
         }
         std::mem::take(&mut dispatch.usage)
     }
 
     /// Dead-letter the `refused` records of a request once others in it are
     /// taken, so its one answer is that it was. With none taken the refusal
-    /// stands, and the sender still has every record.
+    /// stands, and the sender still has every record. A `relayed` block's bad
+    /// records are dead-lettered whatever became of the others, and one that no
+    /// DLQ holds refuses the block. So are those of a source that keeps its
+    /// records, which is handed back what the DLQ didn't take.
     async fn settle_beside(
         &self,
         payloads: &[Bytes],
-        refused: &[Refusal],
+        refused: Vec<Refusal>,
+        relayed: bool,
+        keep: Keep,
         outcome: &mut BatchOutcome,
     ) {
-        if refused.is_empty() || outcome.accepted == 0 || outcome.unavailable.is_some() {
+        let stands = outcome.accepted == 0 && !relayed && keep != Keep::Held;
+        if refused.is_empty() || stands || outcome.unavailable.is_some() {
             return;
         }
-        match self.rejects.set_aside_beside(payloads, refused).await {
+        let keep = match keep {
+            _ if relayed => Keep::Whole,
+            Keep::Held => Keep::Held,
+            Keep::Whole | Keep::Start => Keep::Start,
+        };
+        let set_aside = self.rejects.set_aside_beside(payloads, &refused, keep);
+        match set_aside.await {
+            Ok(dropped) if relayed && dropped > 0 => {
+                let lost = format!("no dead letter queue holds {dropped} records");
+                outcome.retry_all(Error::Transport(lost));
+            }
             Ok(dropped) => {
                 outcome.first_rejection = None;
                 outcome.dropped = dropped;
+            }
+            Err(_) if keep == Keep::Held => {
+                outcome.first_rejection = None;
+                outcome.left = refused;
             }
             Err(e) => outcome.retry_all(e),
         }
@@ -1597,6 +1743,13 @@ impl PipelineState {
                 }
                 // Not delivered, so the whole request is the sender's to resend.
                 Err(_) => {
+                    let kafka = self.kafka.as_ref();
+                    if outcome.unserved.is_none()
+                        && kafka
+                            .is_some_and(|kafka| kafka.primary.topic_listed_unserved(&record.topic))
+                    {
+                        outcome.unserved = Some(record.topic.to_string());
+                    }
                     outcome
                         .unavailable
                         .get_or_insert_with(|| Error::Transport("delivery not confirmed".into()));
@@ -1621,6 +1774,27 @@ impl PipelineState {
     ) -> Result<()> {
         trace!(bytes = payload.len(), "Processing message");
 
+        if let Some((site, reached_ms)) = dispatch.relay {
+            return self
+                .process_relayed(payload, ingest, site, reached_ms, dispatch)
+                .await;
+        }
+
+        // The filter has decided, so the validator has no say and counts nothing.
+        if let Target::Filtered(reason) = target {
+            trace!(reason, "Message dead-lettered by a filter");
+            #[cfg(feature = "otlp")]
+            if self.outbound.is_some() {
+                site::add_dead_letter(&payload, reason, target, ingest, dispatch);
+                return Ok(());
+            }
+            // With no DLQ it's routed as a record, which parses it.
+            if self.dlq.is_none() {
+                depth::admit(&payload, MAX_PARSE_DEPTH, self.metrics.as_deref())?;
+            }
+            return self.send_to_dlq(&payload, reason, ingest, dispatch).await;
+        }
+
         // Validation, routing and stamping parse lazily, so depth is settled first.
         depth::admit(&payload, MAX_PARSE_DEPTH, self.metrics.as_deref())?;
 
@@ -1631,14 +1805,7 @@ impl PipelineState {
             return Err(Error::Validation(validation::NOT_JSON.into()));
         }
 
-        // The filter has decided, so the validator has no say and counts nothing.
-        if let Target::Filtered(reason) = target {
-            trace!(reason, "Message dead-lettered by a filter");
-            return self.send_to_dlq(&payload, reason, ingest, dispatch).await;
-        }
-
-        // Validate (read guard dropped before any .await)
-        let validation = self.validator.read().validate(&payload);
+        let validation = dispatch.routes.validator.validate(&payload);
 
         // Before the DLQ and both targets, so no copy the receiver forwards keeps it.
         let forwarded = matches!(
@@ -1678,13 +1845,28 @@ impl PipelineState {
             ValidationResult::Dlq(reason) => {
                 debug!(reason = %reason, bytes = payload.len(), "Message validation failed, routing to DLQ");
                 self.count_validation_failure(ValidationFailureReason::MissingField);
+                #[cfg(feature = "otlp")]
+                if self.outbound.is_some() {
+                    site::add_dead_letter(&payload, &reason, target, ingest, dispatch);
+                    return Ok(());
+                }
                 return self.send_to_dlq(&payload, &reason, ingest, dispatch).await;
             }
             ValidationResult::Reject(reason) => {
                 debug!(reason = %reason, bytes = payload.len(), "Message rejected by validator");
                 self.count_validation_failure(ValidationFailureReason::MissingField);
+                #[cfg(feature = "otlp")]
+                dispatch.site.decline(dispatch.record);
                 return Err(Error::Validation(reason));
             }
+        }
+
+        #[cfg(feature = "otlp")]
+        if self.outbound.is_some() {
+            if let Some(stamped) = site::add_record(payload, target, ingest, dispatch)? {
+                self.tap(stamped).await;
+            }
+            return Ok(());
         }
 
         match target {
@@ -1807,6 +1989,7 @@ impl PipelineState {
         }
         // One topic the cluster does not serve refuses only its own records.
         if kafka.primary.topic_unserved(topic) {
+            dispatch.unserved = Some(topic.to_owned());
             return Err(topic_not_served(topic));
         }
         let piece = ticket.piece();
@@ -1905,6 +2088,20 @@ impl PipelineState {
         })
     }
 
+    /// Send what the records of `dispatch` left to go together: on a site all of
+    /// it, to its queue, else each gRPC destination's records.
+    ///
+    /// # Errors
+    ///
+    /// The queue's failure, or as [`send_grpc`](Self::send_grpc).
+    async fn send_collected(&self, dispatch: &mut Dispatch<'_>) -> Result<()> {
+        #[cfg(feature = "otlp")]
+        if let Some(ref outbound) = self.outbound {
+            return self.store(outbound, dispatch).await;
+        }
+        self.send_grpc(dispatch).await
+    }
+
     /// Send each gRPC destination's records from `dispatch` in one batch.
     ///
     /// # Errors
@@ -1959,8 +2156,20 @@ impl PipelineState {
         }
     }
 
-    /// Dead-letter bytes a listener could make no record of and can't refuse.
-    pub(crate) async fn set_aside(&self, payload: Vec<u8>, reason: &str) -> Disposal {
+    /// Dead-letter bytes of `ingest` that a listener could make no record of and
+    /// can't refuse.
+    pub(crate) async fn set_aside(
+        &self,
+        payload: Vec<u8>,
+        reason: &str,
+        ingest: &Ingest,
+    ) -> Disposal {
+        #[cfg(feature = "otlp")]
+        if let Some(ref outbound) = self.outbound {
+            return self.store_aside(outbound, payload, reason, ingest).await;
+        }
+        #[cfg(not(feature = "otlp"))]
+        let _ = ingest;
         self.rejects.set_aside(payload, reason).await
     }
 
@@ -1978,11 +2187,8 @@ impl PipelineState {
         dispatch: &mut Dispatch<'_>,
     ) -> Result<()> {
         if let Some(ref dlq) = self.dlq {
-            // A dead letter skips the clamp, so it keeps no `_org_id` the sender
-            // wrote. One that does not parse names no org, and is kept as sent.
-            let payload =
-                routing::strip_org_id(payload.clone()).unwrap_or_else(|_| payload.clone());
-            let entry = DlqEntry::new("receiver", reason, payload.to_vec());
+            // A dead letter skips the clamp, so it names no org the sender wrote.
+            let entry = rejects::sent_entry(payload, reason);
             let Some(ticket) = dispatch.ticket else {
                 let (entry, unwritable) = rejects::as_written(dlq, entry, dispatch.keep);
                 if let Some(unwritable) = unwritable {
@@ -2003,6 +2209,9 @@ impl PipelineState {
                     piece.report(DeliveryStatus::Rejected);
                     Ok(())
                 }
+                DeadLetter::Unwritable if dispatch.keep == Keep::Held => Err(Error::Transport(
+                    "no dead letter queue can hold the record".into(),
+                )),
                 // No DLQ backend can hold it, so the sender hears the record is at fault.
                 DeadLetter::Unwritable => {
                     piece.report(DeliveryStatus::Dropped);
@@ -2033,9 +2242,23 @@ impl PipelineState {
         }
     }
 
-    /// Whether there is a dead letter queue.
+    /// Whether a bad record has somewhere to go: a dead letter queue, or a site's
+    /// own queue.
     pub(crate) fn has_dlq(&self) -> bool {
-        self.dlq.is_some()
+        self.is_site() || self.dlq.is_some()
+    }
+
+    /// Whether every record goes to a site's queue.
+    #[cfg_attr(
+        not(feature = "otlp"),
+        expect(clippy::unused_self, reason = "a site sends over OTLP")
+    )]
+    fn is_site(&self) -> bool {
+        #[cfg(feature = "otlp")]
+        let is_site = self.outbound.is_some();
+        #[cfg(not(feature = "otlp"))]
+        let is_site = false;
+        is_site
     }
 
     /// Get memory guard for external access.
@@ -2113,9 +2336,12 @@ impl PipelineState {
     ///
     /// # Errors
     ///
-    /// [`Error::Config`] when the router does not build. The routes and the
-    /// published config both stay on the last good version. A destination
-    /// whose sender fails to build is reported and skipped, not returned.
+    /// [`Error::Config`] when the router does not build, when the `relay`
+    /// section changed, or when the config has a relay credential and this
+    /// receiver started with delivery settings a relay can't use. The routes
+    /// and the published config both stay on the last good version. A
+    /// destination whose sender fails to build is reported and skipped, not
+    /// returned.
     pub fn reload_config(
         &self,
         new_config: Config,
@@ -2123,6 +2349,16 @@ impl PipelineState {
         Box::pin(async move {
             // Held to the end, so what's published is one config's.
             let _one_at_a_time = self.reloading.lock().await;
+            relay::sending::check_reload(&self.config(), &new_config).map_err(Error::Config)?;
+            self.started_with
+                .check_reload(&new_config)
+                .and_then(|()| self.started_with.check_file(&new_config))
+                .map_err(Error::Config)?;
+            if self.kafka_at_start.0.enabled {
+                let mut running = new_config.clone();
+                (running.kafka_in, running.kafka) = self.kafka_at_start.clone();
+                running.check_kafka_in(self.request_cap())?;
+            }
             let windows = new_config.wec.enabled;
             // Off before the new routes are live, and on after.
             if !windows {
@@ -2191,11 +2427,19 @@ impl PipelineState {
         let (destinations, moves) = self.rebuild_destinations(new_config, &resolved).await;
         let next = Arc::new(Routes {
             router,
+            validator: Arc::new(Validator::new(new_config.validation.clone())),
             destinations,
         });
 
-        let replaced = self.routes.swap(Arc::clone(&next));
-        *self.validator.write() = Validator::new(new_config.validation.clone());
+        let replaced = {
+            let current = self.config();
+            let (before, after) = (&current.ingest_bindings, &new_config.ingest_bindings);
+            relay::metrics::expect_contact(Some(before), after);
+            let replaced = self.routes.swap(Arc::clone(&next));
+            self.publish_reach();
+            relay::metrics::forget(before, after);
+            replaced
+        };
 
         let retired: Vec<(Arc<str>, Arc<Destination>)> = replaced
             .destinations
@@ -2348,8 +2592,10 @@ impl PipelineState {
         destinations.insert(name, destination);
         self.routes.store(Arc::new(Routes {
             router: Arc::clone(&current.router),
+            validator: Arc::clone(&current.validator),
             destinations,
         }));
+        self.publish_reach();
     }
 
     /// Hand back, in the background, what a destination a reload replaced
@@ -2659,7 +2905,8 @@ fn dlq_backends(
 /// The most the DLQ's Kafka producer queues where its file can hold it.
 const DLQ_QUEUE: u64 = 64 * 1024 * 1024;
 
-/// Start the DLQ the config asks for, or `None` when it is disabled.
+/// Start the DLQ the config asks for, or `None` when it is disabled or the
+/// receiver is a site, whose dead letters go to its queue.
 ///
 /// A backend that fails to start beside another is left out, counted by scalo
 /// in `dlq_backend_start_failures_total{backend}`.
@@ -2669,6 +2916,9 @@ const DLQ_QUEUE: u64 = 64 * 1024 * 1024;
 /// [`Error::Config`] when the Kafka config is refused, before any client is
 /// built, or when files are the only backend and the file can't be opened.
 fn spawn_dlq(config: &Config) -> Result<Option<Arc<Dlq>>> {
+    if config.relay_path().is_some() {
+        return Ok(None);
+    }
     if !config.routing.dlq.enabled {
         debug!("DLQ disabled by config");
         return Ok(None);
@@ -2928,7 +3178,8 @@ impl Orchestrator {
         });
     }
 
-    /// Flush every sink once the listeners have stopped, then close the DLQ.
+    /// Flush every sink once the listeners have stopped, then close the DLQ and
+    /// a site's queue.
     pub async fn shutdown(&self) -> Result<()> {
         info!("Pipeline orchestrator shutting down");
 
@@ -2961,6 +3212,14 @@ impl Orchestrator {
             && let Err(e) = dlq.shutdown().await
         {
             error!(error = %e, "Failed to close the DLQ");
+        }
+
+        #[cfg(feature = "otlp")]
+        if let Some(ref outbound) = self.state.outbound {
+            let deadline = tokio::time::Instant::now() + FLUSH_DEADLINE;
+            if let Err(e) = outbound.close(deadline).await {
+                error!(error = %e, "Failed to close the relay queue");
+            }
         }
 
         info!("Pipeline orchestrator stopped");
@@ -3791,10 +4050,10 @@ mod tests {
         assert_eq!(records, vec![serde_json::json!({"a": 1}); 2], "{written}");
     }
 
-    /// A dead letter whose `_org_id` cannot be removed still reaches the DLQ,
-    /// as sent: it does not parse, so no org it names can be read from it.
+    /// A line that can't be stripped still reaches the DLQ, and its dead letter
+    /// carries no sender org.
     #[tokio::test]
-    async fn under_allow_a_dead_letter_that_cannot_be_stripped_is_kept_as_sent() {
+    async fn under_allow_a_dead_letter_that_cannot_be_stripped_names_no_org() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = test_config();
         file_dlq(&mut config, dir.path());
@@ -3816,7 +4075,9 @@ mod tests {
         let written =
             std::fs::read_to_string(dir.path().join("receiver").join("dlq.ndjson")).unwrap();
         let entry: DlqEntry = serde_json::from_str(written.lines().next().unwrap()).unwrap();
-        assert_eq!(entry.payload, unparsable.to_vec());
+        assert_eq!(entry.payload, unparsable[..unparsable.len() - 1]);
+        let entry: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(entry.get("_org_id"), None, "{written}");
     }
 
     /// Held, a dead letter the DLQ refuses answers retryable: the record is in
@@ -3987,6 +4248,80 @@ mod tests {
         assert!(message.contains("not-a-directory"), "{message}");
     }
 
+    /// A relay needs the dead-letter file beside Kafka at a start and at a
+    /// reload, and a DLQ that started without the file never gets it.
+    #[tokio::test]
+    async fn a_relay_needs_a_dead_letter_file_that_opens() {
+        type Block = fn(&Path);
+        let blocks: [(&str, Block); 2] = [
+            ("a file in place of the folder", |path| {
+                std::fs::write(path, b"").unwrap();
+            }),
+            ("a folder in place of the file", |path| {
+                std::fs::create_dir_all(path.join("receiver/dlq.ndjson")).unwrap();
+            }),
+        ];
+        let start = |config: &Config| {
+            let config = SharedConfig::new(config.clone());
+            PipelineState::new(config, CancellationToken::new())
+        };
+        for ((case, block), from_start) in blocks
+            .into_iter()
+            .flat_map(|block| [(block, true), (block, false)])
+        {
+            let case = format!("{case}, from the start {from_start}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dead");
+            let mut config = test_config();
+            unroutable_bus(&mut config);
+            config.server.auth.mode = crate::config::AuthMode::Bearer;
+            config.server.auth.bearer.tokens = vec!["site-a:token-a".into()];
+            config.server.acknowledgements.enabled = true;
+            config.routing.dlq = crate::config::DlqConfig {
+                enabled: true,
+                file_path: path.display().to_string(),
+                file_durable: Some(true),
+                ..crate::config::DlqConfig::default()
+            };
+            let mut with_relay = config.clone();
+            let credentials = &mut with_relay.ingest_bindings.credentials;
+            credentials.insert("site-a".to_string(), site_a());
+
+            if from_start {
+                block(&path);
+            }
+            let running = test_state_with(config).await;
+            if !from_start {
+                running.reload_config(with_relay.clone()).await.unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let made = std::fs::metadata(path.join("receiver/dlq.ndjson")).unwrap();
+                    assert_eq!(made.permissions().mode() & 0o777, 0o600);
+                }
+                std::fs::remove_dir_all(&path).unwrap();
+                block(&path);
+            }
+            let reloaded = running.reload_config(with_relay.clone()).await;
+            let started = start(&with_relay).await.map(drop);
+            for (when, done) in [("reload", reloaded), ("start", started)] {
+                let refused = done.expect_err(&format!("{case}, {when}")).to_string();
+                assert!(refused.contains("dlq.ndjson"), "{case}, {when}: {refused}");
+            }
+
+            if from_start {
+                std::fs::remove_dir_all(&path)
+                    .or_else(|_| std::fs::remove_file(&path))
+                    .unwrap();
+                std::fs::create_dir_all(path.join("receiver")).unwrap();
+                let reloaded = running.reload_config(with_relay.clone()).await;
+                let refused = reloaded.expect_err(&case).to_string();
+                assert!(refused.contains("takes a restart"), "{case}: {refused}");
+                start(&with_relay).await.map(drop).expect(&case);
+            }
+        }
+    }
+
     /// An archived source's records also reach the archiver, whose direct
     /// listener answers on receipt, so every listener confirms only as far as
     /// that leg does. The other legs confirming does not lift it.
@@ -3996,7 +4331,7 @@ mod tests {
         grpc_destinations(&mut config, &["loader_leg", "archiver"]);
         let state = test_state_with(config.clone()).await;
         assert_eq!(
-            state.sink_confirmation,
+            state.reach.lock().sink(),
             SinkConfirmation::Remote,
             "every leg confirms"
         );
@@ -4010,7 +4345,7 @@ mod tests {
             grpc.confirms_delivery = false;
         }
         let state = test_state_with(config).await;
-        assert_eq!(state.sink_confirmation, SinkConfirmation::None);
+        assert_eq!(state.reach.lock().sink(), SinkConfirmation::None);
     }
 
     /// Held, a record too large for the topic and for a Kafka-only DLQ is
@@ -4616,6 +4951,63 @@ mod tests {
         assert_eq!(state.config().routing.default_source, "reloaded");
     }
 
+    /// A reload can't start, stop or move a site's queue, and one that tries
+    /// changes nothing else either.
+    #[cfg(feature = "otlp")]
+    #[tokio::test]
+    async fn a_reload_that_changes_the_relay_is_refused_whole() {
+        let site = |path: &str| {
+            Some(crate::config::RelayConfig {
+                path: path.into(),
+                ..Default::default()
+            })
+        };
+        for (case, running, next, applies) in [
+            ("added", None, site("/data/a"), false),
+            ("changed", site("/data/a"), site("/data/b"), false),
+            ("removed", site("/data/a"), None, false),
+            ("unchanged", site("/data/a"), site("/data/a"), true),
+        ] {
+            let state = test_state().await;
+            let mut config = test_config();
+            config.relay = running;
+            state.shared_config().update(config.clone());
+
+            config.relay = next;
+            config.routing.default_source = "reloaded".to_string();
+            let reloaded = state.reload_config(config).await;
+            let source = state.config().routing.default_source.clone();
+            assert_eq!(source == "reloaded", applies, "{case}: {source}");
+            match reloaded {
+                Ok(()) => assert!(applies, "{case} applied"),
+                Err(e) => {
+                    assert!(!applies, "{case}: {e}");
+                    assert!(e.to_string().contains("relay has changed"), "{case}: {e}");
+                }
+            }
+        }
+    }
+
+    /// A site's dead letters go to its queue, so it makes no DLQ folder.
+    #[cfg(feature = "otlp")]
+    #[tokio::test]
+    async fn a_site_starts_no_dead_letter_queue() {
+        for is_site in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dlq = dir.path().join("dlq");
+            let mut config = test_config();
+            config.routing.dlq.file_path = dlq.display().to_string();
+            config.relay = is_site.then(|| crate::config::RelayConfig {
+                path: dir.path().join("relay"),
+                ..Default::default()
+            });
+            // Only the folder matters, whether or not the queue opened.
+            let _started =
+                PipelineState::new(SharedConfig::new(config), CancellationToken::new()).await;
+            assert_eq!(dlq.exists(), !is_site, "with relay: {is_site}");
+        }
+    }
+
     #[tokio::test]
     async fn test_reload_config_toggles_enrichment() {
         let state = test_state().await;
@@ -5056,7 +5448,7 @@ mod tests {
 
     /// Whether `/readyz` on the metrics port would answer 200: the app's check
     /// and every component the health registry holds.
-    fn readyz(state: &PipelineState) -> bool {
+    pub(super) fn readyz(state: &PipelineState) -> bool {
         state.takes_records() && scalo::health::HealthRegistry::is_ready()
     }
 
@@ -5311,6 +5703,45 @@ mod tests {
         assert_eq!(alpha.records(), 2);
     }
 
+    /// A batch sent in three calls whose last one the destination has no room
+    /// for is answered once, and each record is delivered and counted once.
+    #[tokio::test]
+    async fn a_batch_whose_third_call_is_refused_once_is_counted_once() {
+        for code in [tonic::Code::ResourceExhausted, tonic::Code::Unavailable] {
+            let alpha = crate::sink::grpc::test_destination::TestDestination::start();
+            let mut config = test_config();
+            grpc_destinations(&mut config, &["alpha"]);
+            if let Some(grpc) = config
+                .destinations
+                .named
+                .get_mut("alpha")
+                .and_then(|spec| spec.grpc.as_mut())
+            {
+                grpc.endpoint = alpha.endpoint().to_string();
+            }
+            config.routing.dlq.enabled = false;
+            let state = test_state_with(config).await;
+            alpha.busy_at(3, code);
+
+            // Two of these are over one call's limit, so each goes in its own.
+            let limit =
+                scalo::transport::grpc::GrpcConfig::client(alpha.endpoint()).max_message_size;
+            let text = "x".repeat(limit * 9 / 16);
+            let payloads: Vec<Bytes> = (0..3)
+                .map(|id| Bytes::from(format!(r#"{{"id":{id},"text":"{text}"}}"#)))
+                .collect();
+
+            let outcome = state
+                .process_batch_acked(&payloads, &holding(&state), None, &http())
+                .await;
+
+            assert_eq!(outcome.accepted, 3, "{code:?}: {outcome:?}");
+            assert!(outcome.unavailable.is_none(), "{code:?}: {outcome:?}");
+            assert_eq!(alpha.batches(), 4, "{code:?}: only the third call again");
+            assert_eq!(alpha.records(), 3, "{code:?}: each record once");
+        }
+    }
+
     /// Held, a dead letter no DLQ backend can hold is a retryable failure, and
     /// the sender resends the whole batch.
     #[tokio::test]
@@ -5508,6 +5939,7 @@ mod tests {
             crate::config::OrgBinding {
                 orgs: vec!["acme".to_string(), "beta".to_string()],
                 default_org: None,
+                relay: None,
             },
         );
         config.rules.rules = vec![
@@ -5523,6 +5955,77 @@ mod tests {
 
     fn acme_ingest() -> Ingest {
         Ingest::sent(Principal::Credential("acme-ingest".into()))
+    }
+
+    /// A relay's binding that writes `web` of `acme`.
+    fn site_a() -> crate::config::OrgBinding {
+        crate::config::OrgBinding {
+            relay: Some(relay::config::RelayBinding {
+                writes: vec![relay::config::RelayWrites {
+                    org: "acme".to_string(),
+                    sources: vec!["web".to_string()],
+                }],
+                forwards: Vec::new(),
+            }),
+            ..crate::config::OrgBinding::default()
+        }
+    }
+
+    /// A relay's block is refused where the DLQ can't hold all of a record that
+    /// isn't sent on, or where a destination doesn't confirm. A stored letter
+    /// says what was wrong.
+    #[tokio::test]
+    async fn a_relayed_block_is_refused_where_a_record_would_not_be_kept_whole() {
+        const FILE: u64 = 4 << 20;
+        let off_list =
+            Some("site site-a: relayed record's _org_id and _source are not on its site's list");
+        let no_org_id = Some("site site-a: missing required field: org_id");
+        // (the record's org, its bytes, whether the destination confirms, the stored letter's reason)
+        for (org, bytes, confirms, reason) in [
+            ("beta", 1, true, off_list),
+            ("acme", 1, true, no_org_id),
+            ("beta", FILE, true, None),
+            ("beta", 1, false, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = test_config();
+            grpc_destinations(&mut config, &["loader_leg"]);
+            let leg = config.destinations.named.get_mut("loader_leg").unwrap();
+            leg.grpc.as_mut().unwrap().confirms_delivery = confirms;
+            file_dlq(&mut config, dir.path());
+            config.routing.dlq.file_max_bytes = FILE;
+            let credentials = &mut config.ingest_bindings.credentials;
+            credentials.insert("site-a".to_string(), site_a());
+            let state = test_state_with(config).await;
+            let pad = "x".repeat(usize::try_from(bytes).unwrap());
+            let record = serde_json::json!({"_org_id": org, "_source": "web", "pad": pad});
+            let block = [Bytes::from(record.to_string())];
+
+            let ingest = Ingest::relayed(Principal::Credential("site-a".into()), 1);
+            let outcome = state
+                .process_batch_acked(&block, &holding(&state), None, &ingest)
+                .await;
+
+            assert_eq!(
+                outcome.unavailable.is_none(),
+                reason.is_some(),
+                "{org}, {bytes}, confirms {confirms}: {outcome:?}"
+            );
+            let file = dir.path().join("receiver").join("dlq.ndjson");
+            let written = std::fs::read_to_string(&file).unwrap_or_default();
+            let entry = written.lines().next();
+            let entry: Option<serde_json::Value> =
+                entry.map(|line| serde_json::from_str(line).unwrap());
+            let said = entry.as_ref().and_then(|entry| entry["reason"].as_str());
+            assert_eq!(said, reason, "{org}, {bytes}, confirms {confirms}");
+
+            let letter = Bytes::from_static(br#"{"_dead_letter":"invalid","_raw":"x"}"#);
+            let answer = state.process(letter, &ingest).await;
+            assert_eq!(answer.is_ok(), confirms, "a letter alone: {answer:?}");
+            let after = std::fs::read_to_string(&file).unwrap_or_default();
+            let is_written = after.len() > written.len();
+            assert_eq!(is_written, confirms, "a letter alone");
+        }
     }
 
     /// A batch offered again goes where its first offer went, or nowhere.

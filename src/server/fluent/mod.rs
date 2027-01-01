@@ -178,11 +178,16 @@ impl<'a> Unread<'a> {
         metrics: &Metrics,
         shutdown: &CancellationToken,
         patience: Option<Duration>,
+        ingest: &Ingest,
     ) -> std::result::Result<(), DropReason> {
         let started = Instant::now();
+        let ingest = &pipeline.pin(ingest.clone());
         let mut failures = 0_u32;
         loop {
-            match pipeline.set_aside(self.bytes.to_vec(), &self.why).await {
+            match pipeline
+                .set_aside(self.bytes.to_vec(), &self.why, ingest)
+                .await
+            {
                 Disposal::Refused => metrics.record_backpressure(),
                 settled => {
                     metrics.add_parse_failures(TRANSPORT, self.records);
@@ -326,6 +331,8 @@ async fn settle_chunk(
     payloads: Vec<Bytes>,
     unread: Option<Unread<'_>>,
 ) -> std::result::Result<(), DropReason> {
+    // One chunk's records and its bad entries go to one org across a reload.
+    let ingest = &pipeline.pin(ingest.clone());
     let aside = unread.map(|unread| (reserved.split(convert::aside(&unread.bytes)), unread));
     let outcome = pipeline
         .process_reserved(reserved, payloads, acks, None, ingest)
@@ -338,7 +345,7 @@ async fn settle_chunk(
     }
     if let Some((_held, unread)) = aside {
         unread
-            .set_aside(pipeline, metrics, shutdown, Some(patience))
+            .set_aside(pipeline, metrics, shutdown, Some(patience), ingest)
             .await?;
     }
     // The ack covers a record refused for good too: Forward has no refusal,
@@ -487,7 +494,7 @@ async fn handle_tcp_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     let with_records = unread.take_if(|_| chunk_id.is_some() && records.is_ok());
                     if let Some(unread) = unread {
                         let patience = chunk_id.is_some().then_some(Duration::ZERO);
-                        if let Err(reason) = unread.set_aside(&pipeline, &metrics, &shutdown, patience).await {
+                        if let Err(reason) = unread.set_aside(&pipeline, &metrics, &shutdown, patience, &ingest).await {
                             debug!(peer = %peer_addr, reason = reason.label(), "Fluent Forward connection closing (the dead-letter queue didn't take a message)");
                             metrics.inc_requests_error("fluent");
                             count_unread(&pending[done..], reason, &metrics);
@@ -710,6 +717,61 @@ mod tests {
 
     use super::*;
     use crate::pipeline::reserve::tests::pipeline;
+    #[cfg(feature = "otlp")]
+    use crate::relay::testing;
+
+    /// A reload while a chunk's records are being stored moves neither them nor
+    /// its bad entries to the org the listener has next.
+    #[cfg(feature = "otlp")]
+    #[tokio::test]
+    async fn a_chunk_goes_to_one_org_across_a_reload() {
+        let dir = testing::folder();
+        let mut config = testing::config(dir.path());
+        config.routing.default_org_id = "acme".to_string();
+        let state = PipelineState::with_governor(
+            scalo::config::shared::SharedConfig::new(config.clone()),
+            CancellationToken::new(),
+            None,
+            None,
+        );
+        let state = Arc::new(Box::pin(state).await.unwrap());
+        let reserve = ReserveLayer::new(Arc::clone(&state), Arc::default(), TRANSPORT, 1 << 20);
+        let ((), reserved) = reserve.run(|| ());
+        let (metrics, shutdown, acks) = (
+            Metrics::default(),
+            CancellationToken::new(),
+            Acks::at_enqueue(),
+        );
+        let ingest =
+            Ingest::built(Principal::Listener(TRANSPORT), convert::SOURCE).without_refusals();
+        let unread = Unread {
+            bytes: b"bad entry".into(),
+            why: "not a record".to_string(),
+            records: 1,
+        };
+        let payloads = vec![Bytes::from_static(br#"{"n":1}"#)];
+        let mut settled = std::pin::pin!(settle_chunk(
+            &state,
+            &metrics,
+            &shutdown,
+            Duration::ZERO,
+            &acks,
+            &ingest,
+            reserved,
+            payloads,
+            Some(unread),
+        ));
+        let first = poll_fn(|cx| Poll::Ready(settled.as_mut().poll(cx).is_pending()));
+        assert!(first.await, "stored before the reload");
+
+        config.routing.default_org_id = "beta".to_string();
+        state.rebuild_components(&config).await.unwrap();
+        settled.await.unwrap();
+
+        let stored = testing::stored(dir.path()).await.concat();
+        let orgs: Vec<_> = stored.iter().map(|record| &record["_org_id"]).collect();
+        assert_eq!(orgs, ["acme", "acme"], "{stored:?}");
+    }
 
     #[test]
     fn test_default_config() {

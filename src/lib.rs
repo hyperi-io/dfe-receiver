@@ -62,6 +62,7 @@ pub mod error;
 pub mod metrics;
 mod outage;
 pub mod pipeline;
+pub mod relay;
 pub mod routing;
 pub mod secrets;
 pub mod server;

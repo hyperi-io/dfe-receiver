@@ -16,11 +16,16 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use tokio::time::Instant;
+
+use common::peers::free_port;
+
+#[path = "common/mod.rs"]
+#[allow(dead_code)]
+mod common;
 
 /// Kills the receiver on the way out so a failed assertion cannot leave it
 /// holding its ports.
@@ -33,45 +38,23 @@ impl Drop for ServerProcess {
     }
 }
 
-/// How many times the receiver is started when another process takes its metrics port first.
-const START_ATTEMPTS: u32 = 3;
-
-/// Take a port from the OS, then release it for the receiver's metrics server.
-///
-/// scalo's service runtime binds `--metrics-addr` itself and reports no bound
-/// address, so this listener cannot be given port 0 and read back. Another
-/// process can take the port before the receiver binds it, so a start that
-/// fails with `Address already in use` is tried again on a fresh port.
-fn free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 /// The orchestrator must be running while the listeners serve, not only once
 /// they stop.
 ///
-/// `receiver_events_per_second` is set only by the orchestrator's
-/// once-per-second metrics feed (`PipelineState::update_metrics`), so finding
-/// it on `/metrics` while the process is still serving is the proof that the
-/// feed is live. On the unfixed ordering the endpoint answers and the gauge
-/// never appears.
+/// `receiver_events_per_second` reads above 0 only once the orchestrator's
+/// once-per-second feed (`PipelineState::update_metrics`) has copied a request
+/// rate into it, as startup registers it at 0.
 #[tokio::test]
 async fn orchestrator_runs_while_the_listeners_serve() {
-    let mut attempt = 1;
-    loop {
-        match run_receiver_and_read_metrics().await {
-            Ok(()) => return,
-            Err(e) if attempt < START_ATTEMPTS && e.contains("Address already in use") => {
-                attempt += 1;
-            }
-            Err(e) => panic!("{e}"),
-        }
-    }
+    run_receiver_and_read_metrics()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
 }
 
-/// Start the binary on a fresh metrics port and wait for the orchestrator's
-/// gauge on `/metrics`.
+/// Start the binary, post to it, and wait for the orchestrator's gauge on
+/// `/metrics` to read above 0.
 async fn run_receiver_and_read_metrics() -> Result<(), String> {
+    let ingest_port = free_port();
     let metrics_port = free_port();
 
     let dir = tempfile::tempdir().unwrap();
@@ -84,7 +67,7 @@ async fn run_receiver_and_read_metrics() -> Result<(), String> {
         // The broker is never reached: rdkafka resolves it in the background, so
         // the process serves without one and this test needs no container.
         r#"server:
-  bind_address: "127.0.0.1:0"
+  bind_address: "127.0.0.1:{ingest_port}"
 metrics:
   enabled: true
   address: "127.0.0.1:{metrics_port}"
@@ -105,6 +88,7 @@ dlq:
         .arg("--metrics-addr")
         .arg(format!("127.0.0.1:{metrics_port}"))
         .arg("run")
+        .envs([common::pod_memory()])
         .stdout(Stdio::null())
         .stderr(log)
         .spawn()
@@ -112,6 +96,11 @@ dlq:
     let mut guard = ServerProcess(child);
 
     let url = format!("http://127.0.0.1:{metrics_port}/metrics");
+    let ingest = format!("http://127.0.0.1:{ingest_port}/ingest");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut body = String::new();
 
@@ -121,9 +110,22 @@ dlq:
             return Err(format!("receiver exited early with {status}:\n{log}"));
         }
 
-        if let Ok(response) = reqwest::get(&url).await {
+        // The rate is sampled every 100th request and takes two samples. An
+        // empty body is counted and sends nothing to the broker.
+        for _ in 0..100 {
+            if client.post(&ingest).send().await.is_err() {
+                break;
+            }
+        }
+
+        if let Ok(response) = client.get(&url).send().await {
             body = response.text().await.unwrap_or_default();
-            if body.contains("receiver_events_per_second") {
+            let is_fed = body
+                .lines()
+                .filter(|line| line.starts_with("receiver_events_per_second"))
+                .filter_map(|line| line.rsplit(' ').next()?.parse::<f64>().ok())
+                .any(|rate| rate > 0.0);
+            if is_fed {
                 return Ok(());
             }
         }
@@ -133,8 +135,8 @@ dlq:
 
     let log = std::fs::read_to_string(&log_path).unwrap_or_default();
     Err(format!(
-        "receiver_events_per_second absent from /metrics after 30s while the \
-         listeners were serving, so the orchestrator never started.\n\
+        "receiver_events_per_second not above 0 after 30s of requests while the \
+         listeners were serving, so the orchestrator never fed it.\n\
          --- /metrics ---\n{body}\n--- stderr ---\n{log}"
     ))
 }

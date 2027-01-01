@@ -439,6 +439,12 @@ async fn webhook_handler(
             return unauthenticated(&state.metrics, caller, failure);
         }
     };
+    let sender = Principal::Credential(Arc::clone(&caller.name));
+    let is_relay = state.pipeline.is_relay(&sender);
+    if is_relay && signed.is_none() {
+        state.metrics.inc_requests_total(TRANSPORT);
+        return unauthenticated(&state.metrics, caller, AuthFailure::InvalidHeader);
+    }
     // Read before the body adds to the pressure it's asked about.
     let ready = state.pipeline.is_ready();
     if signed.is_none() && !ready {
@@ -458,6 +464,10 @@ async fn webhook_handler(
     if let Some(signed) = signed {
         if let Err(failure) = signed.verify(&body) {
             return unauthenticated(&state.metrics, caller, failure);
+        }
+        // After the signature, so a relay is answered as any wrong secret is.
+        if is_relay {
+            return unauthenticated(&state.metrics, caller, AuthFailure::InvalidSignature);
         }
         if !ready {
             return overloaded(&state.metrics, caller);
@@ -531,7 +541,7 @@ async fn webhook_handler(
     };
 
     // The caller is the credential: its name binds its records to their orgs.
-    let ingest = Ingest::sent(Principal::Credential(Arc::clone(&caller.name))).with_one_answer();
+    let ingest = Ingest::sent(sender).with_one_answer();
     let start = std::time::Instant::now();
     let outcome = state
         .pipeline

@@ -1,6 +1,6 @@
 // Project:   dfe-receiver
 // File:      src/server/grpc/mod.rs
-// Purpose:   gRPC server using tonic (Vector-compatible protocol)
+// Purpose:   gRPC server using tonic (Vector's protocol and scalo's own)
 // Language:  Rust
 //
 // License:   BUSL-1.1
@@ -14,9 +14,13 @@
 //!
 //! Events arrive as protobuf `EventWrapper` messages and are converted
 //! to JSON bytes for the processing pipeline.
+//!
+//! The same port takes scalo's own protocol, in `native`. A call's path says
+//! which it is.
 
 mod budget;
 pub mod convert;
+mod native;
 
 use std::io;
 use std::net::SocketAddr;
@@ -34,7 +38,8 @@ use tokio_rustls::server::TlsStream;
 use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
-use tonic::service::interceptor::InterceptedService;
+use tonic::service::Routes;
+use tonic::service::interceptor::{InterceptedService, InterceptorLayer};
 use tonic::transport::server::{Connected, TcpConnectInfo, TcpIncoming};
 use tonic::{Code, Request, Response, Status};
 use tracing::{debug, info, trace};
@@ -43,6 +48,7 @@ use crate::config::{AuthMode, Config};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::pipeline::{Acks, BatchOutcome, PipelineState};
+use crate::relay::gate::Gate;
 use crate::server::auth::{AuthState, grpc_auth_interceptor, principal_or_listener};
 use crate::server::charged::{ReserveLayer, take_here};
 use crate::server::drain::{Cut, Cutter, drain_or_cut};
@@ -167,7 +173,7 @@ impl Vector for VectorService {
         &self,
         _request: Request<HealthCheckRequest>,
     ) -> std::result::Result<Response<HealthCheckResponse>, Status> {
-        let status = if self.pipeline.is_ready() {
+        let status = if self.pipeline.is_healthy() {
             pb::vector::ServingStatus::Serving
         } else {
             pb::vector::ServingStatus::NotServing
@@ -534,24 +540,21 @@ impl ProtocolHandler for GrpcVectorHandler {
         // `auth_state: None` as "register the service with no interceptor", so
         // degrading would serve a wide-open gRPC port and report a successful
         // start.
-        let handshake = Handshake::of(&self.config.grpc.tls);
+        // A service registered with no interceptor takes no reload: turning auth on
+        // or off on this port is a restart.
         let auth_state = if self.config.grpc.auth.mode != AuthMode::None {
-            Some(create_auth_state(&self.config.grpc.auth, handshake).await?)
-        } else {
-            None
-        };
-        // A service registered with no interceptor takes no reload: turning
-        // auth on or off on this port is a restart.
-        if let Some(auth_state) = &auth_state {
-            crate::server::http::spawn_auth_reload_watcher(
+            let created = create_auth_state(
                 self.pipeline.shared_config(),
-                auth_state.clone(),
+                &self.config.grpc.auth,
                 |config| &config.grpc.auth,
-                handshake,
+                Handshake::of(&self.config.grpc.tls),
                 TRANSPORT,
                 shutdown.clone(),
             );
-        }
+            Some(created.await?)
+        } else {
+            None
+        };
 
         serve(
             &self.config,
@@ -608,6 +611,8 @@ async fn serve(
     let request_timeout = request_timeout + acks.max_hold();
     let limit = config.grpc.max_message_size;
     let reserve = ReserveLayer::grpc(Arc::clone(&pipeline), metrics.clone(), TRANSPORT, limit);
+    let relays = Gate::of(&pipeline);
+    let native = native::routes(Arc::clone(&pipeline), metrics.clone(), acks.clone(), limit);
     let service = VectorService::new(pipeline, metrics.clone(), acks);
 
     let tls = load_server_tls(&config.grpc.tls, &config.server.connections, grpc_options()).await?;
@@ -630,10 +635,15 @@ async fn serve(
         .max_decoding_message_size(limit);
 
     let router = if let Some(auth) = auth_state {
-        let interceptor = grpc_auth_interceptor(auth, metrics, TRANSPORT);
-        builder.add_service(InterceptedService::new(vector_server, interceptor))
+        let interceptor = grpc_auth_interceptor(auth, metrics, TRANSPORT, relays);
+        let native = native.layer(InterceptorLayer::new(interceptor.clone()));
+        builder
+            .add_routes(Routes::from(native))
+            .add_service(InterceptedService::new(vector_server, interceptor))
     } else {
-        builder.add_service(vector_server)
+        builder
+            .add_routes(Routes::from(native))
+            .add_service(vector_server)
     };
 
     // Bound here rather than inside tonic, which keeps the address it took to itself.

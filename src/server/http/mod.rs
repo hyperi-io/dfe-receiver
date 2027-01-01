@@ -13,6 +13,8 @@
 //!
 //! `docs/hardening.md` lists what it refuses, and in which order.
 
+mod header_clock;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -26,6 +28,7 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{MissedTickBehavior, timeout};
@@ -43,10 +46,12 @@ use scalo::grippo::xml::XmlConfig;
 use scalo::logger::{log_debounced, security};
 use scalo::tls::{ServerTls, ServerTlsOptions};
 
+use self::header_clock::HeaderClock;
 use crate::config::{AuthConfig, AuthMode, SharedConfig, autoparse};
 use crate::error::{Error, Result, unavailable_response};
 use crate::metrics::{ConnectionGuard, DropReason, Metrics};
 use crate::pipeline::{Acks, PipelineState};
+use crate::relay::{self, gate::Gate};
 use crate::server::auth::{
     AuthState, BearerTokenProvider, TokenAuth, principal_or_listener, token_auth_middleware,
 };
@@ -64,17 +69,14 @@ use crate::server::tls::{Handshake, handshake, load_server_tls};
 use crate::server::traits::{BoundAddr, ProtocolHandler};
 use crate::server::xml;
 use crate::tenancy::{Ingest, Principal};
-use crate::validation::depth::{MAX_BATCH_DEPTH, MAX_PARSE_DEPTH, json_depth_within};
+use crate::validation::depth::{MAX_BATCH_DEPTH, json_depth_within};
+use crate::validation::is_json;
 
 /// The transport label the `/ingest` listener counts under.
 const TRANSPORT: &str = "http";
 
 /// How often each listener's rate limiter forgets the clients whose budget has refilled.
 const RATE_LIMIT_PRUNE_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Time allowed for a client to send request headers after connecting.
-/// Defends against slowloris attacks where clients send headers very slowly.
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Most an HTTP/1 connection buffers of a request, and so the most its headers
 /// may take: nothing else bounds what a connection holds before its request.
@@ -100,9 +102,8 @@ pub(crate) const MAX_BATCH_EVENTS: usize = 100_000;
 
 /// Build a hyper HTTP connection builder with hardened timeouts.
 ///
-/// Used by both TLS and plain-text server paths to ensure consistent
-/// slowloris protection. The timer is required by hyper when
-/// `header_read_timeout` is set.
+/// Used by both TLS and plain-text server paths, on a stream in a
+/// [`HeaderClock`], which has the deadline for request headers.
 fn hardened_http_builder(
     limits: &ConnectionLimits,
 ) -> hyper_util::server::conn::auto::Builder<hyper_util::rt::TokioExecutor> {
@@ -110,7 +111,7 @@ fn hardened_http_builder(
         hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
     builder
         .http1()
-        .header_read_timeout(HEADER_READ_TIMEOUT)
+        .header_read_timeout(None)
         .max_buf_size(HTTP1_BUFFER)
         .keep_alive(true)
         .timer(hyper_util::rt::TokioTimer::new());
@@ -178,14 +179,19 @@ impl ProtocolHandler for HttpHandler {
     }
 }
 
-/// Create auth state with optional bearer token provider, for a listener whose
-/// TLS runs `handshake`.
+/// The auth state `config` describes, with an optional bearer token provider,
+/// for a listener whose TLS runs `handshake`. `running` is the provider a reload
+/// would replace.
 ///
 /// # Errors
 ///
 /// A mode with a certificate half (`mtls`, `both`) over a handshake that admits
 /// any client is refused: nothing else would check the certificate.
-pub async fn create_auth_state(config: &AuthConfig, handshake: Handshake) -> Result<AuthState> {
+async fn build_auth_state(
+    config: &AuthConfig,
+    handshake: Handshake,
+    running: Option<&BearerTokenProvider>,
+) -> Result<AuthState> {
     if config.mode.requires_client_certificate() && handshake == Handshake::AdmitsAnyClient {
         return Err(Error::Config(format!(
             "auth.mode '{}' checks a client certificate, which only the TLS handshake \
@@ -206,7 +212,7 @@ pub async fn create_auth_state(config: &AuthConfig, handshake: Handshake) -> Res
             AuthMode::Bearer | AuthMode::Both | AuthMode::Header
         )
     {
-        let provider = BearerTokenProvider::from_config(&config.bearer).await?;
+        let provider = BearerTokenProvider::reload_from_config(&config.bearer, running).await?;
         let provider = Arc::new(provider);
 
         // Start background refresh if secret source is configured
@@ -227,26 +233,36 @@ pub async fn create_auth_state(config: &AuthConfig, handshake: Handshake) -> Res
     }
 }
 
-/// Spawn a task that replaces `auth_state` whole each time a config reload
-/// changes the auth section `section` picks, until `shutdown`.
+/// Create a listener's auth state from `started`, the auth section it starts
+/// with. Until `shutdown`, a config reload that changes the section `section`
+/// picks replaces the state whole. Any other reload reads the current section's
+/// token secret again, and a failed read keeps the tokens in use.
 ///
 /// The replacement is built as at startup, secret source and refresh task
 /// included, so a revoked token, header value or secret source stops working
 /// on the reload that drops it. A replacement that does not build leaves the
 /// current one in place, and so does one needing a client certificate that
 /// the listener's running `handshake` does not require.
-pub fn spawn_auth_reload_watcher(
+///
+/// # Errors
+///
+/// `started` needs a client certificate that `handshake` does not require, or
+/// its token secret can't be read and it has no static tokens.
+pub async fn create_auth_state(
     shared_config: SharedConfig,
-    auth_state: AuthState,
+    started: &AuthConfig,
     section: fn(&crate::config::Config) -> &AuthConfig,
     handshake: Handshake,
     listener: &'static str,
     shutdown: CancellationToken,
-) {
+) -> Result<AuthState> {
+    // Taken before the secret is read, and compared with `started`, so a reload
+    // during that read is seen.
+    let mut rx = shared_config.subscribe();
+    let created = build_auth_state(started, handshake, None).await?;
+    let auth_state = created.clone();
+    let mut current_auth = started.clone();
     tokio::spawn(async move {
-        let mut rx = shared_config.subscribe();
-        let mut current_auth = section(&shared_config.get()).clone();
-
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
@@ -256,10 +272,13 @@ pub fn spawn_auth_reload_watcher(
                     }
                     let new_config = shared_config.get();
                     let new_auth = section(&new_config);
+                    let running = auth_state.current();
                     if *new_auth == current_auth {
+                        running.refresh_tokens().await;
                         continue;
                     }
-                    match create_auth_state(new_auth, handshake).await {
+                    let provider = running.bearer_provider.as_deref();
+                    match build_auth_state(new_auth, handshake, provider).await {
                         Ok(fresh) => {
                             auth_state.replace(&fresh);
                             info!(listener, "Auth configuration reloaded");
@@ -276,6 +295,7 @@ pub fn spawn_auth_reload_watcher(
                                 error = %e,
                                 "Reloaded auth configuration does not build; keeping the current one"
                             );
+                            running.refresh_tokens().await;
                         }
                     }
                 }
@@ -284,6 +304,7 @@ pub fn spawn_auth_reload_watcher(
 
         debug!(listener, "Auth reload watcher stopped");
     });
+    Ok(created)
 }
 
 /// Shared state for HTTP handlers.
@@ -323,19 +344,15 @@ async fn serve(
 ) -> Result<()> {
     let config = pipeline.config();
 
-    // Create auth state with optional bearer token provider
-    let handshake = Handshake::of(&config.server.tls);
-    let auth_state = create_auth_state(&config.server.auth, handshake).await?;
-
-    // Watch for config changes and update auth state (bearer tokens)
-    spawn_auth_reload_watcher(
+    let auth_state = create_auth_state(
         pipeline.shared_config(),
-        auth_state.clone(),
+        &config.server.auth,
         |config| &config.server.auth,
-        handshake,
+        Handshake::of(&config.server.tls),
         TRANSPORT,
         shutdown.clone(),
-    );
+    )
+    .await?;
 
     let ip_filter = IpFilter::from_config(&config.server.ip_filter);
     let request_timeout = Duration::from_millis(config.server.request_timeout_ms);
@@ -394,7 +411,7 @@ async fn serve(
             shed_under_pressure,
         ))
         .layer(middleware::from_fn_with_state(
-            TokenAuth::new(auth_state, metrics.clone(), TRANSPORT),
+            TokenAuth::new(auth_state, metrics.clone(), TRANSPORT, Gate::of(&pipeline)),
             token_auth_middleware,
         ))
         .with_state(state);
@@ -688,12 +705,15 @@ impl ConnectionLimits {
 #[derive(Default)]
 struct Activity {
     in_flight: AtomicUsize,
+    /// Requests whose headers have all arrived.
+    begun: AtomicUsize,
     last: parking_lot::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl Activity {
     fn begin(self: &Arc<Self>) -> InFlight {
         self.in_flight.fetch_add(1, Ordering::AcqRel);
+        self.begun.fetch_add(1, Ordering::AcqRel);
         InFlight(Arc::clone(self))
     }
 
@@ -715,19 +735,21 @@ impl Drop for InFlight {
     }
 }
 
-/// Serve one HTTP connection on `io` until it ends, closing it gracefully at
+/// Serve one HTTP connection on `stream` until it ends, closing it gracefully at
 /// shutdown or once it has had no request in flight for the idle timeout, and
 /// outright when the peer has not let the graceful close finish by the next check.
-pub(crate) async fn serve_connection<I>(
-    io: I,
+pub(crate) async fn serve_connection<S>(
+    stream: S,
     app: Router,
     peer_addr: SocketAddr,
     accept: &Accept,
     shutdown: &CancellationToken,
 ) where
-    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let activity = Arc::new(Activity::default());
+    let clocked = HeaderClock::new(stream, Arc::clone(&activity));
+    let io = hyper_util::rt::TokioIo::new(clocked);
     let service = connection_service(app, peer_addr, Arc::clone(&activity));
     let builder = hardened_http_builder(&accept.limits);
     // One that takes upgrades ignores `http1_only`.
@@ -921,8 +943,8 @@ fn replenish_period(requests_per_second: u64) -> Option<Duration> {
 /// `axum::serve` has no native defence.
 ///
 /// Every plaintext HTTP listener runs here rather than on `axum::serve`, so
-/// each gets the accept-loop IP filter, the connection count, the hardened
-/// header-read timeout, and the peer address each request is attributed from.
+/// each gets the accept-loop IP filter, the connection count, the request
+/// header deadline, and the peer address each request is attributed from.
 pub(crate) async fn run_plain_server(
     listener: TcpListener,
     app: Router,
@@ -960,8 +982,7 @@ pub(crate) async fn run_plain_server(
                     if !accept.first_byte(&stream, &shutdown).await {
                         return;
                     }
-                    let io = hyper_util::rt::TokioIo::new(stream);
-                    serve_connection(io, app, peer_addr, &accept, &shutdown).await;
+                    serve_connection(stream, app, peer_addr, &accept, &shutdown).await;
                 });
             }
         }
@@ -1060,8 +1081,7 @@ pub(crate) async fn run_tls_server(
                     let Some(Some(tls_stream)) = shutdown.run_until_cancelled(secured).await else {
                         return;
                     };
-                    let io = hyper_util::rt::TokioIo::new(tls_stream);
-                    serve_connection(io, app, peer_addr, &accept, &shutdown).await;
+                    serve_connection(tls_stream, app, peer_addr, &accept, &shutdown).await;
                 });
             }
         }
@@ -1116,6 +1136,10 @@ async fn ingest_handler(
 
     // Note: Auth is validated in middleware layer (token_auth_middleware)
     // No additional validation here - middleware handles all auth modes
+
+    if relay::block::concerns(&state.pipeline, ingest.principal(), &headers) {
+        return relay::http::ingest(&state, ingest.principal(), &headers, body).await;
+    }
 
     // gzip is undone, any other encoding is refused: compressed bytes would
     // otherwise be stored as the event.
@@ -1333,10 +1357,7 @@ fn split_ndjson(body: &Bytes) -> Option<Result<Vec<Bytes>>> {
 /// Whether `line` is a record by itself: any JSON value on the first line, and
 /// after that an object.
 fn is_record(first: bool, line: &[u8]) -> bool {
-    (first || line.starts_with(b"{"))
-        && json_depth_within(line, MAX_PARSE_DEPTH)
-        && std::str::from_utf8(line)
-            .is_ok_and(|text| sonic_rs::from_str::<sonic_rs::LazyValue>(text).is_ok())
+    (first || line.starts_with(b"{")) && is_json(line)
 }
 
 /// Whether `line` leaves nothing open for the next to continue: it doesn't end
@@ -1430,6 +1451,7 @@ mod tests {
     use super::*;
     use crate::config::{AcceptedHeader, AuthConfig, BearerConfig};
     use crate::server::tls::tests::Localhost;
+    use crate::validation::depth::MAX_PARSE_DEPTH;
     use scalo::transport::AcknowledgementsConfig;
 
     /// POST one record to `/ingest` on a receiver whose only destination is a
@@ -2253,7 +2275,7 @@ mod tests {
                 },
                 ..AuthConfig::default()
             };
-            let built = create_auth_state(&config, handshake).await;
+            let built = build_auth_state(&config, handshake, None).await;
             assert_eq!(built.is_ok(), builds, "{mode} over {handshake:?}");
         }
     }

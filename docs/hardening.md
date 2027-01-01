@@ -12,12 +12,12 @@ Application-level hardening, and cost-conscious fronting on Kubernetes and AWS.
 |---|---|---|
 | Request body size limit (413) | 10 MiB (HTTP, OTLP HTTP, HEC, RW), 1 MiB (webhook). The body extractors read to the same limit | `server.max_body_size` (HTTP, OTLP HTTP), `splunk_hec.max_body_size`, `prometheus_rw.max_body_size`, `webhook.max_body_size` |
 | Request timeout (408) | 30s, every HTTP listener, a held answer ending inside it. Both gRPC listeners add the acknowledgement hold, which starts once the body is decoded, and answer `CANCELLED` past the sum | `server.request_timeout_ms` (HTTP, OTLP HTTP, gRPC, OTLP gRPC), `splunk_hec.request_timeout_ms`, `prometheus_rw.request_timeout_ms`, `webhook.request_timeout_ms` |
-| Slowloris protection | 5s header_read_timeout, every HTTP listener (hyper) | `HEADER_READ_TIMEOUT` |
+| Slowloris protection | 5s for a request's headers from their first byte, HTTP/1 on every HTTP listener | `HEADER_TIMEOUT`, `src/server/http/header_clock.rs` |
 | Request header limit (431) | 64 KiB on HTTP/1, 16 KiB on HTTP/2, every HTTP listener (hyper) | `HTTP1_BUFFER`, and hyper's default on HTTP/2 |
 | Connections closed for a limit | Counted by transport and reason (`over_limit`, `no_first_byte`, `frame_timeout`, `write_timeout`, `idle`, and on Windows event collection `not_signed_in` and `host_connections`) | `receiver_connections_closed_total` |
 | First byte timeout | 30s, every TCP listener the receiver accepts on: a connection that sends nothing by then is closed | `server.connections.first_byte_timeout_ms` |
 | Frame timeout | 30s, every raw TCP listener (syslog TCP and TLS, Lumberjack, Fluent Forward, GELF): once a frame's first byte arrives, a frame not whole by then closes its connection and frees its place under the cap. An oversize syslog or GELF frame being skipped is still a frame in progress. Time between whole frames and time a frame waits on the pipeline are not counted. A 32 MiB Lumberjack or Fluent frame needs about 1 MiB/s to arrive in time | `server.connections.frame_timeout_ms` |
-| Connection idle timeout | 300s with no request in flight, every HTTP listener, HTTP/1 keep-alive and HTTP/2 alike (an idle HTTP/1 connection can close sooner, on the header read timeout). A peer that doesn't finish the graceful close is dropped. Lumberjack, Fluent Forward and GELF are in the raw TCP row below. The gRPC and OTLP gRPC listeners aren't covered, so limit who can reach those two ports with `server.ip_filter` or the network | `server.connections.idle_timeout_ms` |
+| Connection idle timeout | 300s with no request in flight, every HTTP listener, HTTP/1 keep-alive and HTTP/2 alike. A peer that doesn't finish the graceful close is dropped. Lumberjack, Fluent Forward and GELF are in the raw TCP row below. The gRPC and OTLP gRPC listeners aren't covered, so limit who can reach those two ports with `server.ip_filter` or the network | `server.connections.idle_timeout_ms` |
 | Syslog TCP idle timeout and keepalive | Syslog TCP and TLS close a connection with no frame for 600s, a frame part way in being the frame timeout's. Keepalive probes start after 60s quiet and repeat every 60s, so a peer that has gone frees its place | `syslog.idle_timeout_ms` (0 = keep), `syslog.tcp_keepalive_secs` (0 = off) |
 | Lumberjack, Fluent Forward and GELF idle timeout and keepalive | An idle connection is kept by default, under the cap, since closing one under a sender can lose its next line. Keepalive probes start after 60s quiet and repeat every 60s, so a peer that has gone frees its place. The bytes a connection buffers, on these and syslog TCP, are held against the memory guard, and a connection whose bytes don't fit is closed. A buffer grown for a large message is given back once the message is done | `lumberjack.idle_timeout_ms`, `fluent.idle_timeout_ms`, `gelf.idle_timeout_ms` (0 = keep), and `tcp_keepalive_secs` beside each (0 = off) |
 | HTTP/2 keep-alive | Ping every 60s, close after 20s unanswered, every HTTP listener and both gRPC listeners | `server.connections.http2_keep_alive_interval_ms` |
@@ -42,8 +42,8 @@ Application-level hardening, and cost-conscious fronting on Kubernetes and AWS.
 | Memory pressure backpressure | 503 / `UNAVAILABLE` on HTTP and gRPC ingest | `DFE_RECEIVER_MEMORY_PRESSURE_THRESHOLD`, `self_regulation.*` (`buffer.*` bounds the destination queues and nothing else) |
 | Middleware ordering | RateLimit -> Concurrency -> Memory -> Timeout -> BodyLimit -> Auth -> Handler, behind the accept loop's IP filter | Cheapest refusal first |
 | Frame size validation | GELF 1MB, Syslog 64KB, Fluent 32MB. An oversize syslog or GELF message is skipped to its delimiter and counted (`receiver_records_dropped_total`, reason `oversize`), and its connection goes on. Fluent Forward has no delimiter to resume at, so an oversize frame closes its connection | Per-protocol limits, `syslog.max_message_size`, `gelf.max_message_size` |
-| Request memory cap | A request past the cap gets a 400 or `INVALID_ARGUMENT`. One there is no room for yet gets a 503 or `UNAVAILABLE` ([Request memory](#request-memory)) | `server.max_request_memory`: 0, the default, is three quarters of the memory guard's limit, which is also the most it can be |
-| Decoded-size limits | At most 100,000 records a request, with limits on values, nesting and copied text ([Decoded-size limits](#decoded-size-limits)) | Hard-coded |
+| Request memory cap | A request past the cap gets a 400 or `INVALID_ARGUMENT`, and a block from a relay site a 413. One there is no room for yet gets a 503 or `UNAVAILABLE` ([Request memory](#request-memory)) | `server.max_request_memory`: 0, the default, is three quarters of the memory guard's limit, which is also the most it can be |
+| Decoded-size limits | At most 100,000 records a request, 1,000,000 over scalo's gRPC protocol, with limits on values, nesting and copied text ([Decoded-size limits](#decoded-size-limits)) | Hard-coded |
 | Zip-bomb rejection | Lumberjack nested compression rejected. A compressed frame is decompressed one inner frame at a time and refused past 64 MiB | Hard-coded |
 | Unsettled events per connection | Lumberjack settles and ACKs a window in parts past 16 MiB of events. A window whose client stops short of its count is settled and ACKed as far as it got, once its first event has waited the frame timeout, and the connection goes on | 16 MiB is hard-coded, `server.connections.frame_timeout_ms` |
 | Health/readiness (K8s) | `/readyz`: 503 until every enabled listener but `wec`'s serves, once one stops (drain included), under memory pressure, and on the metrics port while every destination's buffer or spool is full. A spool disk past its usage limit counts as full only while records wait in the spool. `/livez` always answers 200 | Metrics port and the HTTP ingest port |
@@ -55,7 +55,7 @@ Application-level hardening, and cost-conscious fronting on Kubernetes and AWS.
 
 An HTTP or gRPC request over 64 KiB, or one whose body arrives in parts, reserves its body from the memory guard as it arrives and unpacks. A gzipped gRPC message is unpacked the same way, so it reserves what it holds and not what its sender says. A smaller one is charged with its records. Before a request is parsed the reservation goes up to an estimate from its wire form: what it parses into and the text of every record, with each field copied into many records counted for every one. A Fluent Forward or GELF message reserves its estimate the same way.
 
-- A request past `server.max_request_memory` is rejected, a 400 on HTTP and `INVALID_ARGUMENT` on gRPC, with the setting named.
+- A request past `server.max_request_memory` is rejected, a 400 on HTTP and `INVALID_ARGUMENT` on gRPC, with the setting named. An OTLP export gets a 413 or `RESOURCE_EXHAUSTED`, and a relay site's block on `/ingest` a 413.
 - One within it holds its reservation until its answer. It gets 503 or `UNAVAILABLE` to retry while the requests under way and the memory in use leave no room.
 - With nothing else under way a request may pass the guard's limit, up to 32 MiB under the pod's, or up to `DFE_RECEIVER_MEMORY_LIMIT_BYTES` where that is set and lower.
 - The request timeout ends a slow body and gives its reservation back.
@@ -71,7 +71,9 @@ What a pod at the default limit takes is in [resources.md](resources.md).
 
 ## Decoded-size limits
 
-- An OTLP export, remote-write request or Vector push past 100,000 records, or holding a protobuf group, is rejected before it decodes: 400 on HTTP, `INVALID_ARGUMENT` on gRPC.
+- A remote-write request or Vector push past 100,000 records, or holding a protobuf group, is rejected before it decodes: 400 on HTTP, `INVALID_ARGUMENT` on gRPC.
+- A push over scalo's protocol past 1,000,000 records and headers is rejected before it decodes with `OUT_OF_RANGE`, and scalo's sender then sends its records one at a time.
+- An OTLP export past 100,000 records, or 1,000,000 repeated entries of any kind, gets a 413 or `RESOURCE_EXHAUSTED`.
 - A remote-write body whose snappy header claims more than 64 MiB gets a 413, and one that claims more than its own bytes could hold a 400, both before anything is allocated.
 - A Fluent Forward message past 1,000,000 values or 67 levels of nesting (the 64-level JSON limit inside the message's three arrays) closes its connection. The scan that finds it reads each byte once.
 - A Fluent Forward message past 100,000 entries, 1,000,000 values in its packed entries or 64 MiB of tag copies as JSON text closes its connection where it has a `chunk`, and is dropped alone where it has none.
@@ -218,7 +220,7 @@ default) makes every client behind one node share its budget: set
 | Prometheus remote write | yes | yes | `prometheus_rw.auth` |
 | OTLP HTTP (4318) | yes | yes | `otlp.auth` |
 | OTLP gRPC (4317) | yes | no -- no HTTP layer there | `otlp.auth.mode: bearer`, or `mtls` with `otlp.tls.client_auth: required` |
-| gRPC / Vector | yes | no -- no HTTP layer there | `grpc.auth.mode: bearer`, or `mtls` with `grpc.tls.client_auth: required` |
+| gRPC (Vector's protocol and scalo's) | yes | no -- no HTTP layer there | `grpc.auth.mode: bearer`, or `mtls` with `grpc.tls.client_auth: required`. scalo's sender has no token setting, so a receiver or dfe-fetcher signs in with a certificate |
 | Syslog UDP / TCP / TLS | yes (per datagram on UDP) | no -- no HTTP request to count | `client_auth: required` on the TLS listener alone. Syslog starts with `syslog.accept_unauthenticated: true` and not otherwise |
 | Lumberjack / Beats | yes | no -- no HTTP request to count | `lumberjack.tls.client_auth: required`, or `lumberjack.accept_unauthenticated: true` |
 | Fluent Forward | yes | no -- no HTTP request to count | `fluent.tls.client_auth: required`, or `fluent.accept_unauthenticated: true` |

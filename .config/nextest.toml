@@ -6,6 +6,14 @@
 # License:   BUSL-1.1
 # Copyright: (c) 2026 HYPERI PTY LIMITED
 
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 15 }
+
+# WEC_LOAD_SECS and WEC_LOAD_MODE set how long this one runs.
+[[profile.default.overrides]]
+filter = "binary(wec_load)"
+slow-timeout = { period = "60s" }
+
 # `share` in the position model runs up to 8 threads.
 [[profile.default.overrides]]
 filter = "test(position::model::)"

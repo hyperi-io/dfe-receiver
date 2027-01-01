@@ -868,10 +868,6 @@ async fn test_bearer_auth_file_refresh() {
     // Wait for refresh (1s interval + generous buffer for CI/slow machines)
     tokio::time::sleep(Duration::from_secs(5)).await;
 
-    // Fresh client -- old keep-alive connections may have been closed by
-    // server-side header_read_timeout (5s) during the sleep above.
-    let client = reqwest::Client::new();
-
     // New token should work after refresh
     let response = client
         .post(format!("{url}/ingest"))
@@ -1487,7 +1483,7 @@ async fn test_503_when_pipeline_not_ready() {
 /// Test that the server closes connections from clients sending headers slowly.
 ///
 /// Opens a raw TCP connection and sends partial HTTP headers one byte at a
-/// time. The server's header_read_timeout (5s) should close the connection.
+/// time. The server closes the connection 5 s after the first one.
 /// We do NOT use reqwest here since it sends complete headers immediately.
 #[tokio::test]
 async fn test_slowloris_protection() {
@@ -1520,8 +1516,6 @@ async fn test_slowloris_protection() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    // Now wait -- the server should close the connection within the
-    // header_read_timeout (5s) + some buffer
     let timeout_result = tokio::time::timeout(Duration::from_secs(8), async {
         // Try to keep writing -- will fail when server closes connection
         loop {
@@ -1533,19 +1527,7 @@ async fn test_slowloris_protection() {
     })
     .await;
 
-    match timeout_result {
-        Ok(true) => {
-            // Connection closed by server -- slowloris protection working
-        }
-        Ok(false) => {
-            panic!("Unexpected false return from write loop");
-        }
-        Err(_) => {
-            // Timeout waiting for server to close. The 8s timeout is generous
-            // relative to 5s header_read_timeout. On very slow CI this might
-            // occur but the test still validates the connection pattern.
-        }
-    }
+    assert_eq!(timeout_result, Ok(true), "the server kept the connection");
 
     shutdown.cancel();
 }

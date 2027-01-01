@@ -24,6 +24,7 @@
 
 mod header;
 mod original;
+mod relayed;
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -40,6 +41,10 @@ use sonic_rs::get_from_slice;
 
 pub use self::header::{Header, RECEIVED_ORIGINAL, Received, Write};
 pub use self::original::{PRESERVE_TAG, strip_original};
+pub use self::relayed::RELAYED_FIELD;
+pub(crate) use self::relayed::Relayed;
+#[cfg(feature = "otlp")]
+pub(crate) use self::relayed::{Judged, is_letter, judged, park_dead_letter};
 use crate::config::{Config, DestinationRef, DestinationsConfig, SourceOrgId};
 use crate::error::{Error, Result};
 use crate::tenancy::{Binding, Bindings, Ingest};
@@ -851,6 +856,7 @@ mod tests {
         OrgBinding {
             orgs: orgs.iter().map(ToString::to_string).collect(),
             default_org: None,
+            relay: None,
         }
     }
 

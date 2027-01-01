@@ -5,8 +5,10 @@ How dfe-receiver is built, hardened and tuned, and how to point a caller at it.
 - [dfe-receiver architecture](architecture.md)
 - [Protocol handlers](protocol-handlers.md)
 - [Webhook intake](webhook-setup.md)
+- [Relay from a remote site](relay.md) -- join a site to a central receiver: its credential, its settings, what it's told, and what central needs
 - [NXLog](nxlog.md) -- CE and EE configs for the HTTP, syslog and GELF listeners
 - [One-way UDP](one-way-udp.md) -- records from networks with no path back
+- [Records from Kafka](kafka-in.md) -- topics on a cluster, read as a consumer group
 - [Windows event collection](windows-events.md) -- Windows computers push their logs over HTTPS by Group Policy, with no agent
 - [Running Windows event collection](windows-events-running.md) -- what to watch, renew and do when a computer goes quiet
 - [Zeek](zeek.md) -- Filebeat to lumberjack, Fluent Bit to fluent

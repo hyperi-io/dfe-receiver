@@ -757,6 +757,7 @@ fn otlp_bodies() -> Vec<Bytes> {
         value: Some(AnyValue {
             value: Some(Value::StringValue(value.into())),
         }),
+        ..Default::default()
     };
     let ts = u64::try_from(since_epoch().as_nanos()).unwrap_or(0);
     (0..4u64)
@@ -796,6 +797,7 @@ fn otlp_bodies() -> Vec<Bytes> {
                             kv("k8s.namespace.name", "shop"),
                         ],
                         dropped_attributes_count: 0,
+                        ..Default::default()
                     }),
                     scope_logs: vec![pb::logs::v1::ScopeLogs {
                         scope: None,

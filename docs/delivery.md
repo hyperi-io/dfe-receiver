@@ -109,7 +109,7 @@ Each listener's answer, and the protocol rule behind it, is in [internals.md](in
 
 ## The answer waits for the destination
 
-A listener with an answer in its protocol holds it until every destination confirmed the request's records: a Kafka delivery report, a gRPC destination's answer, or a dead-letter write the DLQ confirmed. That is `acknowledgements.enabled`, default on, per listener: `server`, `grpc`, `otlp`, `splunk_hec`, `lumberjack`, `fluent`, `webhook`, `prometheus_rw`. Syslog, GELF, one-way UDP and flow have no answer to hold.
+A listener with an answer in its protocol holds it until every destination confirmed the request's records: a Kafka delivery report, a gRPC destination's answer, or a dead-letter write the DLQ confirmed. That is `acknowledgements.enabled`, default on, per listener: `server`, `grpc`, `otlp`, `splunk_hec`, `lumberjack`, `fluent`, `webhook`, `prometheus_rw`. `kafka_in` always waits, and commits an offset where another listener answers. Syslog, GELF, one-way UDP and flow have no answer to hold.
 
 A held answer waits for the destination and bypasses the buffer, and an enqueue answer is given at once. Once shutdown starts, a request still held 2 s later gets the retryable answer. Each HTTP, gRPC and raw TCP listener gives its connections 3 s to finish, then closes the rest unanswered.
 
@@ -217,8 +217,8 @@ The hold sits short of the listener's request timeout or a gRPC sender's `grpc-t
 
 | Bound | Default | Source |
 |---|---|---|
-| The hold | 25 s | `max_hold`, `src/pipeline/acks.rs` |
-| The hold for OTLP HTTP exports | 9 s, under the OTel exporters' 10 s | `otlp.http_max_hold_ms` |
+| The hold, a relay site's block over OTLP HTTP included | 25 s | `max_hold`, `src/pipeline/acks.rs` |
+| The hold for OTLP HTTP exports, a [relay site's](relay.md) block apart | 9 s, under the OTel exporters' 10 s | `otlp.http_max_hold_ms` |
 | `message.timeout.ms` of the producer for held answers, unless the operator set one | 20 s | `next_hop_deadline`, `src/pipeline/acks.rs` |
 | `topic.metadata.propagation.max.ms` of the producer for held answers, unless the operator set one: how long a topic the cluster does not serve is waited for | 2 s | `HELD_TOPIC_PROPAGATION`, `src/sink/kafka/mod.rs` |
 | A gRPC destination's send deadline | 20 s | `next_hop_deadline`, `src/pipeline/acks.rs`, and `loader.timeout_ms` for the loader |
@@ -241,7 +241,7 @@ After a size refusal each record of the batch is sent once more on its own. Any 
 
 ## The dead-letter queue
 
-The file DLQ keeps a record whole up to just under three quarters of `routing.dlq.file_max_bytes`, 24 MiB by default, and never less than 1 KiB. A Kafka-only DLQ keeps 512 KiB of a payload. A longer record is cut to that where its sender was already answered, sends on a protocol with no refusal (syslog, GELF, one-way UDP, Lumberjack, Fluent Forward), or posted it in a body where another record was taken. Any other sender hears it rejected.
+The file DLQ keeps a record whole up to just under three quarters of `routing.dlq.file_max_bytes`, 24 MiB by default, and never less than 1 KiB. A Kafka-only DLQ keeps 512 KiB of a payload. A longer record is cut to that where its sender was already answered, sends on a protocol with no refusal (syslog, GELF, one-way UDP, Lumberjack, Fluent Forward), or posted it in a body where another record was taken. A record read from Kafka is cut too. Any other sender hears it rejected.
 
 A Fluent Forward message that isn't one, and an entry that isn't a time and a map, go to the DLQ as they came. An entry past the memory one request may take goes as its first 4 KiB. The ack follows once the DLQ has them, or once they count in `receiver_records_dropped_total{reason="rejected"}` where no DLQ can hold them. The connection closes on a value that isn't an array, once that one is kept. It closes on bytes that aren't MessagePack too, and those aren't kept.
 

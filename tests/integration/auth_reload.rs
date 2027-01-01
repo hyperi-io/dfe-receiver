@@ -8,7 +8,7 @@
 
 //! A config reload that revokes a credential stops it working, and one that
 //! adds a credential starts it working, on every listener that authenticates,
-//! with no restart.
+//! with no restart. So does a token file rewritten before the reload.
 
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::expect_used)]
@@ -27,6 +27,7 @@ use dfe_receiver::server::http::HttpHandler;
 use dfe_receiver::server::prometheus_rw::PrometheusRwHandler;
 use dfe_receiver::server::splunk_hec::SplunkHecHandler;
 use dfe_receiver::server::traits::ProtocolHandler;
+use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 /// How long a reload may take to reach a listener before the test fails.
@@ -46,6 +47,19 @@ enum Listener {
 }
 
 impl Listener {
+    fn all() -> Vec<Self> {
+        vec![
+            Self::Http,
+            Self::SplunkHec,
+            Self::PrometheusRw,
+            #[cfg(feature = "otlp")]
+            Self::OtlpHttp,
+            #[cfg(feature = "otlp")]
+            Self::OtlpGrpc,
+            Self::Grpc,
+        ]
+    }
+
     /// The auth section of `config` this listener reads.
     fn auth(self, config: &mut Config) -> &mut AuthConfig {
         match self {
@@ -272,20 +286,156 @@ async fn revocation(listener: Listener, credentials: &Credentials) {
     (credentials.set)(listener.auth(&mut reloaded), credentials.new);
     pipeline.shared_config().update(reloaded);
 
-    let deadline = tokio::time::Instant::now() + RELOAD_DEADLINE;
-    let mut revoked = false;
-    let mut added = false;
-    while tokio::time::Instant::now() < deadline {
-        revoked = !listener.admits(addr, header, credentials.old).await;
-        added = listener.admits(addr, header, credentials.new).await;
-        if revoked && added {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let (revoked, added) = swapped(listener, addr, credentials).await;
     shutdown.cancel();
     assert!(revoked, "{listener:?}: the revoked credential still works");
     assert!(added, "{listener:?}: the added credential does not work");
+}
+
+/// Whether `listener` stops taking `credentials.old`, and starts taking
+/// `credentials.new`, within [`RELOAD_DEADLINE`].
+async fn swapped(listener: Listener, addr: SocketAddr, credentials: &Credentials) -> (bool, bool) {
+    let deadline = tokio::time::Instant::now() + RELOAD_DEADLINE;
+    loop {
+        let revoked = !listener
+            .admits(addr, credentials.header, credentials.old)
+            .await;
+        let added = listener
+            .admits(addr, credentials.header, credentials.new)
+            .await;
+        if (revoked && added) || tokio::time::Instant::now() > deadline {
+            return (revoked, added);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// With no refresh timer, a reload of the same config reads the token file
+/// again on every listener. A file that can't be read keeps the tokens in use,
+/// whether the auth section changed or not.
+#[tokio::test]
+async fn every_reload_reads_the_token_file_again() {
+    const STATIC: &str = "Bearer static-token";
+    let mut failures: Vec<String> = Vec::new();
+    for listener in Listener::all() {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = dir.path().join("tokens");
+        let put = |token: &str| {
+            std::fs::write(&tokens, token.trim_start_matches("Bearer ")).unwrap();
+        };
+        put(BEARER.old);
+        let mut config = crate::common::config();
+        listener.enable(&mut config);
+        let auth = listener.auth(&mut config);
+        auth.mode = BEARER.mode;
+        (BEARER.set)(auth, STATIC);
+        auth.bearer.secret_source = Some(format!("file:{}", tokens.display()));
+        auth.bearer.refresh_interval_secs = 0;
+        let pipeline = Arc::new(
+            PipelineState::new(SharedConfig::new(config.clone()), CancellationToken::new())
+                .await
+                .expect("pipeline init"),
+        );
+        let (addr, shutdown) = listener.start(&config, Arc::clone(&pipeline)).await;
+        assert!(
+            listener.admits(addr, BEARER.header, BEARER.old).await,
+            "{listener:?}: the token in the file is refused"
+        );
+
+        put(BEARER.new);
+        pipeline.shared_config().update(config.clone());
+        let read_again = swapped(listener, addr, &BEARER).await;
+        if read_again != (true, true) {
+            failures.push(format!("{listener:?}: (revoked, added) is {read_again:?}"));
+        }
+
+        std::fs::remove_file(&tokens).unwrap();
+        let mut changed = config.clone();
+        listener.auth(&mut changed).bearer.refresh_interval_secs = 3600;
+        for (section, reloaded) in [("same", &config), ("changed", &changed)] {
+            pipeline.shared_config().update(reloaded.clone());
+            let deadline = tokio::time::Instant::now() + REFUSED_RELOAD_WINDOW;
+            while tokio::time::Instant::now() < deadline {
+                let kept = listener.admits(addr, BEARER.header, BEARER.new).await;
+                let fell_back = listener.admits(addr, BEARER.header, STATIC).await;
+                if !kept || fell_back {
+                    failures.push(format!(
+                        "{listener:?}, no file, {section} section: kept {kept}, static {fell_back}"
+                    ));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        // A listener that had stopped taking reloads would keep its tokens too.
+        put("Bearer third-token");
+        pipeline.shared_config().update(changed);
+        let third = Credentials {
+            old: BEARER.new,
+            new: "Bearer third-token",
+            ..BEARER
+        };
+        let still_reloads = swapped(listener, addr, &third).await;
+        if still_reloads != (true, true) {
+            failures.push(format!(
+                "{listener:?}, the file back: (revoked, added) is {still_reloads:?}"
+            ));
+        }
+        shutdown.cancel();
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A reload that changes a listener's auth section while the listener starts,
+/// its first token file still being read, takes effect once it runs.
+#[tokio::test]
+async fn a_reload_during_the_first_token_read_takes_effect() {
+    let mut failures: Vec<String> = Vec::new();
+    for listener in Listener::all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tokens, rest) = (dir.path().join("tokens"), dir.path().join("rest"));
+        let made = std::process::Command::new("mkfifo").arg(&tokens).status();
+        assert!(made.unwrap().success(), "mkfifo");
+        std::fs::write(&rest, "old-token\n").unwrap();
+        let mut config = crate::common::config();
+        listener.enable(&mut config);
+        let auth = listener.auth(&mut config);
+        auth.mode = BEARER.mode;
+        (BEARER.set)(auth, BEARER.old);
+        let mut reloaded = config.clone();
+        (BEARER.set)(listener.auth(&mut reloaded), BEARER.new);
+        let auth = listener.auth(&mut config);
+        auth.bearer.secret_source = Some(format!("file:{}", tokens.display()));
+        let pipeline = Arc::new(
+            PipelineState::new(SharedConfig::new(config.clone()), CancellationToken::new())
+                .await
+                .expect("pipeline init"),
+        );
+
+        let reload = async {
+            // Opening a pipe to write waits for its reader.
+            let mut pipe = tokio::fs::File::options()
+                .write(true)
+                .open(&tokens)
+                .await
+                .unwrap();
+            pipeline.shared_config().update(reloaded);
+            // A later read finds a file, and never waits on the pipe.
+            tokio::fs::rename(&rest, &tokens).await.unwrap();
+            pipe.write_all(b"old-token\n").await.unwrap();
+            pipe.shutdown().await.unwrap();
+        };
+        let started = listener.start(&config, Arc::clone(&pipeline));
+        let ((addr, shutdown), ()) = tokio::join!(started, reload);
+
+        let taken = swapped(listener, addr, &BEARER).await;
+        if taken != (true, true) {
+            failures.push(format!("{listener:?}: (revoked, added) is {taken:?}"));
+        }
+        shutdown.cancel();
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// How long a refused reload is watched for any change in what a listener admits.
@@ -296,19 +446,8 @@ const REFUSED_RELOAD_WINDOW: Duration = Duration::from_secs(1);
 /// turned away, because the running handshake checks no certificate.
 #[tokio::test]
 async fn a_reload_into_mtls_over_plaintext_keeps_the_current_auth() {
-    // Only the otlp build adds listeners, so without it `mut` is unused.
-    #[cfg_attr(not(feature = "otlp"), allow(unused_mut))]
-    let mut listeners = vec![
-        Listener::Http,
-        Listener::SplunkHec,
-        Listener::PrometheusRw,
-        Listener::Grpc,
-    ];
-    #[cfg(feature = "otlp")]
-    listeners.extend([Listener::OtlpHttp, Listener::OtlpGrpc]);
-
     let mut failures: Vec<String> = Vec::new();
-    for listener in listeners {
+    for listener in Listener::all() {
         let mut config = crate::common::config();
         listener.enable(&mut config);
         let auth = listener.auth(&mut config);

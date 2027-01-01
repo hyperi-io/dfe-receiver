@@ -23,6 +23,7 @@
 //! receiver on `127.0.0.1`, the same assumption the Kafka and OpenBao helpers
 //! make about the daemon.
 
+use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -37,7 +38,7 @@ use tokio::process::Command;
 
 use scalo::deployment::test_support::shared_service;
 
-use super::{SUITE, grpc_destination};
+use super::{ClosedPort, SUITE, grpc_destination};
 
 /// Throwaway certificates are made by this image, so the host needs no openssl.
 ///
@@ -85,65 +86,52 @@ const EXEC_DEADLINE: Duration = Duration::from_secs(90);
 /// How long the receiver binary gets to open its listeners.
 const RECEIVER_START_DEADLINE: Duration = Duration::from_secs(60);
 
-/// How many times a receiver start is tried when a reserved port was taken first.
-pub const START_ATTEMPTS: u32 = 3;
-
 // ---------------------------------------------------------------------------
 // Ports
 // ---------------------------------------------------------------------------
 
-/// First port of the range the receiver binary's ports come from. Linux's default ephemeral range starts at
-/// 32768, above it, but a host can widen that range, as the build host does.
-const PORT_BASE: u32 = 20_000;
+/// The first port the kernel gives an outgoing connection.
+fn first_outgoing_port() -> u16 {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|range| range.split_whitespace().next()?.parse().ok())
+        .unwrap_or(32_768)
+}
 
-/// Ports each test process draws from, and how many such windows fit between [`PORT_BASE`] and 32768.
-const PORT_WINDOW: u32 = 50;
-const PORT_WINDOWS: u32 = 255;
-
-/// Ports already handed out by this process.
-static PORTS_TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// A loopback port nothing is bound to at the moment of the call.
+/// A loopback TCP port held for this process until it ends.
 ///
-/// This is not a reservation. The receiver binary binds its own listeners, so
-/// the port has to be named in its config before it starts, and another process
-/// can take it in between. The window below sits inside the ephemeral range of
-/// the build host (10240 to 65535), so any outgoing connection can hold one of
-/// these ports as its source port. A caller that starts the binary on the port
-/// therefore starts again on a fresh one when the start fails with `Address
-/// already in use`, up to [`START_ATTEMPTS`] times.
-///
-/// nextest runs tests as concurrent processes, and two of them asking the kernel
-/// for a free port can be given the same one. Each process therefore draws from a
-/// window picked by its pid, and falls back to the kernel's choice only once the
-/// window is used up. Two pids that share a window differ by a multiple of
-/// [`PORT_WINDOWS`], so the walk starts at an offset taken from the quotient and
-/// the pair do not draw the same port first.
+/// The receiver binary is told its ports before it binds them, and may stop and
+/// start again on them. The socket held here never listens, and shares its port
+/// only with a listener that sets `SO_REUSEADDR`, as ours do. Another test's walk
+/// binds without it and passes the port by. The port sits below the ones the
+/// kernel gives outgoing connections, so no connection takes the UDP port of the
+/// same number, and a port whose UDP side is in use is passed by.
 ///
 /// # Panics
 ///
 /// When no loopback port can be bound.
 #[must_use]
 pub fn free_port() -> u16 {
-    use std::sync::atomic::Ordering;
+    held_port(first_outgoing_port()).lend().port()
+}
 
-    let pid = std::process::id();
-    let window = PORT_BASE + (pid % PORT_WINDOWS) * PORT_WINDOW;
-    let start = (pid / PORT_WINDOWS) % PORT_WINDOW;
-    loop {
-        let taken = PORTS_TAKEN.fetch_add(1, Ordering::Relaxed);
-        if taken >= PORT_WINDOW {
-            break;
-        }
-        let port = window + (start + taken) % PORT_WINDOW;
-        if std::net::TcpListener::bind(("127.0.0.1", u16::try_from(port).unwrap_or(0))).is_ok() {
-            return u16::try_from(port).unwrap_or(0);
-        }
-    }
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .map(|addr| addr.port())
-        .unwrap_or_else(|e| panic!("no loopback port could be bound: {e}"))
+/// The highest port under `limit` that is free for TCP and UDP, or one the
+/// kernel picks where there is none.
+///
+/// # Panics
+///
+/// When no loopback port can be bound.
+#[must_use]
+pub fn held_port(limit: u16) -> ClosedPort {
+    (2_048..limit)
+        .rev()
+        .find_map(|port| {
+            let held = ClosedPort::hold(port).ok()?;
+            std::net::UdpSocket::bind(("127.0.0.1", port)).ok()?;
+            Some(held)
+        })
+        .or_else(|| ClosedPort::loopback().ok())
+        .expect("a free loopback port")
 }
 
 /// A loopback address on a fresh free port.
@@ -685,20 +673,60 @@ fn listens_on(_pid: u32, addrs: &[SocketAddr]) -> bool {
         .all(|addr| std::net::TcpStream::connect(addr).is_ok())
 }
 
+/// Put `config` at `path` whole, as the receiver can read it at any moment.
+fn write_config(path: &Path, config: &Config) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(config).map_err(|e| format!("config: {e}"))?;
+    let beside = path.with_extension("new");
+    std::fs::write(&beside, text)
+        .and_then(|()| std::fs::rename(&beside, path))
+        .map_err(|e| format!("write config: {e}"))
+}
+
+async fn run(command: &str, args: &[&str]) -> Result<(), String> {
+    let status = Command::new(command)
+        .args(args)
+        .status()
+        .await
+        .map_err(|e| format!("{command}: {e}"))?;
+    status
+        .success()
+        .then_some(())
+        .ok_or_else(|| format!("{command} {args:?}: {status}"))
+}
+
+/// What a running receiver made of a new config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reload {
+    /// Its routes are live.
+    Live,
+    /// The config before it stays. Holds the log line that says why.
+    Refused(String),
+}
+
+impl Reload {
+    fn of(line: &str) -> Option<Self> {
+        if line.contains("Config reload refused") || line.contains("keeping current config") {
+            return Some(Self::Refused(line.to_owned()));
+        }
+        // scalo logs the same words, with an `old_version`, before the pipeline has the config.
+        let reloaded = line.contains("Configuration reloaded successfully");
+        (reloaded && !line.contains("old_version")).then_some(Self::Live)
+    }
+}
+
 /// The built receiver, started with a config file as an operator would, and
 /// killed when dropped.
 pub struct Receiver {
     child: tokio::process::Child,
     log: PathBuf,
+    config: PathBuf,
+    metrics: SocketAddr,
     _dir: tempfile::TempDir,
 }
 
 impl Receiver {
-    /// Build a config from freshly reserved addresses, start the binary on it,
-    /// and wait until it listens on every address `build` returns. Another
-    /// process can take a reserved port before the binary
-    /// binds it, so a start that fails with `Address already in use` is retried
-    /// with new addresses, up to [`START_ATTEMPTS`] times.
+    /// Build a config from freshly held addresses, start the binary on it, and
+    /// wait until it listens on every address `build` returns.
     ///
     /// `build` returns the config, the addresses to wait on, and whatever
     /// addresses the caller needs afterwards. The last of those comes back with
@@ -710,54 +738,74 @@ impl Receiver {
     /// do not open in time.
     pub async fn start<T>(
         sink: &Sink,
-        mut build: impl FnMut() -> (Config, Vec<SocketAddr>, T),
+        build: impl FnOnce() -> (Config, Vec<SocketAddr>, T),
     ) -> Result<(Self, T), String> {
-        let mut attempt = 1;
-        loop {
-            let (config, listeners, addrs) = build();
-            match Box::pin(Self::spawn(config, sink, &listeners)).await {
-                Ok(receiver) => return Ok((receiver, addrs)),
-                Err(e) if attempt < START_ATTEMPTS && e.contains("Address already in use") => {
-                    attempt += 1;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        Self::start_as_is(None, || {
+            let (mut config, listeners, addrs) = build();
+            config.destinations.default = "loader".into();
+            config.loader.transport = "grpc".to_string();
+            config.loader.grpc_endpoint = Some(sink.endpoint().to_string());
+            config.routing.dlq.enabled = false;
+            (config, listeners, addrs)
+        })
+        .await
+    }
+
+    /// [`Self::start`] on the config `build` returns, unchanged. No file the
+    /// receiver writes grows past `largest_file` 512-byte blocks, where given:
+    /// the write fails, as on a full disk, until [`Self::lift_file_limit`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::start`].
+    pub async fn start_as_is<T>(
+        largest_file: Option<u32>,
+        build: impl FnOnce() -> (Config, Vec<SocketAddr>, T),
+    ) -> Result<(Self, T), String> {
+        let (config, listeners, addrs) = build();
+        let receiver = Box::pin(Self::spawn(config, largest_file, &listeners)).await?;
+        Ok((receiver, addrs))
     }
 
     async fn spawn(
-        mut config: Config,
-        sink: &Sink,
+        config: Config,
+        largest_file: Option<u32>,
         listeners: &[SocketAddr],
     ) -> Result<Self, String> {
-        config.destinations.default = "loader".into();
-        config.loader.transport = "grpc".to_string();
-        config.loader.grpc_endpoint = Some(sink.endpoint().to_string());
-        config.routing.dlq.enabled = false;
-
         let dir = tempfile::tempdir().map_err(|e| format!("temp dir: {e}"))?;
         let config_path = dir.path().join("receiver.yaml");
-        let text = serde_json::to_string_pretty(&config).map_err(|e| format!("config: {e}"))?;
-        std::fs::write(&config_path, text).map_err(|e| format!("write config: {e}"))?;
+        write_config(&config_path, &config)?;
+        let metrics = free_addr();
         let log = dir.path().join("receiver.log");
         let log_file = std::fs::File::create(&log).map_err(|e| format!("create log: {e}"))?;
         let log_err = log_file
             .try_clone()
             .map_err(|e| format!("clone log: {e}"))?;
 
+        let binary = env!("CARGO_BIN_EXE_dfe-receiver");
+        let mut command = if let Some(blocks) = largest_file {
+            // With SIGXFSZ ignored, a write past the limit is an error and not a kill.
+            let limited = format!("trap '' XFSZ; ulimit -S -f {blocks}; exec \"$0\" \"$@\"");
+            let mut shell = Command::new("sh");
+            shell.args(["-c", &limited, binary]);
+            shell
+        } else {
+            Command::new(binary)
+        };
         // A clean environment keeps this machine's DFE_RECEIVER_* and .env out of the run.
-        let child = Command::new(env!("CARGO_BIN_EXE_dfe-receiver"))
+        let child = command
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir.path())
             .env("DFE_RECEIVER_VERSION_CHECK__ENABLED", "false")
+            .envs([super::pod_memory()])
             // The default span export target is localhost:4317, which another service on the host may own.
             .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
             .arg("--config")
             .arg(&config_path)
             .args([
                 "--metrics-addr",
-                &free_addr().to_string(),
+                &metrics.to_string(),
                 "--log-format",
                 "text",
             ])
@@ -771,6 +819,8 @@ impl Receiver {
         let mut receiver = Self {
             child,
             log,
+            config: config_path,
+            metrics,
             _dir: dir,
         };
         receiver.wait_for_listeners(listeners).await?;
@@ -816,6 +866,76 @@ impl Receiver {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
+    /// The value of `series`, its labels included as `/metrics` spells them,
+    /// or `None` where it isn't there. Panics as [`Self::metrics`] does.
+    pub async fn metric(&self, series: &str) -> Option<f64> {
+        self.metrics(series).await.remove(series)
+    }
+
+    /// The status `/readyz` on the metrics port answers, which counts the health
+    /// of what the receiver sends to. Panics when it doesn't answer.
+    pub async fn readyz(&self) -> u16 {
+        let url = format!("http://{}/readyz", self.metrics);
+        let answer = reqwest::get(url).await;
+        let answer = answer.unwrap_or_else(|e| panic!("no /readyz: {e:?}"));
+        answer.status().as_u16()
+    }
+
+    /// Every series on `/metrics` that starts with `prefix`, and its value.
+    ///
+    /// # Panics
+    ///
+    /// When `/metrics` doesn't answer with a page.
+    pub async fn metrics(&self, prefix: &str) -> BTreeMap<String, f64> {
+        let url = format!("http://{}/metrics", self.metrics);
+        let page = async { reqwest::get(url).await?.error_for_status()?.text().await }.await;
+        page.unwrap_or_else(|e| panic!("no metrics: {e:?}. Log:\n{}", self.log_text()))
+            .lines()
+            .filter(|line| line.starts_with(prefix))
+            .filter_map(|line| line.rsplit_once(' '))
+            .filter_map(|(series, value)| Some((series.to_owned(), value.parse().ok()?)))
+            .collect()
+    }
+
+    /// Swap the config file for `config`, and wait until its routes are live or
+    /// it's refused. Listeners take up their auth section just after.
+    ///
+    /// # Errors
+    ///
+    /// The log, when neither happens within 30 seconds.
+    pub async fn reload(&self, config: &Config) -> Result<Reload, String> {
+        let seen = self.log_text().len();
+        write_config(&self.config, config)?;
+        run("kill", &["-HUP", &self.pid()?]).await?;
+        // The receiver also polls the file, so an earlier reload can end after `seen`.
+        let answer = || {
+            let log = self.log_text();
+            let (_, ours) = log.get(seen..)?.split_once("SIGHUP received")?;
+            ours.lines().find_map(Reload::of)
+        };
+        super::eventually(Duration::from_secs(30), || answer().is_some()).await;
+        answer().ok_or_else(|| format!("no reload. Log:\n{}", self.log_text()))
+    }
+
+    /// Let files grow past the limit [`Self::start_as_is`] set.
+    ///
+    /// # Errors
+    ///
+    /// When `prlimit` fails.
+    pub async fn lift_file_limit(&self) -> Result<(), String> {
+        let pid = self.pid()?;
+        run("prlimit", &["--fsize=unlimited", "--pid", &pid]).await
+    }
+
+    /// Send SIGKILL and wait until the process is gone, its ports with it.
+    ///
+    /// # Panics
+    ///
+    /// When it can't be killed.
+    pub async fn kill(&mut self) {
+        self.child.kill().await.expect("kill the receiver");
+    }
+
     /// Whether the process is still running.
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
@@ -835,20 +955,45 @@ impl Receiver {
             .ok()
     }
 
+    fn pid(&self) -> Result<String, String> {
+        let pid = self.child.id().ok_or("the receiver has exited")?;
+        Ok(pid.to_string())
+    }
+
     /// Send SIGTERM, as a pod's kubelet does, and wait up to `within` for the
-    /// process to exit. False when it is still running.
+    /// process to exit. False unless it exits in time with a success status.
     pub async fn terminate(&mut self, within: Duration) -> bool {
-        let Some(pid) = self.child.id() else {
-            return true;
-        };
-        let sent = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status()
-            .await
-            .is_ok_and(|status| status.success());
-        sent && tokio::time::timeout(within, self.child.wait())
-            .await
-            .is_ok()
+        if let Some(pid) = self.child.id() {
+            let sent = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .await;
+            if !sent.is_ok_and(|status| status.success()) {
+                return false;
+            }
+        }
+        let ended = tokio::time::timeout(within, self.child.wait()).await;
+        matches!(ended, Ok(Ok(status)) if status.success())
+    }
+
+    /// Stop the receiver inside the pod's grace period, with nothing given up.
+    ///
+    /// # Panics
+    ///
+    /// When it is late, fails, or logs a queue it couldn't close or a drain it
+    /// abandoned.
+    pub async fn stop_as_a_pod(&mut self) {
+        let grace = dfe_receiver::deployment::contract().termination_grace_seconds;
+        let stopped = self.terminate(Duration::from_secs(grace.into())).await;
+        let log = self.log_text();
+        assert!(stopped, "no clean exit in {grace} s. Log:\n{log}");
+        for given_up in [
+            "Failed to close",
+            "drain deadline",
+            "A second shutdown signal",
+        ] {
+            assert!(!log.contains(given_up), "{given_up}. Log:\n{log}");
+        }
     }
 }
 

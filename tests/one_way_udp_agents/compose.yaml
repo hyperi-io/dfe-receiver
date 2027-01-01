@@ -1,0 +1,42 @@
+# Project:   dfe-receiver
+# File:      tests/one_way_udp_agents/compose.yaml
+# Purpose:   A broker, a receiver and the agents on one lossy link
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+# Every container shares the network of `link`, and no port is published.
+services:
+  link:
+    # renovate: datasource=docker depName=alpine
+    image: ${ALPINE:?}
+    cap_add: [NET_ADMIN]
+    command: [sh, -c, "apk add -q iproute2-tc && touch /ready && exec sleep 600"]
+    healthcheck: { test: [CMD, test, -f, /ready], interval: 1s, retries: 60 }
+    stop_grace_period: 0s
+
+  broker:
+    # renovate: datasource=docker depName=redpandadata/redpanda
+    image: redpandadata/redpanda@sha256:4c1941bf2ed85373bca4fc1a290b0462738e0ef2369c018ef006e56461f77f5d
+    network_mode: service:link
+    depends_on: { link: { condition: service_healthy } }
+    command: redpanda start --mode dev-container --smp 1 --memory 1G --kafka-addr 0.0.0.0:9092 --advertise-kafka-addr 127.0.0.1:9092
+    healthcheck: { test: [CMD, rpk, cluster, info], interval: 1s, retries: 60 }
+    stop_grace_period: 0s
+
+  receiver:
+    image: ${RECEIVER_IMAGE:?}
+    network_mode: service:link
+    depends_on: { broker: { condition: service_healthy } }
+    mem_limit: 512m
+    environment: { DFE_RECEIVER_VERSION_CHECK__ENABLED: "false" }
+    volumes: ["${WORK:?}/receiver.yaml:/etc/dfe-receiver/config.yaml:ro"]
+
+  agents:
+    image: ${ALPINE:?}
+    profiles: [agents]
+    network_mode: service:link
+    environment: { AGENTS: "${AGENTS:?}", LINES_EACH: "${LINES_EACH:?}" }
+    volumes: ["${WORK:?}/hyperi-agent:/hyperi-agent:ro", "./agents.sh:/agents.sh:ro", "${WORK:?}:/work:ro"]
+    command: [sh, /agents.sh]

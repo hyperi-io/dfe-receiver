@@ -28,7 +28,7 @@ use crate::metrics::count_header_replaced;
 use crate::validation::NOT_AN_OBJECT;
 
 /// What a replaced value's key takes to keep it beside the new one.
-const PARK: &str = "_original";
+pub(super) const PARK: &str = "_original";
 
 /// Room for the keys and punctuation an append adds, beside the values.
 const APPEND_RESERVE: usize = 80;

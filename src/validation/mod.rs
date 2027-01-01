@@ -41,6 +41,12 @@ pub(crate) fn is_json_object(record: &[u8]) -> bool {
     matches!((first, last), (Some(b'{'), Some(b'}')))
 }
 
+/// Whether `text` is one whole JSON value, no deeper than this receiver reads.
+pub(crate) fn is_json(text: &[u8]) -> bool {
+    depth::json_depth_within(text, depth::MAX_PARSE_DEPTH)
+        && std::str::from_utf8(text).is_ok_and(|text| sonic_rs::from_str::<LazyValue>(text).is_ok())
+}
+
 /// Record a record refused at `action` for `reason`.
 ///
 /// Every refusal counts on `receiver_validation_failures_total`. The security

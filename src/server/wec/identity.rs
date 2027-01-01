@@ -844,6 +844,7 @@ mod tests {
             let binding = OrgBinding {
                 orgs: vec!["acme".to_owned()],
                 default_org: None,
+                relay: None,
             };
             bindings.credentials.insert(credential.to_owned(), binding);
         }

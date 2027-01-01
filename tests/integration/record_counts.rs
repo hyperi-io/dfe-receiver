@@ -39,12 +39,12 @@ use tokio_util::sync::CancellationToken;
 
 /// Sums each counter across its label sets, as a `sum()` over the name reads it.
 #[derive(Default)]
-struct CounterTotals {
+pub(crate) struct CounterTotals {
     counters: Mutex<HashMap<String, Arc<AtomicU64>>>,
 }
 
 impl CounterTotals {
-    fn total(&self, name: &str) -> u64 {
+    pub(crate) fn total(&self, name: &str) -> u64 {
         self.counters
             .lock()
             .get(name)
@@ -192,9 +192,15 @@ async fn an_http_batch_counts_every_record_it_carries() {
     assert_eq!(totals.total("records_error_total"), 0, "none refused");
 }
 
-/// A gRPC push of four events counts four records, and one request.
+/// A gRPC push of four events counts four records, and one request, over
+/// Vector's protocol and scalo's own.
 #[tokio::test]
 async fn a_grpc_push_counts_every_event_it_carries() {
+    grpc_push_counts(false).await;
+    grpc_push_counts(true).await;
+}
+
+async fn grpc_push_counts(is_native: bool) {
     let totals = CounterTotals::default();
     let _recorder = metrics::set_default_local_recorder(&totals);
     let config = test_config();
@@ -207,13 +213,20 @@ async fn a_grpc_push_counts_every_event_it_carries() {
     let events: Vec<serde_json::Value> = (1..=4)
         .map(|i| serde_json::json!({ "event_category": format!("e{i}") }))
         .collect();
-    let pushed = VectorCompatClient::connect_lazy(&format!("http://{addr}"))
-        .expect("vector client")
-        .send_events(&events)
-        .await;
+    if is_native {
+        let records: Vec<String> = events.iter().map(ToString::to_string).collect();
+        let records: Vec<&str> = records.iter().map(String::as_str).collect();
+        let pushed = crate::common::push_native(addr, &records, None).await;
+        assert_eq!(pushed.expect("route_batch").into_inner().accepted, 4);
+    } else {
+        VectorCompatClient::connect_lazy(&format!("http://{addr}"))
+            .expect("vector client")
+            .send_events(&events)
+            .await
+            .expect("push_events");
+    }
     shutdown.cancel();
 
-    pushed.expect("push_events");
     assert_eq!(totals.total("receiver_requests_total"), 1, "one request");
     assert_eq!(
         totals.total("records_received_total"),

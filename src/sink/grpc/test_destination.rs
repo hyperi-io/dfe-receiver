@@ -7,11 +7,13 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! A scalo Push listener on loopback that counts each `RouteBatch` call and
-//! can refuse every send with a status the sender reads as fatal.
+//! can refuse every send with a status the sender reads as fatal, or one call
+//! with a status it reads as passing.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use parking_lot::Mutex;
 use scalo::transport::grpc::proto::transport_server::{Transport, TransportServer};
 use scalo::transport::grpc::proto::{
     Batch, BatchAck, HealthCheckRequest, HealthCheckResponse, PushRequest, PushResponse,
@@ -19,13 +21,15 @@ use scalo::transport::grpc::proto::{
 use tokio::task::JoinHandle;
 use tonic::codec::CompressionEncoding;
 use tonic::transport::server::TcpIncoming;
-use tonic::{Request, Response, Status};
+use tonic::{Code, Request, Response, Status};
 
 #[derive(Debug, Default)]
 struct Counts {
     batches: AtomicUsize,
     records: AtomicUsize,
     refusing: AtomicBool,
+    /// The call answered with this code, by its number from 1.
+    busy: Mutex<Option<(usize, Code)>>,
 }
 
 impl Counts {
@@ -49,8 +53,11 @@ impl Transport for Service {
     }
 
     async fn route_batch(&self, request: Request<Batch>) -> Result<Response<BatchAck>, Status> {
-        self.0.batches.fetch_add(1, Ordering::Relaxed);
+        let call = self.0.batches.fetch_add(1, Ordering::Relaxed) + 1;
         self.0.refusal()?;
+        if let Some((_, code)) = self.0.busy.lock().take_if(|(at, _)| *at == call) {
+            return Err(Status::new(code, "busy"));
+        }
         let records = request.into_inner().records.len();
         self.0.records.fetch_add(records, Ordering::Relaxed);
         Ok(Response::new(BatchAck {
@@ -118,7 +125,12 @@ impl TestDestination {
         self.counts.records.load(Ordering::Relaxed)
     }
 
-    /// Answer every later send `INTERNAL`.
+    /// Answer the `call`th `RouteBatch` with `code`, once.
+    pub(crate) fn busy_at(&self, call: usize, code: Code) {
+        *self.counts.busy.lock() = Some((call, code));
+    }
+
+    /// Answer every later send `FAILED_PRECONDITION`.
     pub(crate) fn refuse_every_send(&self) {
         self.counts.refusing.store(true, Ordering::Relaxed);
     }

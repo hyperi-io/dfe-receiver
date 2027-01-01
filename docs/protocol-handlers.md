@@ -108,7 +108,7 @@ flowchart TB
 
 Each handler takes its protocol on its own port and hands JSON bytes to the pipeline. Nothing else crosses: a new protocol adds a handler and a port, never a change to the core path.
 
-`grpc.enabled` defaults to `false`, but a DFE deployment turns it on. dfe-infra's values put the listener on `0.0.0.0:6000`, where it takes Vector's gRPC sink (`PushEvents`). It speaks Vector's protocol, not scalo's Push.
+`grpc.enabled` defaults to `false`, but a DFE deployment turns it on. dfe-infra's values put the listener on `0.0.0.0:6000`, where it takes Vector's gRPC sink (`PushEvents`) and scalo's own protocol, told apart by the call's path. scalo's is what another receiver's gRPC destination and dfe-fetcher's `output.grpc` send, so receivers can be chained. Where a site has to ride out a long outage, use [a relay](relay.md) instead.
 
 ## Scaling and failure
 

@@ -122,6 +122,7 @@ one_way_udp:
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir.path())
         .env("DFE_RECEIVER_VERSION_CHECK__ENABLED", "false")
+        .envs([crate::common::pod_memory()])
         .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:1")
         .current_dir(dir.path())
         .arg("--config")

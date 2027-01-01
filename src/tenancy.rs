@@ -20,7 +20,10 @@ use std::sync::Arc;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
+use crate::buffer::rejects::Keep;
 use crate::config::{IngestBindingsConfig, OrgBinding};
+use crate::relay::origin::Claim;
+use crate::relay::site::Site;
 
 /// A listener a binding can name.
 #[derive(
@@ -48,6 +51,7 @@ pub enum Listener {
     Lumberjack,
     Gelf,
     OneWayUdp,
+    KafkaIn,
     Netflow,
     Sflow,
 }
@@ -67,6 +71,7 @@ impl Listener {
             Self::Lumberjack => "lumberjack",
             Self::Gelf => "gelf",
             Self::OneWayUdp => "one_way_udp",
+            Self::KafkaIn => "kafka_in",
             Self::Netflow => "netflow",
             Self::Sflow => "sflow",
         }
@@ -97,6 +102,8 @@ pub struct Ingest {
     hears_refusals: bool,
     one_answer: bool,
     pinned: Option<Binding>,
+    reached_ms: Option<u64>,
+    claims: Vec<Claim>,
 }
 
 impl Ingest {
@@ -109,7 +116,38 @@ impl Ingest {
             hears_refusals: true,
             one_answer: false,
             pinned: None,
+            reached_ms: None,
+            claims: Vec::new(),
         }
+    }
+
+    /// A relay's block, which reached the receiver at `reached_ms`. Its one
+    /// answer is the number of records stored, so none is refused by itself.
+    #[must_use]
+    pub fn relayed(principal: Principal, reached_ms: u64) -> Self {
+        Self {
+            reached_ms: Some(reached_ms),
+            ..Self::sent(principal).with_one_answer()
+        }
+    }
+
+    /// The same with what each record says of the site it came from, in the
+    /// block's order.
+    #[must_use]
+    pub(crate) fn claiming(self, claims: Vec<Claim>) -> Self {
+        Self { claims, ..self }
+    }
+
+    /// What the record at `record` says of the site it came from.
+    pub(crate) fn claim(&self, record: usize) -> &Claim {
+        static OWN: Claim = Claim::Own;
+        self.claims.get(record).unwrap_or(&OWN)
+    }
+
+    /// When a relay's block reached the receiver, `None` for any other batch.
+    #[must_use]
+    pub fn reached_ms(&self) -> Option<u64> {
+        self.reached_ms
     }
 
     /// Records the listener built from its wire protocol, stamping `_source`
@@ -123,6 +161,8 @@ impl Ingest {
             hears_refusals: true,
             one_answer: false,
             pinned: None,
+            reached_ms: None,
+            claims: Vec::new(),
         }
     }
 
@@ -171,6 +211,16 @@ impl Ingest {
     #[must_use]
     pub fn hears_refusals(&self) -> bool {
         self.hears_refusals
+    }
+
+    /// How much of a refused record its dead letter has to hold. A source that
+    /// hears one answer and no refusal, as a Kafka topic does, keeps the record.
+    pub(crate) fn keep(&self) -> Keep {
+        match (self.hears_refusals, self.one_answer) {
+            (true, _) => Keep::Whole,
+            (false, false) => Keep::Start,
+            (false, true) => Keep::Held,
+        }
     }
 
     /// Who sent the batch.
@@ -228,6 +278,8 @@ impl Binding {
 pub struct Bindings {
     credentials: FxHashMap<Box<str>, Binding>,
     listeners: FxHashMap<Box<str>, Binding>,
+    /// The sites of relay credentials, which are in no other map here.
+    sites: FxHashMap<Box<str>, Site>,
     unbound: Binding,
 }
 
@@ -247,7 +299,15 @@ impl Bindings {
         let credentials: FxHashMap<Box<str>, Binding> = config
             .credentials
             .iter()
+            .filter(|(_, binding)| binding.relay.is_none())
             .map(|(id, binding)| (Box::from(id.as_str()), build(binding)))
+            .collect();
+        let sites = config
+            .credentials
+            .iter()
+            .filter_map(|(id, binding)| {
+                Some((Box::from(id.as_str()), Site::new(binding.relay.as_ref()?)))
+            })
             .collect();
         let listeners: FxHashMap<Box<str>, Binding> = config
             .listeners
@@ -258,6 +318,7 @@ impl Bindings {
         Self {
             credentials,
             listeners,
+            sites,
             unbound,
         }
     }
@@ -277,6 +338,21 @@ impl Bindings {
     #[must_use]
     pub fn binds(&self, principal: &Principal) -> bool {
         !std::ptr::eq(self.resolve(principal), &raw const self.unbound)
+    }
+
+    /// The site `principal` names, where it is a relay's credential.
+    #[must_use]
+    pub fn site(&self, principal: &Principal) -> Option<&Site> {
+        match principal {
+            Principal::Credential(id) => self.site_named(id),
+            Principal::Listener(_) | Principal::UnnamedCredential => None,
+        }
+    }
+
+    /// The site whose credential is `id`.
+    #[must_use]
+    pub fn site_named(&self, id: &str) -> Option<&Site> {
+        self.sites.get(id)
     }
 }
 
@@ -307,13 +383,18 @@ pub fn validate(config: &IngestBindingsConfig) -> Result<(), String> {
                  letter or digit"
             ));
         }
-        validate_binding(&format!("ingest_bindings.credentials.{id}"), binding)?;
+        // A relay's own checks are in `crate::relay`.
+        if binding.relay.is_none() {
+            validate_binding(&format!("ingest_bindings.credentials.{id}"), binding)?;
+        }
     }
     for (listener, binding) in &config.listeners {
-        validate_binding(
-            &format!("ingest_bindings.listeners.{}", listener.label()),
-            binding,
-        )?;
+        if binding.relay.is_none() {
+            validate_binding(
+                &format!("ingest_bindings.listeners.{}", listener.label()),
+                binding,
+            )?;
+        }
     }
     Ok(())
 }
@@ -347,6 +428,7 @@ mod tests {
         OrgBinding {
             orgs: orgs.iter().map(ToString::to_string).collect(),
             default_org: default_org.map(ToString::to_string),
+            relay: None,
         }
     }
 
@@ -451,6 +533,7 @@ mod tests {
             "lumberjack",
             "gelf",
             "one_way_udp",
+            "kafka_in",
             "netflow",
             "sflow",
         ] {

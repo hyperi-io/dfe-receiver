@@ -69,6 +69,7 @@ pub fn config() -> Config {
         OrgBinding {
             orgs: vec![ORG.to_string()],
             default_org: None,
+            relay: None,
         },
     );
     config.destinations.default = "loader".into();

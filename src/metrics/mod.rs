@@ -1152,7 +1152,7 @@ const RECEIVER_SERIES: &[SeriesSpec] = &[
         "receiver_messages_waiting",
         MetricType::Gauge,
         &["transport"],
-        "GELF, Fluent Forward and one-way UDP messages read whole that wait for memory",
+        "GELF, Fluent Forward and one-way UDP messages, and Kafka blocks, read whole that wait for memory",
     ),
     (
         "receiver_auth_failures_total",
@@ -1304,6 +1304,72 @@ const RECEIVER_SERIES: &[SeriesSpec] = &[
         MetricType::Counter,
         &[],
         "Records whose event.original / log.original copy of the raw line was removed because message holds the same text (not when tagged preserve_original_event)",
+    ),
+    (
+        crate::relay::metrics::STORED,
+        MetricType::Counter,
+        &["site"],
+        "Records of a relay's blocks delivered, by site",
+    ),
+    (
+        crate::relay::metrics::DEAD_LETTERED,
+        MetricType::Counter,
+        &["site", "reason"],
+        "Records of a relay's blocks dead-lettered, by site and why",
+    ),
+    (
+        crate::relay::metrics::LETTERS,
+        MetricType::Counter,
+        &["site"],
+        "Records a relay's site had dead-lettered itself, by site",
+    ),
+    (
+        crate::relay::metrics::REFUSED,
+        MetricType::Counter,
+        &["site", "reason"],
+        "Blocks of a relay refused whole, by site and why",
+    ),
+    (
+        crate::relay::metrics::LAST_STORED,
+        MetricType::Gauge,
+        &["site"],
+        "When a relay's last stored block arrived, in epoch seconds, by site",
+    ),
+    (
+        crate::relay::metrics::LAST_CONTACT,
+        MetricType::Gauge,
+        &["site"],
+        "When a relay's credential last signed in, in epoch seconds and 0 until it has, by site",
+    ),
+    (
+        crate::relay::metrics::SITE_OLDEST,
+        MetricType::Gauge,
+        &["site"],
+        "Age of the oldest record a relay's site has waiting, as the site sent it",
+    ),
+    (
+        crate::relay::metrics::SITE_LAST_STORED,
+        MetricType::Gauge,
+        &["site"],
+        "When a relay's site last had a block confirmed, in epoch seconds, as the site sent it",
+    ),
+    (
+        crate::relay::metrics::SITE_QUEUE,
+        MetricType::Gauge,
+        &["site"],
+        "Bytes waiting in the queue of a relay's site, as the site sent it",
+    ),
+    (
+        crate::relay::metrics::SITE_DISK_FREE,
+        MetricType::Gauge,
+        &["site"],
+        "Bytes the queue of a relay's site can still take, as the site sent it",
+    ),
+    (
+        crate::relay::metrics::SITE_SET_ASIDE,
+        MetricType::Gauge,
+        &["site"],
+        "Records a relay's site has set aside, as the site sent it",
     ),
     (
         "usage_ingested_bytes_total",
@@ -1588,16 +1654,29 @@ pub(crate) mod testing {
     }
 
     /// Sums each counter across its label sets, as a `sum()` over the name reads it,
-    /// and keeps a `reason` label apart.
+    /// and keeps a `reason` label apart. Holds each gauge by all its labels.
     ///
     /// Install it with `metrics::set_default_local_recorder` before the metrics
     /// are built: a metric group binds its handles when it is built.
     #[derive(Default)]
     pub(crate) struct CounterTotals {
         counters: Mutex<HashMap<String, Arc<AtomicU64>>>,
+        gauges: Mutex<HashMap<String, Arc<AtomicU64>>>,
     }
 
     impl CounterTotals {
+        /// Every gauge recorded, as `name{label="value"}`, and what it holds.
+        #[cfg(feature = "otlp")]
+        pub(crate) fn gauges(&self) -> std::collections::BTreeMap<String, f64> {
+            self.gauges
+                .lock()
+                .iter()
+                .map(|(series, cell)| {
+                    (series.clone(), f64::from_bits(cell.load(Ordering::Relaxed)))
+                })
+                .collect()
+        }
+
         /// What counter `name` holds, 0 when nothing recorded it.
         pub(crate) fn total(&self, name: &str) -> u64 {
             self.counters
@@ -1658,8 +1737,14 @@ pub(crate) mod testing {
             metrics::Counter::from_arc(cell)
         }
 
-        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
-            metrics::Gauge::noop()
+        fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            let labels: Vec<String> = key
+                .labels()
+                .map(|label| format!("{}={:?}", label.key(), label.value()))
+                .collect();
+            let series = format!("{}{{{}}}", key.name(), labels.join(","));
+            let cell = Arc::clone(self.gauges.lock().entry(series).or_default());
+            metrics::Gauge::from_arc(cell)
         }
 
         fn register_histogram(
@@ -1775,12 +1860,36 @@ mod tests {
         let (mut recorded, bound) = recorded_names();
         assert_eq!(
             bound,
-            ["SEND_FAILURES_TOTAL", "self.name"]
-                .map(ToString::to_string)
-                .into(),
+            [
+                "DEAD_LETTERED",
+                "LAST_CONTACT",
+                "LAST_STORED",
+                "LETTERS",
+                "REFUSED",
+                "SEND_FAILURES_TOTAL",
+                "STORED",
+                "gauge",
+                "self.name"
+            ]
+            .map(ToString::to_string)
+            .into(),
             "a metric named through a new binding needs a place in this test"
         );
         recorded.insert(crate::sink::grpc::SEND_FAILURES_TOTAL.to_string());
+        {
+            use crate::relay::metrics::{
+                DEAD_LETTERED, LAST_CONTACT, LAST_STORED, LETTERS, REFUSED, SITE_GAUGES, STORED,
+            };
+            let relay = [
+                DEAD_LETTERED,
+                LAST_CONTACT,
+                LAST_STORED,
+                LETTERS,
+                REFUSED,
+                STORED,
+            ];
+            recorded.extend(relay.into_iter().chain(SITE_GAUGES).map(str::to_string));
+        }
         recorded.extend(flow_adapter_names());
         assert!(recorded.len() > 30, "the scan found {recorded:?}");
 

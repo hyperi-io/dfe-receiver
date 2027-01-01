@@ -19,6 +19,7 @@
 
 use bytes::Bytes;
 use data_encoding::HEXLOWER;
+use scalo::transport::otlp::iter_log_rows;
 use serde::ser::SerializeMap;
 
 use super::pb;
@@ -93,7 +94,10 @@ fn any_value_to_string_value(av: &pb::common::v1::AnyValue) -> serde_json::Value
             pb::common::v1::any_value::Value::ArrayValue(_)
             | pb::common::v1::any_value::Value::KvlistValue(_),
         ) => serde_json::Value::String(any_value_to_json(av).to_string()),
-        None => serde_json::Value::String(String::new()),
+        // An index into a profile's own strings, which no other signal has.
+        Some(pb::common::v1::any_value::Value::StringValueStrindex(_)) | None => {
+            serde_json::Value::String(String::new())
+        }
     }
 }
 
@@ -129,22 +133,26 @@ fn any_value_to_json(av: &pb::common::v1::AnyValue) -> serde_json::Value {
                 .collect();
             serde_json::Value::Object(map)
         }
-        None => serde_json::Value::Null,
+        Some(pb::common::v1::any_value::Value::StringValueStrindex(_)) | None => {
+            serde_json::Value::Null
+        }
     }
 }
 
-/// Extract the `service.name` from resource attributes (used by HyperDX schema).
+/// The resource's `service.name`, its last value where the key repeats, which is
+/// the one the attribute map keeps.
 fn extract_service_name(resource: Option<&pb::resource::v1::Resource>) -> String {
     resource
         .and_then(|r| {
             r.attributes
                 .iter()
-                .find(|kv| kv.key == "service.name")
+                .rfind(|kv| kv.key == "service.name")
                 .and_then(|kv| kv.value.as_ref())
-                .and_then(|av| match &av.value {
-                    Some(pb::common::v1::any_value::Value::StringValue(s)) => Some(s.clone()),
-                    _ => None,
-                })
+                .map(any_value_to_string_value)
+        })
+        .and_then(|name| match name {
+            serde_json::Value::String(name) => Some(name),
+            _ => None,
         })
         .unwrap_or_default()
 }
@@ -169,9 +177,24 @@ pub fn convert_logs(
     mode: OtlpMode,
 ) -> Result<Vec<Bytes>> {
     let mut rows = Rows::default();
+    let failed = |e| Error::Validation(format!("OTLP log serialisation failed: {e}"));
+
+    if mode == OtlpMode::HyperDx {
+        let scopes = request.resource_logs.iter().flat_map(|r| &r.scope_logs);
+        let logs = scopes.flat_map(|scope| &scope.log_records);
+        for (mut row, log) in iter_log_rows(request).zip(logs) {
+            // The row holds only the low byte of the number.
+            if row.severity_text.is_empty()
+                && let Ok(number) = u8::try_from(log.severity_number)
+            {
+                severity_name(number).clone_into(&mut row.severity_text);
+            }
+            rows.push(&row).map_err(failed)?;
+        }
+        return Ok(rows.into_records());
+    }
 
     for resource_logs in &request.resource_logs {
-        let service_name = extract_service_name(resource_logs.resource.as_ref());
         let resource_attrs = resource_attributes_map(resource_logs.resource.as_ref());
 
         for scope_logs in &resource_logs.scope_logs {
@@ -179,78 +202,13 @@ pub fn convert_logs(
             let scope_version = scope_logs.scope.as_ref().map_or("", |s| s.version.as_str());
 
             for log in &scope_logs.log_records {
-                let json = match mode {
-                    OtlpMode::HyperDx => log_to_hyperdx_json(
-                        log,
-                        &service_name,
-                        &resource_attrs,
-                        scope_name,
-                        scope_version,
-                    ),
-                    OtlpMode::Generic => {
-                        log_to_generic_json(log, &resource_attrs, scope_name, scope_version)
-                    }
-                };
-
-                rows.push(&json).map_err(|e| {
-                    Error::Validation(format!("OTLP log serialisation failed: {e}"))
-                })?;
+                let json = log_to_generic_json(log, &resource_attrs, scope_name, scope_version);
+                rows.push(&json).map_err(failed)?;
             }
         }
     }
 
     Ok(rows.into_records())
-}
-
-/// Convert a single OTLP log record to HyperDX-compatible JSON.
-///
-/// Schema matches `otel_logs` ClickHouse table (OTel ClickHouse exporter):
-/// Timestamp, ObservedTimestamp, TraceId, SpanId, SeverityText,
-/// SeverityNumber, Body, ServiceName, LogAttributes, ResourceAttributes,
-/// ScopeName, ScopeVersion
-fn log_to_hyperdx_json(
-    log: &pb::logs::v1::LogRecord,
-    service_name: &str,
-    resource_attrs: &serde_json::Map<String, serde_json::Value>,
-    scope_name: &str,
-    scope_version: &str,
-) -> serde_json::Value {
-    let body = log
-        .body
-        .as_ref()
-        .map_or(serde_json::Value::String(String::new()), |av| {
-            // Body is stored as string in HyperDX schema
-            any_value_to_string_value(av)
-        });
-
-    let severity_text = if log.severity_text.is_empty() {
-        severity_number_to_text(log.severity_number)
-    } else {
-        log.severity_text.clone()
-    };
-
-    // An unset event time takes the observed time, as the OTel ClickHouse
-    // exporter does: otel_logs.Timestamp has no default.
-    let event_nanos = if log.time_unix_nano == 0 {
-        log.observed_time_unix_nano
-    } else {
-        log.time_unix_nano
-    };
-
-    serde_json::json!({
-        "Timestamp": nanos_to_ch_datetime(event_nanos),
-        "ObservedTimestamp": nanos_to_ch_datetime(log.observed_time_unix_nano),
-        "TraceId": HEXLOWER.encode(&log.trace_id),
-        "SpanId": HEXLOWER.encode(&log.span_id),
-        "SeverityText": severity_text,
-        "SeverityNumber": log.severity_number,
-        "Body": body,
-        "ServiceName": service_name,
-        "LogAttributes": attributes_to_map(&log.attributes),
-        "ResourceAttributes": resource_attrs,
-        "ScopeName": scope_name,
-        "ScopeVersion": scope_version,
-    })
 }
 
 /// Convert a single OTLP log record to generic JSON envelope.
@@ -281,16 +239,16 @@ fn log_to_generic_json(
     })
 }
 
-/// Map severity number to text.
-fn severity_number_to_text(n: i32) -> String {
-    match n {
-        1..=4 => "TRACE".to_string(),
-        5..=8 => "DEBUG".to_string(),
-        9..=12 => "INFO".to_string(),
-        13..=16 => "WARN".to_string(),
-        17..=20 => "ERROR".to_string(),
-        21..=24 => "FATAL".to_string(),
-        _ => String::new(),
+/// The name of a severity number's band, empty outside 1 to 24.
+fn severity_name(number: u8) -> &'static str {
+    match number {
+        1..=4 => "TRACE",
+        5..=8 => "DEBUG",
+        9..=12 => "INFO",
+        13..=16 => "WARN",
+        17..=20 => "ERROR",
+        21..=24 => "FATAL",
+        _ => "",
     }
 }
 
@@ -1007,13 +965,6 @@ mod tests {
     }
 
     #[test]
-    fn test_severity_number_to_text() {
-        assert_eq!(severity_number_to_text(9), "INFO");
-        assert_eq!(severity_number_to_text(17), "ERROR");
-        assert_eq!(severity_number_to_text(0), "");
-    }
-
-    #[test]
     fn test_any_value_to_string_value() {
         let av = pb::common::v1::AnyValue {
             value: Some(pb::common::v1::any_value::Value::StringValue(
@@ -1038,6 +989,7 @@ mod tests {
                         values: vec![pb::common::v1::KeyValue {
                             key: "k".to_string(),
                             value: Some(value),
+                            ..Default::default()
                         }],
                     },
                 )),
@@ -1073,67 +1025,6 @@ mod tests {
         };
         let result = any_value_to_string_value(&av);
         assert_eq!(result, serde_json::Value::String("42".to_string()));
-    }
-
-    #[test]
-    fn test_convert_logs_hyperdx_mode() {
-        let request = pb::collector::logs::v1::ExportLogsServiceRequest {
-            resource_logs: vec![pb::logs::v1::ResourceLogs {
-                resource: Some(pb::resource::v1::Resource {
-                    attributes: vec![pb::common::v1::KeyValue {
-                        key: "service.name".to_string(),
-                        value: Some(pb::common::v1::AnyValue {
-                            value: Some(pb::common::v1::any_value::Value::StringValue(
-                                "test-service".to_string(),
-                            )),
-                        }),
-                    }],
-                    dropped_attributes_count: 0,
-                }),
-                scope_logs: vec![pb::logs::v1::ScopeLogs {
-                    scope: Some(pb::common::v1::InstrumentationScope {
-                        name: "my-lib".to_string(),
-                        version: "1.0".to_string(),
-                        attributes: vec![],
-                        dropped_attributes_count: 0,
-                    }),
-                    log_records: vec![pb::logs::v1::LogRecord {
-                        time_unix_nano: 1_771_459_200_000_000_000,
-                        observed_time_unix_nano: 1_771_459_200_000_000_000,
-                        severity_number: 9, // INFO
-                        severity_text: "INFO".to_string(),
-                        body: Some(pb::common::v1::AnyValue {
-                            value: Some(pb::common::v1::any_value::Value::StringValue(
-                                "Test log message".to_string(),
-                            )),
-                        }),
-                        attributes: vec![],
-                        dropped_attributes_count: 0,
-                        flags: 0,
-                        trace_id: vec![0u8; 16],
-                        span_id: vec![0u8; 8],
-                        event_name: String::new(),
-                    }],
-                    schema_url: String::new(),
-                }],
-                schema_url: String::new(),
-            }],
-        };
-
-        let payloads = convert_logs(&request, OtlpMode::HyperDx).unwrap();
-        assert_eq!(payloads.len(), 1);
-
-        let json: serde_json::Value = serde_json::from_slice(&payloads[0]).unwrap();
-        assert_eq!(json["ServiceName"], "test-service");
-        assert_eq!(json["SeverityText"], "INFO");
-        assert_eq!(json["ScopeName"], "my-lib");
-        assert_eq!(json["Body"], "Test log message");
-        assert!(
-            json["Timestamp"]
-                .as_str()
-                .unwrap()
-                .starts_with("2026-02-19")
-        );
     }
 
     #[test]
@@ -1258,6 +1149,7 @@ mod tests {
                     value: Some(AnyValue {
                         value: Some(Value::StringValue("deep".to_string())),
                     }),
+                    ..Default::default()
                 }],
             })),
         };
@@ -1268,149 +1160,69 @@ mod tests {
 
     // ---- Logs: hyperdx mode with attributes ----
 
-    #[test]
-    fn test_convert_logs_hyperdx_with_attributes_and_trace() {
-        let trace_id = vec![1u8; 16];
-        let span_id = vec![2u8; 8];
-        let request = pb::collector::logs::v1::ExportLogsServiceRequest {
-            resource_logs: vec![pb::logs::v1::ResourceLogs {
-                resource: Some(pb::resource::v1::Resource {
-                    attributes: vec![
-                        pb::common::v1::KeyValue {
-                            key: "service.name".to_string(),
-                            value: Some(pb::common::v1::AnyValue {
-                                value: Some(pb::common::v1::any_value::Value::StringValue(
-                                    "api".to_string(),
-                                )),
-                            }),
-                        },
-                        pb::common::v1::KeyValue {
-                            key: "deployment.environment".to_string(),
-                            value: Some(pb::common::v1::AnyValue {
-                                value: Some(pb::common::v1::any_value::Value::StringValue(
-                                    "prod".to_string(),
-                                )),
-                            }),
-                        },
-                    ],
-                    dropped_attributes_count: 0,
-                }),
-                scope_logs: vec![pb::logs::v1::ScopeLogs {
-                    scope: None,
-                    log_records: vec![pb::logs::v1::LogRecord {
-                        time_unix_nano: 1_771_459_200_000_000_000,
-                        observed_time_unix_nano: 1_771_459_200_000_000_000,
-                        severity_number: 17,
-                        severity_text: "ERROR".to_string(),
-                        body: Some(pb::common::v1::AnyValue {
-                            value: Some(pb::common::v1::any_value::Value::StringValue(
-                                "db timeout".to_string(),
-                            )),
-                        }),
-                        attributes: vec![pb::common::v1::KeyValue {
-                            key: "error.code".to_string(),
-                            value: Some(pb::common::v1::AnyValue {
-                                value: Some(pb::common::v1::any_value::Value::IntValue(500)),
-                            }),
-                        }],
-                        dropped_attributes_count: 0,
-                        flags: 1,
-                        trace_id,
-                        span_id,
-                        event_name: "db.query".to_string(),
-                    }],
-                    schema_url: String::new(),
-                }],
-                schema_url: String::new(),
-            }],
-        };
-
-        let payloads = convert_logs(&request, OtlpMode::HyperDx).unwrap();
-        assert_eq!(payloads.len(), 1);
-        let json: serde_json::Value = serde_json::from_slice(&payloads[0]).unwrap();
-
-        // Trace correlation fields should be hex-encoded
-        let tid = json["TraceId"].as_str().unwrap();
-        let sid = json["SpanId"].as_str().unwrap();
-        assert_eq!(tid.len(), 32, "TraceId should be 32 hex chars: {tid}");
-        assert_eq!(sid.len(), 16, "SpanId should be 16 hex chars: {sid}");
-        assert_eq!(json["ServiceName"], "api");
-        assert_eq!(json["SeverityText"], "ERROR");
+    fn lines(payloads: &[Bytes]) -> Vec<serde_json::Value> {
+        payloads
+            .iter()
+            .map(|payload| serde_json::from_slice(payload).unwrap())
+            .collect()
     }
 
+    /// The `instr` bench's export and the rows its fixture says it makes.
     #[test]
-    fn test_convert_logs_hyperdx_timestamp_falls_back_to_observed() {
-        const EVENT: u64 = 1_771_459_200_000_000_000;
-        const OBSERVED: u64 = 1_771_459_260_500_000_000;
-        // (time_unix_nano, observed_time_unix_nano, nanos Timestamp should carry)
-        let cases = [
-            (EVENT, OBSERVED, EVENT),
-            (0, OBSERVED, OBSERVED),
-            (EVENT, 0, EVENT),
-            (0, 0, 0),
-        ];
-        for (time, observed, expected) in cases {
-            let request = pb::collector::logs::v1::ExportLogsServiceRequest {
-                resource_logs: vec![pb::logs::v1::ResourceLogs {
-                    resource: None,
-                    scope_logs: vec![pb::logs::v1::ScopeLogs {
-                        scope: None,
-                        log_records: vec![pb::logs::v1::LogRecord {
-                            time_unix_nano: time,
-                            observed_time_unix_nano: observed,
-                            ..Default::default()
-                        }],
-                        schema_url: String::new(),
-                    }],
-                    schema_url: String::new(),
-                }],
-            };
-            let payloads = convert_logs(&request, OtlpMode::HyperDx).unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&payloads[0]).unwrap();
-            assert_eq!(
-                json["Timestamp"],
-                nanos_to_ch_datetime(expected),
-                "time {time}, observed {observed}"
-            );
-            assert_eq!(json["ObservedTimestamp"], nanos_to_ch_datetime(observed));
+    fn an_export_is_one_otel_logs_row_a_record() {
+        let export = include_bytes!("../../../benches/instr/fixtures/w4/logs.binpb");
+        let rows = include_str!("../../../benches/instr/fixtures/w4/converted.ndjson");
+        let request = prost::Message::decode(&export[..]).unwrap();
+        let expected: Vec<serde_json::Value> = rows
+            .lines()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+        let made = convert_logs(&request, OtlpMode::HyperDx).unwrap();
+        assert_eq!(lines(&made), expected);
+    }
+
+    /// The exporter leaves an unsent `SeverityText` empty, and this one names it.
+    #[test]
+    fn a_log_row_names_a_severity_sent_as_a_number() {
+        for (number, sent, want) in [
+            (0, "", ""),
+            (1, "", "TRACE"),
+            (4, "", "TRACE"),
+            (5, "", "DEBUG"),
+            (9, "", "INFO"),
+            (13, "", "WARN"),
+            (17, "", "ERROR"),
+            (21, "", "FATAL"),
+            (24, "", "FATAL"),
+            (25, "", ""),
+            (265, "", ""),
+            (-1, "", ""),
+            (17, "crit", "crit"),
+        ] {
+            let mut request = one_log_request();
+            let log = &mut request.resource_logs[0].scope_logs[0].log_records[0];
+            log.severity_number = number;
+            log.severity_text = sent.to_owned();
+            let made = convert_logs(&request, OtlpMode::HyperDx).unwrap();
+            assert_eq!(lines(&made)[0]["SeverityText"], want, "{number} {sent:?}");
         }
     }
 
     #[test]
-    fn test_convert_logs_multiple_records() {
-        // Multiple scope_logs x multiple log_records -> multiple payloads
-        let make_log = |body: &str| pb::logs::v1::LogRecord {
-            time_unix_nano: 1_771_459_200_000_000_000,
-            observed_time_unix_nano: 0,
-            severity_number: 9,
-            severity_text: "INFO".to_string(),
-            body: Some(pb::common::v1::AnyValue {
-                value: Some(pb::common::v1::any_value::Value::StringValue(
-                    body.to_string(),
-                )),
-            }),
-            attributes: vec![],
-            dropped_attributes_count: 0,
-            flags: 0,
-            trace_id: vec![],
-            span_id: vec![],
-            event_name: String::new(),
-        };
-
-        let request = pb::collector::logs::v1::ExportLogsServiceRequest {
-            resource_logs: vec![pb::logs::v1::ResourceLogs {
-                resource: None,
-                scope_logs: vec![pb::logs::v1::ScopeLogs {
-                    scope: None,
-                    log_records: vec![make_log("one"), make_log("two"), make_log("three")],
-                    schema_url: String::new(),
-                }],
-                schema_url: String::new(),
-            }],
-        };
-
-        let payloads = convert_logs(&request, OtlpMode::HyperDx).unwrap();
-        assert_eq!(payloads.len(), 3);
+    fn a_service_name_that_is_a_number_is_kept_as_text() {
+        let mut request = one_log_request();
+        let resource = request.resource_logs[0].resource.get_or_insert_default();
+        for value in [
+            pb::common::v1::any_value::Value::StringValue("a".into()),
+            pb::common::v1::any_value::Value::IntValue(5),
+        ] {
+            resource.attributes.push(pb::common::v1::KeyValue {
+                key: "service.name".into(),
+                value: Some(pb::common::v1::AnyValue { value: Some(value) }),
+                ..Default::default()
+            });
+        }
+        assert_eq!(extract_service_name(Some(resource)), "5");
     }
 
     #[test]
@@ -1429,15 +1241,20 @@ mod tests {
         let request = pb::collector::trace::v1::ExportTraceServiceRequest {
             resource_spans: vec![pb::trace::v1::ResourceSpans {
                 resource: Some(pb::resource::v1::Resource {
-                    attributes: vec![pb::common::v1::KeyValue {
-                        key: "service.name".to_string(),
-                        value: Some(pb::common::v1::AnyValue {
-                            value: Some(pb::common::v1::any_value::Value::StringValue(
-                                "my-service".to_string(),
-                            )),
-                        }),
-                    }],
+                    // The last value of a repeated key is the one stored.
+                    attributes: ["first", "my-service"]
+                        .map(|name| pb::common::v1::KeyValue {
+                            key: "service.name".to_string(),
+                            value: Some(pb::common::v1::AnyValue {
+                                value: Some(pb::common::v1::any_value::Value::StringValue(
+                                    name.to_string(),
+                                )),
+                            }),
+                            ..Default::default()
+                        })
+                        .to_vec(),
                     dropped_attributes_count: 0,
+                    ..Default::default()
                 }),
                 scope_spans: vec![pb::trace::v1::ScopeSpans {
                     scope: None,
@@ -1577,22 +1394,6 @@ mod tests {
         let precise = nanos_to_rfc3339(1_771_459_200_123_456_789);
         // Should include fractional seconds
         assert!(precise.contains("123456789") || precise.contains(".123"));
-    }
-
-    #[test]
-    fn test_severity_number_range() {
-        // Known mappings
-        assert_eq!(severity_number_to_text(1), "TRACE");
-        assert_eq!(severity_number_to_text(5), "DEBUG");
-        assert_eq!(severity_number_to_text(9), "INFO");
-        assert_eq!(severity_number_to_text(13), "WARN");
-        assert_eq!(severity_number_to_text(17), "ERROR");
-        assert_eq!(severity_number_to_text(21), "FATAL");
-
-        // Unknown / unspecified returns empty
-        assert_eq!(severity_number_to_text(0), "");
-        // Out-of-range (OTLP defines 1..=24) should not panic
-        let _ = severity_number_to_text(255);
     }
 
     // =========================================================================

@@ -38,6 +38,7 @@ use crate::config::{RawCapture, SplunkHecConfig, autoparse};
 use crate::error::{Error, RETRY_AFTER_SECS, Result};
 use crate::metrics::Metrics;
 use crate::pipeline::{Acks, BatchOutcome, PipelineState};
+use crate::relay::gate::Gate;
 use crate::server::auth::{TokenAuth, principal_or_listener};
 use crate::server::autoparse::Autoparser;
 use crate::server::charged::{count_refusal, hold_parsed, take_here};
@@ -124,7 +125,7 @@ impl ProtocolHandler for SplunkHecHandler {
 
 /// Standard HEC JSON response.
 #[derive(Debug, Serialize)]
-struct HecResponse {
+pub(crate) struct HecResponse {
     text: String,
     code: i32,
 }
@@ -298,16 +299,15 @@ async fn run_hec_server(
     bound: &BoundAddr,
 ) -> Result<()> {
     // Create auth state (reuse HTTP handler's bearer token loading)
-    let handshake = Handshake::of(&config.tls);
-    let auth_state = create_auth_state(&config.auth, handshake).await?;
-    crate::server::http::spawn_auth_reload_watcher(
+    let auth_state = create_auth_state(
         pipeline.shared_config(),
-        auth_state.clone(),
+        &config.auth,
         |config| &config.splunk_hec.auth,
-        handshake,
+        Handshake::of(&config.tls),
         TRANSPORT,
         shutdown.clone(),
-    );
+    )
+    .await?;
 
     // `server.ip_filter` and `server.rate_limit` govern the ingest surface, not
     // one port of it.
@@ -343,7 +343,7 @@ async fn run_hec_server(
         ))
         // Auth middleware -- validates Splunk/Bearer tokens via existing auth system
         .layer(axum::middleware::from_fn_with_state(
-            TokenAuth::new(auth_state, metrics.clone(), TRANSPORT),
+            TokenAuth::new(auth_state, metrics.clone(), TRANSPORT, Gate::of(&pipeline)),
             crate::server::auth::token_auth_middleware,
         ))
         .with_state(state);
@@ -624,7 +624,11 @@ fn decode_body(
 
 /// `GET /services/collector/health` -- Health check.
 async fn health_handler(State(state): State<HecState>) -> (StatusCode, Json<HecResponse>) {
-    if state.pipeline.is_ready() {
+    health(&state.pipeline)
+}
+
+pub(crate) fn health(pipeline: &PipelineState) -> (StatusCode, Json<HecResponse>) {
+    if pipeline.is_healthy() {
         (
             StatusCode::OK,
             Json(HecResponse {

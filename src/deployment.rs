@@ -140,7 +140,9 @@ pub fn contract() -> DeploymentContract {
                 .bound_from("flow.bind_address")
                 .public(),
         ],
-        // The config reloader takes an edit to each, so it needs no pod roll.
+        // The config reloader takes an edit to each, so it needs no pod roll. The one
+        // exception is a relay credential, which needs a restart where the pod started
+        // with settings `relay::Delivery` refuses.
         hot_paths: vec!["rules".into(), "ingest_bindings".into()],
         entrypoint_args: vec!["--config".into(), "/etc/dfe-receiver/config.yaml".into()],
         secrets: secrets(),
@@ -166,7 +168,7 @@ pub fn contract() -> DeploymentContract {
                 cpu_threshold: 80,
                 ..Default::default()
             })
-            // The receiver consumes no topic, so consumer lag says nothing about its load.
+            // The trigger reads one topic and group, and most receivers consume none.
             .with_kafka_trigger(KafkaLagTrigger::disabled()),
         ),
         // Reflectable config (scalo-rs#6): the derived JSON Schema of the full
@@ -184,7 +186,7 @@ pub fn contract() -> DeploymentContract {
                     value: "true".into(),
                 }),
             // Ungated: three dlq settings decide the file backend, and a gate reads one path.
-            WritablePath::new("dlq", DEFAULT_DLQ_FILE_PATH).size_limit("1Gi"),
+            WritablePath::new("dlq", DEFAULT_DLQ_FILE_PATH).size_limit("2Gi"),
         ],
         termination_grace_seconds: 45,
         resources: ResourcesContract {
@@ -203,7 +205,7 @@ pub fn contract() -> DeploymentContract {
 
 /// The config keys the contract advertises as the deployment default. Each
 /// value is read from `Config::default()`, so the two cannot drift.
-const DEFAULT_CONFIG_KEYS: [&str; 48] = [
+const DEFAULT_CONFIG_KEYS: [&str; 49] = [
     "/server/bind_address",
     "/server/max_body_size",
     "/server/max_request_memory",
@@ -233,6 +235,7 @@ const DEFAULT_CONFIG_KEYS: [&str; 48] = [
     "/gelf/bind_address",
     "/one_way_udp/enabled",
     "/one_way_udp/listen/address",
+    "/kafka_in/enabled",
     "/flow/enabled",
     "/flow/bind_address",
     "/flow/ports",
@@ -352,7 +355,7 @@ fn capabilities() -> Vec<scalo::deployment::Capability> {
             .maturity("stable")
             .children(vec![
                 ingest("http", "HTTP/JSON + NDJSON ingest (the ServerConfig endpoint)."),
-                ingest("grpc", "gRPC ingest (scalo Vector-compatible push service)."),
+                ingest("grpc", "gRPC ingest (Vector's protocol and scalo's own)."),
                 ingest("otlp", "OpenTelemetry OTLP logs/metrics/traces (feature-gated)."),
                 ingest("lumberjack", "Elastic Beats / Lumberjack v2 frames."),
                 ingest("splunk_hec", "Splunk HTTP Event Collector."),
@@ -361,6 +364,7 @@ fn capabilities() -> Vec<scalo::deployment::Capability> {
                 ingest("fluent", "Fluent Forward protocol."),
                 ingest("gelf", "Graylog Extended Log Format."),
                 ingest("one_way_udp", "scalo one-way UDP, for links with no path back."),
+                ingest("kafka_in", "Topics on a Kafka cluster, each record one JSON object."),
                 ingest("flow", "NetFlow v5/v9 + IPFIX + sFlow v5."),
                 ingest("webhook", "Generic authenticated webhook intake: POST /webhook/{caller}, per-caller HMAC or static-header auth, per-caller topic."),
                 ingest("wec", "Windows event collection: Windows hosts push their event logs under Group Policy, signed in with Kerberos or a machine certificate."),
@@ -383,6 +387,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use scalo::config::flat_env::ApplyFlatEnv;
+    use scalo::deployment::test_support::memory_quantity_bytes;
     use scalo::dlq::DlqMode;
 
     #[test]
@@ -657,12 +662,12 @@ mod tests {
             assert!(!mounted[0].persistent);
 
             // Kubernetes evicts a pod that writes past its volume's limit.
-            assert_eq!(mounted[0].size_limit, "1Gi");
+            let limit = memory_quantity_bytes(&mounted[0].size_limit).expect("a size limit");
             let write = dlq.file.write;
             // The open file is empty while a rotated one is copied to compress it.
             let files = u64::from(write.max_files.expect("a file count limit")) + 1;
             let most = files * write.max_bytes.expect("a file size limit");
-            assert!(most < 1 << 30, "{most} bytes of dead letters");
+            assert!(most < limit, "{most} bytes of dead letters");
         }
         assert_eq!(
             writing,

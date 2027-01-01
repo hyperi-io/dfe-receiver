@@ -53,12 +53,14 @@ const BESIDE_RECORDS: usize = 1000;
 /// Payload bytes past which that write takes no more of them.
 const BESIDE_BYTES: usize = 1024 * 1024;
 
-/// One record of a request, refused for good.
+/// One record of a request that goes to the DLQ and to no destination.
 #[derive(Debug)]
 pub(crate) struct Refusal {
     /// Its index in the request.
     record: usize,
-    reason: String,
+    pub(crate) reason: String,
+    /// What is written of a site's own dead letter, with the org it was held to.
+    letter: Option<Bytes>,
 }
 
 impl Refusal {
@@ -67,7 +69,25 @@ impl Refusal {
             Error::Validation(reason) | Error::Rejected(reason) => brief(reason),
             other => brief(other),
         };
-        Self { record, reason }
+        Self {
+            record,
+            reason,
+            letter: None,
+        }
+    }
+
+    /// Record `record`, a site's own dead letter, to be written as `payload`.
+    pub(crate) fn letter(record: usize, reason: String, payload: Bytes) -> Self {
+        Self {
+            record,
+            reason,
+            letter: Some(payload),
+        }
+    }
+
+    /// The index in the request of the record refused.
+    pub(crate) fn record(&self) -> usize {
+        self.record
     }
 }
 
@@ -121,7 +141,7 @@ pub(crate) enum DeadLetter {
     /// The DLQ holds the entry.
     Written,
     /// No DLQ backend can ever hold the entry, so it was dropped and counted
-    /// in `pipeline_dead_letters_dropped_total`.
+    /// in `pipeline_dead_letters_dropped_total`, unless kept as [`Keep::Held`].
     Unwritable,
 }
 
@@ -133,6 +153,8 @@ pub enum Keep {
     /// Its start where no backend holds all of it, because its sender was
     /// answered, or its protocol has no refusal, and nobody else has the record.
     Start,
+    /// The same, never dropped: its source keeps the record until it's written.
+    Held,
 }
 
 /// `entry` as the DLQ writes it, and why it can't be written, or not as much of
@@ -149,7 +171,7 @@ pub(crate) fn as_written(
         (None, Keep::Whole) if limit < bytes => {
             (entry, Some(DeadLetterReason::TooLarge { bytes, limit }))
         }
-        (Some(_), Keep::Start) => {
+        (Some(_), Keep::Start | Keep::Held) => {
             let entry = entry.truncate_to(DEFAULT_MAX_PAYLOAD_BYTES);
             let refusal = dlq.refusal(&entry);
             (entry, refusal)
@@ -182,7 +204,9 @@ pub(crate) async fn dead_letter_confirmed(
             Err(e) => return Err(e),
         },
     };
-    count_unwritable(&error, destination.as_deref());
+    if keep != Keep::Held {
+        count_unwritable(&error, destination.as_deref());
+    }
     Ok(DeadLetter::Unwritable)
 }
 
@@ -268,7 +292,7 @@ impl Rejects {
         let Some(dlq) = &self.dlq else {
             return Disposal::Dropped;
         };
-        let entry = DlqEntry::new("receiver", reason, payload);
+        let entry = sent_entry(&Bytes::from(payload), reason);
         match dead_letter_confirmed(dlq, entry, Keep::Start).await {
             Ok(DeadLetter::Written) => {
                 if let Some(metrics) = &self.metrics {
@@ -290,13 +314,18 @@ impl Rejects {
     ///
     /// # Errors
     ///
-    /// [`Error::Transport`] when the DLQ did not confirm a write.
+    /// [`Error::Transport`] when the DLQ did not confirm a write, or when `keep`
+    /// lets none be dropped and no backend can hold as much of one as it asks for.
     pub(crate) async fn set_aside_beside(
         &self,
         payloads: &[Bytes],
         refused: &[Refusal],
+        keep: Keep,
     ) -> Result<usize> {
         let Some(dlq) = &self.dlq else {
+            if keep == Keep::Held {
+                return Err(dlq_refused());
+            }
             if scalo::logger::log_sampled(&DROPPED_BESIDE, 100) {
                 error!(
                     records = refused.len(),
@@ -310,9 +339,17 @@ impl Rejects {
         let mut batch = Vec::new();
         let mut bytes = 0;
         for refusal in refused {
-            let entry = sent_entry(&payloads[refusal.record], &refusal.reason);
-            let (entry, unwritable) = as_written(dlq, entry, Keep::Start);
+            let entry = match &refusal.letter {
+                Some(letter) => entry("", letter, &refusal.reason),
+                None => sent_entry(&payloads[refusal.record], &refusal.reason),
+            };
+            let (entry, unwritable) = as_written(dlq, entry, keep);
             if let Some(unwritable) = unwritable {
+                if keep != Keep::Start {
+                    let refusal =
+                        format!("no dead letter queue holds enough of a record: {unwritable}");
+                    return Err(Error::Transport(refusal));
+                }
                 count_unwritable(&unwritable.to_string(), None);
                 dropped += 1;
                 continue;
@@ -320,23 +357,24 @@ impl Rejects {
             bytes += entry.payload.len();
             batch.push(entry);
             if batch.len() == BESIDE_RECORDS || bytes >= BESIDE_BYTES {
-                dropped += self.write_beside(dlq, std::mem::take(&mut batch)).await?;
+                let batch = std::mem::take(&mut batch);
+                dropped += self.write_beside(dlq, batch, keep).await?;
                 bytes = 0;
             }
         }
         if !batch.is_empty() {
-            dropped += self.write_beside(dlq, batch).await?;
+            dropped += self.write_beside(dlq, batch, keep).await?;
         }
         Ok(dropped)
     }
 
     /// Write `batch` and wait for the DLQ to hold it. Returns how many of it
     /// the broker refused for their size, which no retry can land.
-    async fn write_beside(&self, dlq: &Dlq, batch: Vec<DlqEntry>) -> Result<usize> {
+    async fn write_beside(&self, dlq: &Dlq, batch: Vec<DlqEntry>, keep: Keep) -> Result<usize> {
         let written = batch.len();
         let lost = match dlq.write_confirmed(batch).await {
             Ok(()) => 0,
-            Err(DlqError::Refused(refused)) => {
+            Err(DlqError::Refused(refused)) if keep != Keep::Held => {
                 for _ in 0..refused.len() {
                     count_unwritable("the broker refused it for its size", None);
                 }
@@ -362,7 +400,8 @@ impl Rejects {
     /// piece unreported, which counts as `Errored`, so the sender resends. With
     /// no DLQ, or one none of whose backends can hold the entry, the refusal is
     /// the sender's to hear: the piece reports `Dropped` and the error names the
-    /// record as refused for good.
+    /// record as refused for good. So it is with [`Keep::Held`] whatever the DLQ
+    /// answered, because the caller dead-letters the record by itself.
     ///
     /// # Errors
     ///
@@ -386,6 +425,12 @@ impl Rejects {
                 piece.report(DeliveryStatus::Rejected);
                 self.count(Disposal::DeadLettered, topic, payload, reason);
                 Ok(())
+            }
+            Ok(DeadLetter::Unwritable) | Err(_) if keep == Keep::Held => {
+                // Any answer but this has the whole request offered again.
+                piece.report(DeliveryStatus::Dropped);
+                self.count(Disposal::Refused, topic, payload, reason);
+                Err(Error::Rejected(reason.to_string()))
             }
             Ok(DeadLetter::Unwritable) => {
                 piece.report(DeliveryStatus::Dropped);
@@ -456,7 +501,7 @@ struct Claim {
 
 /// The DLQ entry for a record as its sender wrote it, naming no `_org_id`: a
 /// dead letter skips the clamp, so the sender's would stand.
-fn sent_entry(payload: &Bytes, reason: &str) -> DlqEntry {
+pub(crate) fn sent_entry(payload: &Bytes, reason: &str) -> DlqEntry {
     let claims = |record: &[u8]| {
         // A derived struct reads an array too, `[7]` as its first field.
         record.trim_ascii_start().starts_with(b"{")
@@ -705,6 +750,12 @@ mod tests {
             (r#"{"m":0}"#, r#"{"m":0}"#, false),
             (r#"{"_org_id":"victim""#, r#"{"_org_id":"victim""#, false),
             (twice, twice, false),
+            // Half a surrogate pair is no text, so nothing can be cut out of it.
+            (
+                r#"{"_org_id":"victim","s":"\ud800"}"#,
+                r#"{"_org_id":"victim","s":"\ud800""#,
+                true,
+            ),
             ("5", "5", false),
             ("[7]", "[7]", false),
             (&deep, &deep[..deep.len() - 1], true),
@@ -716,6 +767,19 @@ mod tests {
             let written = serde_json::to_value(&entry).unwrap();
             assert!(written.get("_org_id").is_none(), "{sent}: {written}");
         }
+    }
+
+    #[tokio::test]
+    async fn bytes_set_aside_name_no_sender_org() {
+        let dir = tempfile::tempdir().unwrap();
+        let rejects = Rejects::new(Some(file_dlq(dir.path())), None);
+        let sent = br#"{"_org_id":"victim","m":0}"#.to_vec();
+        let disposal = rejects.set_aside(sent, "unreadable").await;
+        assert_eq!(disposal, Disposal::DeadLettered);
+        let written = std::fs::read_to_string(dir.path().join("receiver/dlq.ndjson")).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(entry["_json"], serde_json::json!({"m": 0}));
+        assert_eq!(entry.get("_org_id"), None, "{written}");
     }
 
     #[tokio::test]
@@ -796,7 +860,9 @@ mod tests {
                 written: AtomicU64::new(0),
             }));
 
-        let failed = rejects.set_aside_beside(&payloads, &refused).await;
+        let failed = rejects
+            .set_aside_beside(&payloads, &refused, Keep::Start)
+            .await;
 
         assert!(failed.unwrap_err().is_retryable());
         assert_eq!(metrics.get_messages_dlq(), BESIDE_RECORDS as u64);
@@ -816,7 +882,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let metrics = Arc::new(Metrics::default());
         let rejects = Rejects::new(Some(file_dlq(dir.path())), Some(Arc::clone(&metrics)));
-        let dropped = rejects.set_aside_beside(&payloads, &refused).await.unwrap();
+        let dropped = rejects
+            .set_aside_beside(&payloads, &refused, Keep::Start)
+            .await
+            .unwrap();
         assert_eq!(dropped, 0);
         assert_eq!(metrics.get_messages_dlq(), records as u64);
         let written = std::fs::read_to_string(dir.path().join("receiver/dlq.ndjson")).unwrap();
@@ -828,7 +897,9 @@ mod tests {
 
         let refusing = tempfile::tempdir().unwrap();
         let rejects = Rejects::new(Some(refusing_dlq(refusing.path())), None);
-        let failed = rejects.set_aside_beside(&payloads, &refused).await;
+        let failed = rejects
+            .set_aside_beside(&payloads, &refused, Keep::Start)
+            .await;
         assert!(failed.unwrap_err().is_retryable());
     }
 
@@ -889,6 +960,8 @@ mod tests {
             (Keep::Start, false, false),
             (Keep::Whole, true, true),
             (Keep::Whole, false, true),
+            (Keep::Held, true, false),
+            (Keep::Held, false, false),
         ] {
             let recorder = CountedKeys::default();
             let result = counted(&recorder, async {
@@ -973,10 +1046,77 @@ mod tests {
                 .dispose_held("events", &payload, "too large", piece, keep)
                 .await;
             assert_eq!(disposed.is_ok(), taken, "{keep:?}: {disposed:?}");
+            let refusal = Refusal::new(0, &Error::Validation("too large".into()));
+            let beside = rejects
+                .set_aside_beside(std::slice::from_ref(&payload), &[refusal], keep)
+                .await;
+            assert_eq!(beside.ok(), taken.then_some(0), "{keep:?}");
         }
         let written = std::fs::read_to_string(dir.path().join("receiver/dlq.ndjson")).unwrap();
+        // Each entry fills a file, so this is the last one written.
         let entry: DlqEntry = serde_json::from_str(written.trim_end()).unwrap();
         assert_eq!(entry.payload.len(), cap);
+    }
+
+    /// The smallest file a relay credential is accepted with holds a site's
+    /// largest dead letter with its org and source, even as base64.
+    #[cfg(feature = "otlp")]
+    #[tokio::test]
+    async fn the_smallest_relay_file_holds_a_full_size_letter() {
+        use crate::relay::outbound::dead_letter;
+        use crate::relay::site::MAX_RECORD;
+
+        const SMALLEST: u64 = 1_234_264;
+        // A byte short of the letter alone.
+        const TOO_SMALL: u64 = 1_232_895;
+        // Four bytes each, more than a site's reason keeps.
+        let reason = "\u{10348}".repeat(200);
+        let plain = dead_letter(&vec![b'"'; MAX_RECORD], &reason, Some("acme"), Some("web"));
+        // One nested past what scalo files as JSON is written as base64.
+        let nested = format!(
+            r#"{{"_dead_letter":"{reason}","a":{}{},"_raw":""}}"#,
+            "[".repeat(MAX_PARSE_DEPTH - 1),
+            "]".repeat(MAX_PARSE_DEPTH - 1)
+        );
+        let quotes = r#"\""#.repeat((MAX_RECORD - nested.len()) / 2);
+        let nested = Bytes::from(nested.replace(r#""_raw":"""#, &format!(r#""_raw":"{quotes}""#)));
+        for (name, letter) in [("plain", plain.payload), ("nested", nested)] {
+            assert!(letter.len() + 1 >= MAX_RECORD, "{name}: {}", letter.len());
+            for (file_max_bytes, taken) in [(SMALLEST, true), (TOO_SMALL, false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let config = crate::config::DlqConfig {
+                    mode: "file_only".to_string(),
+                    file_path: dir.path().display().to_string(),
+                    file_max_bytes,
+                    ..crate::config::DlqConfig::default()
+                }
+                .to_scalo_config(&crate::config::WecConfig::default());
+                let dlq = Dlq::spawn(&config, "receiver", None, CancellationToken::new()).unwrap();
+                let refusal = Refusal::letter(0, format!("site site-a: {reason}"), letter.clone());
+                let beside = Rejects::new(Some(Arc::new(dlq)), None)
+                    .set_aside_beside(std::slice::from_ref(&letter), &[refusal], Keep::Whole)
+                    .await;
+                assert_eq!(
+                    beside.is_ok(),
+                    taken,
+                    "{name}, {file_max_bytes}: {beside:?}"
+                );
+                if taken {
+                    let written = dir.path().join("receiver/dlq.ndjson");
+                    let written = std::fs::read_to_string(written).unwrap();
+                    assert!(
+                        written.len() as u64 <= file_max_bytes,
+                        "{name}: {}",
+                        written.len()
+                    );
+                    let entry: DlqEntry = serde_json::from_str(written.trim_end()).unwrap();
+                    assert!(entry.payload == letter && !entry.truncated, "{name}");
+                    let line: serde_json::Value = serde_json::from_str(&written).unwrap();
+                    let labels = [&line["_org_id"], &line["_source"]];
+                    assert!(name != "plain" || labels == ["acme", "web"], "{labels:?}");
+                }
+            }
+        }
     }
 
     /// The file backend holds a record Kafka's cap would cut whole.
