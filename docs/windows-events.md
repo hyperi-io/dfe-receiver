@@ -112,7 +112,7 @@ With no `subscriptions` of your own, each computer gets two:
 | `windows-urgent` | `windows-medium-urgent` | 5 minutes |
 | `windows` | `windows-medium` | 15 minutes |
 
-The query sets come from edge-integration-windows, whose audit policy turns on what they read. Any subscription of yours replaces both. Use `query_file` for a `QueryList` you wrote, and `names` to send it to some computers alone.
+The query sets are the medium, domain controller and DNS server lists of edge-integration-windows, whose audit policy turns on what they read. A computer that runs Sysmon reports each program start twice, as Sysmon's event 1 and as 4688. Any subscription of yours replaces both. Use `query_file` for a `QueryList` you wrote, and `names` to send it to some computers alone.
 
 An event that two subscriptions both ask for arrives twice. Renaming a subscription is a new start, and computers send their whole log for it.
 

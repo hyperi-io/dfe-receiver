@@ -9,11 +9,12 @@
 """Write or check the Windows event query sets the receiver ships.
 
     python3 tools/wec_queries.py                  # the latest release
-    python3 tools/wec_queries.py --tag v2.7.34    # one release
+    python3 tools/wec_queries.py --tag v2.8.7     # one release
     python3 tools/wec_queries.py --check          # offline, against queries.json
 
-A run downloads the release, checks its published SHA-256, joins the domain
-controller queries to the medium ones and splits them on the `urgent` comment.
+A run downloads the release, checks its published SHA-256, joins the process
+start, domain controller and DNS server queries to the medium ones and splits
+them on the `urgent` comment.
 `queries.json` names the release and each file's SHA-256, so `--check` fails on
 a hand edit.
 """
@@ -32,7 +33,12 @@ REPO = "hyperi-io/edge-integration-windows"
 RELEASES = f"https://github.com/{REPO}/releases"
 QUERIES = Path(__file__).resolve().parent.parent / "src/server/wec/queries"
 LIST = QUERIES / "queries.json"
-SOURCES = ("wef/hyperi-wef-medium.xml", "wef/hyperi-wef-overlay-dc.xml")
+SOURCES = (
+    "wef/hyperi-wef-medium.xml",
+    "wef/hyperi-wef-no-sysmon-medium.xml",
+    "wef/hyperi-wef-ad-ds.xml",
+    "wef/hyperi-wef-dns-server.xml",
+)
 LICENCE = "LICENSES/windows-itpro-docs-MIT.txt"
 URGENT, ORDINARY = "windows-medium-urgent.xml", "windows-medium.xml"
 

@@ -193,13 +193,20 @@ mod tests {
                 "{name}"
             );
         }
-        // The queries only a domain controller answers go to every host.
-        assert!(set("windows-medium").unwrap().contains("EventID=4768"));
-        assert!(
-            set("windows-medium-urgent")
-                .unwrap()
-                .contains("EventID=4794")
-        );
+        // (set, what it asks every host for, whatever the host does)
+        for (name, event) in [
+            ("windows-medium", "EventID=4688"),
+            ("windows-medium", "EventID=4738"),
+            ("windows-medium", "EventID=4768"),
+            ("windows-medium-urgent", "EventID=4104"),
+            ("windows-medium-urgent", "EventID=4698"),
+            ("windows-medium-urgent", "EventID=4699"),
+            ("windows-medium-urgent", "EventID=4794"),
+            ("windows-medium-urgent", "Microsoft-Windows-DNSServer/Audit"),
+        ] {
+            let sent = compact(set(name).unwrap()).unwrap();
+            assert!(sent.contains(event), "{name}: {event}");
+        }
         assert!(set("windows-dc").is_none());
     }
 
