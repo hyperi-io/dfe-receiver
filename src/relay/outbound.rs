@@ -9,8 +9,8 @@
 //! Where a site's records wait on disk, and what sends them on to central.
 //!
 //! [`Outbound::store`] answers once the records are synced, and scalo's queue
-//! keeps each block until central says how many of its records it stored. A
-//! record can arrive twice.
+//! keeps each block until central says how many of its records it stored, or
+//! until they are in a signed file. A record can arrive twice.
 //!
 //! Over OTLP, central gets one log record for each record. Its bytes are the
 //! body, and each header an attribute. The routing key isn't sent. Over HTTP it
@@ -25,15 +25,21 @@ use std::sync::Arc;
 use bytes::Bytes;
 use scalo::compression::{Codec, Compression};
 use scalo::framing::FramingConfig;
+#[cfg(feature = "transport-signed-files")]
+use scalo::spool::Gather;
 use scalo::spool::{SpoolError, StoreForward, StoreForwardConfig, StoreForwardError};
 use scalo::transport::otlp::{OtlpConfig, OtlpTransport};
 use scalo::transport::{
     HeaderFile, HttpTransport, HttpTransportConfig, PayloadFormat, Record, RecordMeta, StoredCount,
 };
+#[cfg(feature = "transport-signed-files")]
+use scalo::transport::{SignedFileSender, SignedFilesConfig, TransportBase, TransportError};
 use serde_json::{Map, Value};
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
+#[cfg(feature = "transport-signed-files")]
+use crate::config::RelayFiles;
 use crate::config::{RelayConfig, RelayHttp, RelayOtlp, Remote};
 use crate::error::{Error, Result};
 use crate::relay::block::{DEAD_LETTER_FIELD, RECORDS_HEADER, STORED_HEADER};
@@ -50,6 +56,11 @@ pub(crate) const QUEUE: &str = "queue";
 
 /// The longest one send can take: a single record gets 4 times scalo's 60 s.
 const SEND_TIMEOUT_MS: u64 = 240_000;
+
+/// A signed file is written once this many encoded bytes wait, the most scalo
+/// gathers, or once the oldest has waited a minute.
+#[cfg(feature = "transport-signed-files")]
+const FILE: Gather = Gather::new(64 * 1024 * 1024, std::time::Duration::from_mins(1));
 
 /// The most a dead letter's reason takes, as it can name a required field of any
 /// length.
@@ -74,6 +85,9 @@ pub struct Outbound {
     max_block_bytes: usize,
     /// What tells central how the queue is, over OTLP alone.
     reports: Option<AbortOnDropHandle<()>>,
+    /// Kept here because the queue doesn't close its sender.
+    #[cfg(feature = "transport-signed-files")]
+    files: Option<Arc<SignedFileSender>>,
 }
 
 /// Open the queue under `relay.path` and send what it holds.
@@ -88,6 +102,14 @@ pub async fn open(relay: &RelayConfig) -> Result<Outbound> {
     owner::claim(&relay.path, &queue, &owner_of(relay)?).await?;
     let mut config = StoreForwardConfig::new(queue);
     config.max_size_bytes = (relay.max_disk_bytes > 0).then_some(relay.max_disk_bytes);
+    #[cfg(feature = "transport-signed-files")]
+    if let Some(files) = &relay.files {
+        let sender = Arc::new(open_files(files).await?);
+        let opened = StoreForward::open_gathering(&config, Arc::clone(&sender), FILE).await;
+        let mut outbound = Outbound::new(opened, &config)?;
+        outbound.files = Some(sender);
+        return Ok(outbound);
+    }
     if let Some(http) = &relay.http {
         let sender = HttpTransport::builder(&http_config(http)?)
             .header_reader(read_token)
@@ -118,6 +140,9 @@ pub async fn open(relay: &RelayConfig) -> Result<Outbound> {
 
 /// The way out of `relay` and the name it sends under.
 fn owner_of(relay: &RelayConfig) -> Result<String> {
+    if let Some(files) = &relay.files {
+        return Ok(format!("relay.files as {}", files.site));
+    }
     let Some(Remote {
         key,
         token_file: path,
@@ -136,6 +161,26 @@ fn owner_of(relay: &RelayConfig) -> Result<String> {
     Ok(format!("{key} as {name}"))
 }
 
+/// Open the folder the signed files go in.
+#[cfg(feature = "transport-signed-files")]
+async fn open_files(files: &RelayFiles) -> Result<SignedFileSender> {
+    let mut config = SignedFilesConfig::default();
+    config.path.clone_from(&files.path);
+    config.site.clone_from(&files.site);
+    config.signing_key_file.clone_from(&files.signing_key_file);
+    SignedFileSender::open(&config).await.map_err(|e| {
+        // scalo names the folder first in every fault of the folder.
+        let folder = format!("signed files: {}: ", files.path.display());
+        let is_folder = matches!(&e, TransportError::Config(why) if why.starts_with(&folder));
+        let key = if is_folder {
+            "path"
+        } else {
+            "signing_key_file"
+        };
+        Error::Config(format!("relay.files.{key} can't be used: {e}"))
+    })
+}
+
 impl Outbound {
     fn new(
         opened: std::result::Result<StoreForward, SpoolError>,
@@ -145,6 +190,8 @@ impl Outbound {
             queue: Arc::new(opened.map_err(|e| Error::Buffer(format!("relay queue: {e}")))?),
             reports: None,
             max_block_bytes: usize::try_from(config.max_block_bytes).unwrap_or(usize::MAX),
+            #[cfg(feature = "transport-signed-files")]
+            files: None,
         })
     }
 
@@ -180,8 +227,9 @@ impl Outbound {
         self.queue.takes_records()
     }
 
-    /// Stop at once, and wait until `deadline` for the queue to close. What it
-    /// still holds goes out when it's next opened.
+    /// Stop at once, and wait until `deadline` for the queue to close and the
+    /// last signed list to be written. What the queue still holds goes out when
+    /// it's next opened.
     ///
     /// # Errors
     ///
@@ -191,8 +239,17 @@ impl Outbound {
         if let Some(reports) = &self.reports {
             reports.abort();
         }
-        match tokio::time::timeout_at(deadline, self.queue.close()).await {
-            Ok(closed) => closed.map_err(|e| Error::Buffer(format!("relay queue: {e}"))),
+        let close = async {
+            let closed = self.queue.close().await;
+            #[cfg(feature = "transport-signed-files")]
+            if let Some(files) = &self.files {
+                let closed = files.close().await;
+                closed.map_err(|e| Error::Buffer(format!("relay.files: {e}")))?;
+            }
+            closed.map_err(|e| Error::Buffer(format!("relay queue: {e}")))
+        };
+        match tokio::time::timeout_at(deadline, close).await {
+            Ok(closed) => closed,
             Err(_) => Err(Error::Buffer(
                 "relay queue: still closing at the deadline".into(),
             )),

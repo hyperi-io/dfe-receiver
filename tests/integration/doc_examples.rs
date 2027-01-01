@@ -72,8 +72,8 @@ fn loaded(name: &str, yaml: &str) -> Config {
 
 #[test]
 fn the_relay_page_examples_load() {
-    let [central, site, ndjson, middle] =
-        <[&str; 4]>::try_from(yaml_blocks(RELAY)).expect("four YAML examples in docs/relay.md");
+    let [central, site, ndjson, middle, files] =
+        <[&str; 5]>::try_from(yaml_blocks(RELAY)).expect("five YAML examples in docs/relay.md");
 
     let centre = loaded("central", central);
     loaded("central with a middle", &with(central, middle));
@@ -108,6 +108,11 @@ fn the_relay_page_examples_load() {
         let port = &address[address.rfind(':').expect("a port")..];
         assert!(endpoint.ends_with(port), "{endpoint} isn't port {port}");
     }
+
+    #[cfg(feature = "transport-signed-files")]
+    loaded("a site writing files", &with(site, files));
+    #[cfg(not(feature = "transport-signed-files"))]
+    let _ = files;
 }
 
 #[test]

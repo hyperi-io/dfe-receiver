@@ -17,7 +17,8 @@
 //! `POST /ingest`, and `otlp` the two OTLP ports.
 //!
 //! The site's own half is `sending`, its settings, and `outbound`, its queue on
-//! disk, sent on over OTLP or as NDJSON. Over OTLP `report` tells central how far behind it is. A receiver with both halves passes other sites'
+//! disk, sent on over OTLP, as NDJSON or as signed files. Over OTLP `report` tells
+//! central how far behind it is. A receiver with both halves passes other sites'
 //! records on, each under its site's name.
 
 pub mod block;

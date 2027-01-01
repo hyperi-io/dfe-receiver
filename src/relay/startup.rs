@@ -21,7 +21,7 @@ use scalo::transport::AcknowledgementsConfig;
 
 use crate::config::{
     AuthConfig, AuthMode, Config, DlqConfig, IngestBindingsConfig, KafkaConfig, LOADER_DESTINATION,
-    OrgBinding, WecConfig,
+    OrgBinding, RelayConfig, WecConfig,
 };
 use crate::pipeline::unconfirmed_destination;
 use crate::relay::config::RelayBinding;
@@ -67,16 +67,10 @@ pub(crate) fn validate(config: &Config) -> Result<(), String> {
     if !has_relay(config) {
         return Ok(());
     }
-    #[cfg(feature = "otlp")]
-    if config
-        .relay
-        .as_ref()
-        .is_some_and(|relay| relay.http.is_some())
-    {
-        return Err(
-            "relay.http can't be set beside a relay credential, as it names no site but its own"
-                .into(),
-        );
+    if let Some(key) = config.relay.as_ref().and_then(names_one_site) {
+        return Err(format!(
+            "{key} can't be set beside a relay credential, as it names no site but its own"
+        ));
     }
     let delivery = Delivery::of(config);
     let listeners = delivery.check_listeners(config);
@@ -87,6 +81,15 @@ pub(crate) fn validate(config: &Config) -> Result<(), String> {
         .and_then(|()| check_destinations(config))
         .and_then(|()| delivery.check())
         .map_err(|e| needed(&e))
+}
+
+/// The key of `relay`'s way out, where that can't carry another site's name.
+fn names_one_site(relay: &RelayConfig) -> Option<&'static str> {
+    #[cfg(feature = "otlp")]
+    if relay.http.is_some() {
+        return Some("relay.http");
+    }
+    relay.files.is_some().then_some("relay.files")
 }
 
 fn needed(refusal: &str) -> String {
@@ -881,6 +884,11 @@ mod tests {
                 }
             }
         }
+
+        let mut to_files = middle.clone();
+        to_files.relay.as_mut().unwrap().files = Some(crate::config::RelayFiles::default());
+        let refused = validate(&to_files).expect_err("a file can't name the site behind it");
+        assert!(refused.starts_with("relay.files can't be set"), "{refused}");
 
         // It reads the tokens of the sites that send to it, as central does.
         let mut no_tokens = middle.clone();

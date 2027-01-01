@@ -16,6 +16,8 @@ use scalo::transport::Record;
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[cfg(feature = "transport-signed-files")]
+use crate::config::RelayFiles;
 use crate::config::{Config, RelayConfig, RelayHttp, RelayOtlp};
 
 /// Nothing listens here.
@@ -58,6 +60,25 @@ pub(crate) fn posting(dir: &Path, endpoint: &str) -> RelayConfig {
         ..RelayHttp::default()
     });
     site
+}
+
+/// The `relay` section of a site with its queue under `dir`, writing signed
+/// files to `dir/files`. Its public key is `dir/site.pub`.
+#[cfg(feature = "transport-signed-files")]
+pub(crate) fn relay_files(dir: &Path) -> RelayConfig {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+    let signing_key_file = dir.join("site.key");
+    std::fs::write(&signing_key_file, key.serialize_pem()).unwrap();
+    std::fs::write(dir.join("site.pub"), key.public_key_pem()).unwrap();
+    RelayConfig {
+        path: dir.join("relay"),
+        files: Some(RelayFiles {
+            path: dir.join("files"),
+            signing_key_file,
+            site: "north-1".into(),
+        }),
+        ..RelayConfig::default()
+    }
 }
 
 /// A receiver's config as a site under `dir` with no central.

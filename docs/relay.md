@@ -91,7 +91,7 @@ A one-tenant site sets both routing defaults to a pair in its `writes`, as centr
 
 Records wait under `relay.path` until central has stored them. At `max_disk_bytes`, 8,388,608 or more, the site turns new records away and keeps the old. 0, the default, is all the disk has free.
 
-The `owner` file in `relay.path` holds the way out and the name the queue is sent under, from `token_file`. Changing either needs an empty queue, or the start fails.
+The `owner` file in `relay.path` holds the way out and the name the queue is sent under, from `token_file` or `relay.files.site`. Changing either needs an empty queue, or the start fails.
 
 **Mount a volume that outlives the pod at `relay.path`.** In a container, the container's own disk stops the start. A tmpfs or an `emptyDir` passes, and loses its records with the pod. On a plain host, the system disk logs a warning.
 
@@ -147,6 +147,36 @@ ingest_bindings:
 A middle can't deliver records or keep dead letters. It wraps a bad record as the site's own dead letter and sends it on.
 
 A record that more than 8 receivers have passed on is dead-lettered as `loop`. Two middles that send only to each other drop it after its second trip, counted as `loop_ended` and logged as an error.
+
+## Write signed files
+
+A site with no network path to central can write its records to signed files. Something outside DFE, such as a copy job or removable media, carries them to central, where dfe-fetcher reads them under its `signed_files` section.
+
+```yaml
+relay:
+  path: /var/spool/dfe-receiver/relay
+  files:                        # in place of otlp or http
+    path: /var/spool/dfe-receiver/files
+    signing_key_file: /run/secrets/site.key
+    site: north-1               # a-z, 0-9 and -
+```
+
+Make the site's key pair with OpenSSL 3.5 or later:
+
+```bash
+openssl genpkey -algorithm ML-DSA-87 -out site.key
+openssl pkey -in site.key -pubout -out north-1.pub
+```
+
+`site.key` is private and stays at the site. dfe-fetcher gets `north-1.pub`, under the same site name.
+
+- **Mount two volumes**, one at each `path`, that user 1000 can write to. On separate disks, the queue still takes records when the files' disk is full or fails. The start logs a warning where both are on one disk.
+- A file goes out at 64 MiB of records, or once its oldest has waited a minute. What a stopped site still holds goes out at its next start.
+- Copy everything in `outbox/` under `files.path`, in any order, and remove nothing. Each numbered file is a `.ndjson.zst` with its `.manifest`, and a `.list` each hour names what was sent.
+- The files are signed, not encrypted. Anyone who can read them can read the records.
+- A file stays for 72 hours, so size the disk for three days of files and about 257 MiB more, which the site keeps free for the next one.
+- `max_disk_bytes` is 134,217,728 or more here, or 0.
+- A receiver that other sites send to can't write files, as a file names only the site that wrote it.
 
 ## What the site sends
 

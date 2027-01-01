@@ -31,9 +31,9 @@ pub use autoparse::AutoparseConfig;
 pub use kafka_in::KafkaInConfig;
 pub use one_way_udp::OneWayUdpConfig;
 pub use raw_capture::{OversizePolicy, RawCapture, RawCaptureConfig};
-pub use relay::RelayConfig;
 #[cfg(feature = "otlp")]
 pub(crate) use relay::Remote;
+pub use relay::{RelayConfig, RelayFiles};
 #[cfg(feature = "otlp")]
 pub use relay::{RelayHttp, RelayOtlp};
 pub use shared::SharedConfig;
@@ -152,8 +152,8 @@ pub struct Config {
     pub ingest_bindings: IngestBindingsConfig,
 
     /// Send every record to another receiver, and keep it on disk until that
-    /// one has stored it. Unset, records go to `destinations`. A change takes a
-    /// restart.
+    /// one has stored it, or it's in a signed file. Unset, records go to
+    /// `destinations`. A change takes a restart.
     pub relay: Option<RelayConfig>,
 
     /// Destination configuration.
@@ -5863,6 +5863,25 @@ kafka:
                     endpoint: "https://central.example.com:8443".into(),
                     token_file: "/run/secrets/relay-token".into(),
                     ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(config.relay, Some(want), "{prefix}");
+
+            let vars = [
+                ("PATH", "/data/relay"),
+                ("FILES__PATH", "/data/files"),
+                ("FILES__SIGNING_KEY_FILE", "/run/secrets/site.key"),
+                ("FILES__SITE", "north-1"),
+            ]
+            .map(|(key, value)| (format!("{prefix}__{key}"), Some(value)));
+            let config = temp_env::with_vars(vars, || Config::from_cascade(&cascade())).unwrap();
+            let want = RelayConfig {
+                path: "/data/relay".into(),
+                files: Some(RelayFiles {
+                    path: "/data/files".into(),
+                    signing_key_file: "/run/secrets/site.key".into(),
+                    site: "north-1".into(),
                 }),
                 ..Default::default()
             };

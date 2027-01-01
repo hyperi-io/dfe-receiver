@@ -614,8 +614,8 @@ properties:
   relay:
     description: |-
       Send every record to another receiver, and keep it on disk until that
-      one has stored it. Unset, records go to `destinations`. A change takes a
-      restart.
+      one has stored it, or it's in a signed file. Unset, records go to
+      `destinations`. A change takes a restart.
     anyOf:
     - $ref: "#/$defs/RelayConfig"
     - type: "null"
@@ -4666,7 +4666,7 @@ $defs:
   RelayConfig:
     description: |-
       A receiver at a remote site, which keeps its records on disk until they have
-      gone out by `otlp` or `http`.
+      gone out by one of `otlp`, `http` and `files`.
     type: object
     properties:
       path:
@@ -4677,9 +4677,9 @@ $defs:
         default: ""
       max_disk_bytes:
         description: |-
-          The most bytes the waiting records may take, 8388608 or more. 0 is all
-          the disk has free. Full, the receiver turns new records away and keeps
-          the old.
+          The most bytes the waiting records may take, 8388608 or more, or
+          134217728 or more with `files`. 0 is all the disk has free. Full, the
+          receiver turns new records away and keeps the old.
         type: integer
         format: uint64
         minimum: 0
@@ -4694,6 +4694,14 @@ $defs:
         description: Send as NDJSON to the other receiver's `POST /ingest`.
         anyOf:
         - $ref: "#/$defs/RelayHttp"
+        - type: "null"
+        default: null
+      files:
+        description: |-
+          Write signed files, for a site with no network to the receiver its
+          records go to.
+        anyOf:
+        - $ref: "#/$defs/RelayFiles"
         - type: "null"
         default: null
     additionalProperties: false
@@ -4766,6 +4774,33 @@ $defs:
         description: Send the token and the records to an `http://` endpoint in the clear.
         type: boolean
         default: false
+    additionalProperties: false
+  RelayFiles:
+    description: |-
+      The signed files a site writes, each with up to 64 MiB of records or a
+      minute's.
+    type: object
+    properties:
+      path:
+        description: |-
+          The directory the files are written in, on a volume that outlives the
+          receiver. It can't be `relay.path`, or be inside it or hold it, and each
+          of the two needs a disk of its own. The files to copy are in `outbox/`
+          there.
+        type: string
+        default: ""
+      signing_key_file:
+        description: |-
+          The file with this site's ML-DSA-87 private key, PKCS#8 in PEM. A new key
+          takes a restart.
+        type: string
+        default: ""
+      site:
+        description: |-
+          The name the reader has this site's public key under: 1 to 64 of `a-z`,
+          `0-9` and `-`. No two sites share one.
+        type: string
+        default: ""
     additionalProperties: false
   DestinationsConfig:
     description: |-

@@ -8,6 +8,9 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[cfg(feature = "transport-signed-files")]
+mod files;
+
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;

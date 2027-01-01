@@ -106,6 +106,9 @@ mod record_counts;
 mod refused_records;
 #[path = "integration/relay.rs"]
 mod relay;
+#[cfg(all(target_os = "linux", feature = "transport-signed-files"))]
+#[path = "integration/relay_files.rs"]
+mod relay_files;
 #[cfg(feature = "otlp")]
 #[path = "integration/relay_middle.rs"]
 mod relay_middle;

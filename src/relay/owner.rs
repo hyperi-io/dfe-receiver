@@ -106,7 +106,7 @@ mod tests {
         }
     }
 
-    /// The same site under another credential, and posting NDJSON.
+    /// The same site under another credential, posting NDJSON and as signed files.
     fn others(dir: &Path) -> Vec<(&'static str, RelayConfig)> {
         let mut renamed = relay(dir, NO_CENTRAL);
         let token_file = dir.join("token-b");
@@ -115,6 +115,11 @@ mod tests {
         vec![
             ("relay.otlp as site-b", renamed),
             ("relay.http as site-a", posting(dir, NO_CENTRAL)),
+            #[cfg(feature = "transport-signed-files")]
+            (
+                "relay.files as north-1",
+                crate::relay::testing::relay_files(dir),
+            ),
         ]
     }
 

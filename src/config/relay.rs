@@ -20,7 +20,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// A receiver at a remote site, which keeps its records on disk until they have
-/// gone out by `otlp` or `http`.
+/// gone out by one of `otlp`, `http` and `files`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct RelayConfig {
@@ -28,9 +28,9 @@ pub struct RelayConfig {
     /// receiver.
     pub path: PathBuf,
 
-    /// The most bytes the waiting records may take, 8388608 or more. 0 is all
-    /// the disk has free. Full, the receiver turns new records away and keeps
-    /// the old.
+    /// The most bytes the waiting records may take, 8388608 or more, or
+    /// 134217728 or more with `files`. 0 is all the disk has free. Full, the
+    /// receiver turns new records away and keeps the old.
     pub max_disk_bytes: u64,
 
     /// Send over OTLP.
@@ -40,6 +40,30 @@ pub struct RelayConfig {
     /// Send as NDJSON to the other receiver's `POST /ingest`.
     #[cfg(feature = "otlp")]
     pub http: Option<RelayHttp>,
+
+    /// Write signed files, for a site with no network to the receiver its
+    /// records go to.
+    pub files: Option<RelayFiles>,
+}
+
+/// The signed files a site writes, each with up to 64 MiB of records or a
+/// minute's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelayFiles {
+    /// The directory the files are written in, on a volume that outlives the
+    /// receiver. It can't be `relay.path`, or be inside it or hold it, and each
+    /// of the two needs a disk of its own. The files to copy are in `outbox/`
+    /// there.
+    pub path: PathBuf,
+
+    /// The file with this site's ML-DSA-87 private key, PKCS#8 in PEM. A new key
+    /// takes a restart.
+    pub signing_key_file: PathBuf,
+
+    /// The name the reader has this site's public key under: 1 to 64 of `a-z`,
+    /// `0-9` and `-`. No two sites share one.
+    pub site: String,
 }
 
 /// The receiver a site sends to over OTLP.
@@ -138,7 +162,7 @@ impl RelayHttp {
 
 #[cfg(feature = "otlp")]
 impl RelayConfig {
-    /// The way out, `None` where none is set.
+    /// The way out over the network, `None` for signed files.
     pub(crate) fn remote(&self) -> Option<Remote<'_>> {
         let otlp = self.otlp.as_ref().map(RelayOtlp::remote);
         otlp.or_else(|| self.http.as_ref().map(RelayHttp::remote))

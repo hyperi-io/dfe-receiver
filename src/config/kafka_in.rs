@@ -330,7 +330,7 @@ mod tests {
         section(&json!({
             "brokers": ["b"],
             "topics": ["t"],
-            "tls": {"profile": "cnsa2-strict"},
+            "tls": {"enabled": true},
             "sizing": {"consumer": {"max_poll_records": 5}, "consumer_librdkafka": {"check.crcs": "true"}},
             "filters_in": [{"expression": "has(a)", "action": "dlq"}],
         }))
