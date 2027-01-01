@@ -1,6 +1,6 @@
 // Project:   dfe-receiver
 // File:      build.rs
-// Purpose:   Build script for proto compilation (Vector + OTLP + Prometheus)
+// Purpose:   Build script for proto compilation (Vector + Prometheus)
 // Language:  Rust
 //
 // License:   BUSL-1.1
@@ -15,23 +15,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .codec_path("crate::server::budget::BudgetCodec")
         .compile_protos(&["proto/vector.proto", "proto/event.proto"], &["proto"])?;
 
-    // Compile OTLP proto definitions (logs, metrics, traces services)
-    // Vendored from https://github.com/open-telemetry/opentelemetry-proto v1.5.0
-    if std::env::var("CARGO_FEATURE_OTLP").is_ok() {
-        tonic_prost_build::configure()
-            .build_server(true)
-            .build_client(true)
-            .codec_path("crate::server::budget::BudgetCodec")
-            .compile_protos(
-                &[
-                    "proto/opentelemetry/proto/collector/logs/v1/logs_service.proto",
-                    "proto/opentelemetry/proto/collector/metrics/v1/metrics_service.proto",
-                    "proto/opentelemetry/proto/collector/trace/v1/trace_service.proto",
-                ],
-                &["proto"],
-            )?;
-    }
-
     // Compile Prometheus Remote Write proto (v1)
     // Vendored from https://github.com/prometheus/prometheus prompb/
     tonic_prost_build::configure()
@@ -43,7 +26,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto/vector.proto");
     println!("cargo:rerun-if-changed=proto/event.proto");
     println!("cargo:rerun-if-changed=proto/google/");
-    println!("cargo:rerun-if-changed=proto/opentelemetry/");
     println!("cargo:rerun-if-changed=proto/prometheus/");
 
     Ok(())

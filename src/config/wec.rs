@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use scalo::dlq::DlqMode;
 use scalo::grippo::Tier;
@@ -189,10 +189,11 @@ pub struct WecBookmarkTopic {
 }
 
 /// The file store's directory.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct WecBookmarkFiles {
-    /// An absolute path on a disk that outlives the receiver.
+    /// An absolute path on a disk that outlives the receiver. With `relay` it
+    /// has to be under `relay.path`, and the default is `windows` there.
     pub path: PathBuf,
 }
 
@@ -448,6 +449,13 @@ impl WecConfig {
             WecStore::File if !file.path.is_absolute() => {
                 Err("bookmarks.file.path is not an absolute path".to_owned())
             }
+            WecStore::File
+                if config
+                    .relay_path()
+                    .is_some_and(|relay| !is_below(&file.path, relay)) =>
+            {
+                Err("bookmarks.file.path has to be under relay.path".to_owned())
+            }
             WecStore::Kafka
                 if !topic.ends_with(BOOKMARK_TOPIC)
                     || topic.starts_with('_')
@@ -461,9 +469,16 @@ impl WecConfig {
                      with _, and be {LONGEST_TOPIC} letters, digits, _ and - at most"
                 ))
             }
-            WecStore::Kafka if config.writes_records_to(topic).map_err(|e| e.to_string())? => Err(
-                format!("bookmarks.kafka.topic '{topic}' also takes records"),
-            ),
+            WecStore::Kafka
+                if config
+                    .writes_records_to(topic)
+                    .map_err(|e| e.to_string())?
+                    .is_some() =>
+            {
+                Err(format!(
+                    "bookmarks.kafka.topic '{topic}' also takes records"
+                ))
+            }
             _ => Ok(()),
         }
     }
@@ -475,6 +490,10 @@ impl WecConfig {
                 "acknowledgements.enabled is off, and a host forgets what we acknowledge"
                     .to_owned(),
             );
+        }
+        // A site's events and its dead letters both go to its own queue.
+        if config.relay_path().is_some() {
+            return Ok(());
         }
         let destinations = config.resolved_destinations();
         let unconfirmed = destinations.referenced_names().find(|name| {
@@ -582,6 +601,12 @@ impl WecIdentity {
             return Err(format!("credential '{credential}' is on another row"));
         }
         let bound = config.ingest_bindings.credentials.get(credential);
+        if bound.is_some_and(|binding| binding.relay.is_some()) {
+            return Err(format!(
+                "ingest_bindings.credentials.{credential} has relay, and a row's hosts aren't a \
+                 relay"
+            ));
+        }
         if bound.is_some_and(|binding| binding.orgs.len() > 1) {
             return Err(format!(
                 "ingest_bindings.credentials.{credential} has more than one org, and a row's \
@@ -654,6 +679,12 @@ impl WecSubscription {
             .map(drop)
             .map_err(|e| format!("names: {e}"))
     }
+}
+
+/// Whether `path` is `folder` or under it, with no `..` to lead out again.
+fn is_below(path: &Path, folder: &Path) -> bool {
+    path.strip_prefix(folder)
+        .is_ok_and(|rest| rest.components().all(|part| part != Component::ParentDir))
 }
 
 #[cfg(test)]
@@ -792,6 +823,17 @@ routing:
                 "a credential with two orgs",
                 swap("orgs: [acme]", "orgs: [acme, beta]"),
                 "more than one org",
+            ),
+            (
+                "a relay's credential",
+                swap(
+                    "acme-windows: { orgs: [acme], default_org: acme }",
+                    "acme-windows: { relay: { writes: [{ org: acme, sources: [windows] }] } }",
+                )
+                .replace("mode: kafka_only", "mode: cascade")
+                    + "server:\n  auth: { mode: bearer, bearer: { tokens: [\"acme-windows:t\"] } }\n  \
+                       acknowledgements: { enabled: true }\nloader: { transport: kafka }\n",
+                "aren't a relay",
             ),
             ("no names", swap(NAMES, ""), "write '*.corp.acme.example'"),
             (

@@ -164,6 +164,7 @@ pub(crate) async fn hold_until_settled(
     ingest: &Ingest,
 ) -> bool {
     let stop = Stop::BetweenOffers(shutdown);
+    let ingest = &pipeline.pin(ingest.clone());
     match hold(
         pipeline, reserved, payloads, metrics, transport, stop, acks, ingest, None,
     )

@@ -59,6 +59,7 @@ use otlp::pb::{logs::v1 as logs, metrics::v1 as metrics, trace::v1 as trace};
 use prost::Message;
 use prost::encoding::WireType;
 use scalo::memory::{MemoryGuard, MemoryGuardConfig, UsageSource};
+use scalo::transport::otlp::OtlpExport;
 use tokio_util::sync::CancellationToken;
 
 /// Most messages and bytes of text one generated request is built from, and
@@ -145,7 +146,17 @@ impl Maker {
         }
         .min(self.text);
         self.text -= length;
-        let unit = ["a", "7", "\u{1}", "\"", "\\", "\n", "\u{e9}", "\u{1f600}"][self.below(8)];
+        let unit = [
+            "a",
+            "7",
+            "\u{1}",
+            "\"",
+            "\\",
+            "\n",
+            "\u{e9}",
+            "\u{1f600}",
+            "\u{2028}",
+        ][self.below(9)];
         let mut text = unit.repeat(length / unit.len());
         if self.one_in(2) {
             // Distinct, so that keys do not collapse into one.
@@ -208,6 +219,7 @@ impl Maker {
                 self.string()
             },
             value: Some(self.value(depth)),
+            ..Default::default()
         }
     }
 
@@ -878,24 +890,55 @@ fn cases(name: &str, case: impl Fn(u64) -> Option<f64>) {
     );
 }
 
-#[test]
-fn a_logs_export_holds_no_more_than_its_estimate() {
-    for mode in [OtlpMode::HyperDx, OtlpMode::Generic] {
-        cases(&format!("logs {mode:?}"), |seed| {
-            let body = Maker::new(seed).logs().encode_to_vec();
-            let estimate = estimate_of::<ExportLogsServiceRequest>(&body).ok()?;
-            Some(share(&body, estimate, |r| convert_logs(&r, mode)))
-        });
+/// Decode `body`, then convert it as both OTLP ports do: the most it held, as a
+/// share of what is reserved. A request past the cap is never converted.
+#[allow(clippy::cast_precision_loss)]
+fn converting(body: &[u8], decode: fn(&[u8]) -> OtlpExport, mode: OtlpMode) -> Option<f64> {
+    let mut export = None;
+    let info = allocation_counter::measure(|| export = Some(decode(body)));
+    let (export, held) = (export?, usize::try_from(info.bytes_current).unwrap());
+    let reserved = otlp::estimate::request_bytes(&export, held, mode);
+    if reserved > DEFAULT_CAP {
+        return None;
     }
+    let info = allocation_counter::measure(|| {
+        let records = match &export {
+            OtlpExport::Logs(logs) => convert_logs(logs, mode),
+            OtlpExport::Traces(traces) => convert_traces(traces, mode),
+            OtlpExport::Metrics(metrics) => convert_metrics(metrics, mode),
+            _ => unreachable!("the tests make no other export"),
+        };
+        // A record the converter refuses ends the request there.
+        let _ = std::hint::black_box(records);
+    });
+    Some((held as f64 + info.bytes_max as f64) / reserved as f64)
+}
+
+fn decoded_logs(body: &[u8]) -> OtlpExport {
+    OtlpExport::Logs(Message::decode(body).unwrap())
+}
+
+fn decoded_traces(body: &[u8]) -> OtlpExport {
+    OtlpExport::Traces(Message::decode(body).unwrap())
+}
+
+fn decoded_metrics(body: &[u8]) -> OtlpExport {
+    OtlpExport::Metrics(Message::decode(body).unwrap())
 }
 
 #[test]
-fn a_trace_export_holds_no_more_than_its_estimate() {
+fn a_decoded_export_converts_in_no_more_than_is_reserved() {
     for mode in [OtlpMode::HyperDx, OtlpMode::Generic] {
-        cases(&format!("traces {mode:?}"), |seed| {
+        cases(&format!("decoded logs {mode:?}"), |seed| {
+            converting(&Maker::new(seed).logs().encode_to_vec(), decoded_logs, mode)
+        });
+        cases(&format!("decoded traces {mode:?}"), |seed| {
             let body = Maker::new(seed).traces().encode_to_vec();
-            let estimate = estimate_of::<ExportTraceServiceRequest>(&body).ok()?;
-            Some(share(&body, estimate, |r| convert_traces(&r, mode)))
+            converting(&body, decoded_traces, mode)
+        });
+        cases(&format!("decoded metrics {mode:?}"), |seed| {
+            let body = Maker::new(seed).metrics().encode_to_vec();
+            converting(&body, decoded_metrics, mode)
         });
     }
 }
@@ -931,23 +974,11 @@ fn a_nested_attribute_is_estimated_as_the_string_it_becomes() {
             }],
         };
         let body = request.encode_to_vec();
-        let estimate = estimate_of::<ExportTraceServiceRequest>(&body).unwrap();
         for mode in [OtlpMode::HyperDx, OtlpMode::Generic] {
-            let share = share(&body, estimate, |r| convert_traces(&r, mode));
+            let share = converting(&body, decoded_traces, mode).unwrap();
             println!("nested {byte:?} {mode:?}: {share:.3}");
             assert!(share <= 1.0, "{byte:?} {mode:?}: {share}");
         }
-    }
-}
-
-#[test]
-fn a_metrics_export_holds_no_more_than_its_estimate() {
-    for mode in [OtlpMode::HyperDx, OtlpMode::Generic] {
-        cases(&format!("metrics {mode:?}"), |seed| {
-            let body = Maker::new(seed).metrics().encode_to_vec();
-            let estimate = estimate_of::<ExportMetricsServiceRequest>(&body).ok()?;
-            Some(share(&body, estimate, |r| convert_metrics(&r, mode)))
-        });
     }
 }
 
@@ -1243,7 +1274,6 @@ fn a_refusal_does_not_repeat_the_request() {
 
     let unreadable = vec![0xff; LONG];
     refused_briefly("otlp", 0.1, || {
-        estimate_of::<ExportLogsServiceRequest>(&unreadable).unwrap();
         ExportLogsServiceRequest::decode(&unreadable[..])
             .map(drop)
             .map_err(|e| e.to_string())

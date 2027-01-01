@@ -19,15 +19,23 @@
 //! 7. Hard-coded defaults
 
 pub mod autoparse;
+mod kafka_in;
 mod one_way_udp;
 pub mod raw_capture;
+mod relay;
 mod shared;
 pub mod utc_offset;
 pub mod wec;
 
 pub use autoparse::AutoparseConfig;
+pub use kafka_in::KafkaInConfig;
 pub use one_way_udp::OneWayUdpConfig;
 pub use raw_capture::{OversizePolicy, RawCapture, RawCaptureConfig};
+pub use relay::RelayConfig;
+#[cfg(feature = "otlp")]
+pub(crate) use relay::Remote;
+#[cfg(feature = "otlp")]
+pub use relay::{RelayHttp, RelayOtlp};
 pub use shared::SharedConfig;
 pub use utc_offset::UtcOffset;
 pub use wec::WecConfig;
@@ -56,6 +64,9 @@ use scalo::tls::{ClientAuth, KeyShare, ProfileSettings};
 
 /// Environment variable prefix for configuration.
 pub const ENV_PREFIX: &str = "DFE_RECEIVER";
+
+/// The setting named for a topic that only a record's own source could pick.
+const ANY_SOURCE: &str = "routing.topic_suffix, as a record can name any source";
 
 /// Main configuration struct.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -97,6 +108,9 @@ pub struct Config {
     /// One-way UDP receiver configuration.
     pub one_way_udp: OneWayUdpConfig,
 
+    /// Records read from topics on a Kafka cluster.
+    pub kafka_in: KafkaInConfig,
+
     /// Flow (NetFlow v5/v9 + IPFIX + sFlow v5) receiver configuration.
     pub flow: crate::server::flow::config::FlowConfig,
 
@@ -130,8 +144,17 @@ pub struct Config {
     pub rules: scalo::rules::RuleSetConfig,
 
     /// The orgs each credential's and each listener's records may land in.
-    /// Reloads with no restart.
+    /// Reloads with no restart. The one exception is a `relay` credential: it
+    /// needs a restart where the receiver started with `server.acknowledgements`,
+    /// `kafka` or `routing.dlq` settings that could lose a confirmed record, or
+    /// with `otlp.enabled`, `otlp.acknowledgements` or `otlp.auth.mode`
+    /// settings that can't take the site's blocks and confirm them.
     pub ingest_bindings: IngestBindingsConfig,
+
+    /// Send every record to another receiver, and keep it on disk until that
+    /// one has stored it. Unset, records go to `destinations`. A change takes a
+    /// restart.
+    pub relay: Option<RelayConfig>,
 
     /// Destination configuration.
     pub destinations: DestinationsConfig,
@@ -182,6 +205,7 @@ impl Default for Config {
             fluent: FluentConfig::default(),
             gelf: GelfConfig::default(),
             one_way_udp: OneWayUdpConfig::default(),
+            kafka_in: KafkaInConfig::default(),
             flow: crate::server::flow::config::FlowConfig::default(),
             webhook: WebhookConfig::default(),
             wec: Box::default(),
@@ -191,6 +215,7 @@ impl Default for Config {
             routing: RoutingConfig::default(),
             rules: scalo::rules::RuleSetConfig::default(),
             ingest_bindings: IngestBindingsConfig::default(),
+            relay: None,
             destinations: DestinationsConfig::default(),
             kafka: KafkaConfig::default(),
             loader: LoaderConfig::default(),
@@ -394,6 +419,11 @@ impl Config {
             || self.ack_capable_listeners().any(|acks| !acks.enabled)
     }
 
+    /// The folder a site keeps its records in, `None` where this isn't one.
+    pub(crate) fn relay_path(&self) -> Option<&std::path::Path> {
+        self.relay.as_ref().map(|relay| relay.path.as_path())
+    }
+
     /// The `acknowledgements` section of every enabled listener that has one.
     fn ack_capable_listeners(&self) -> impl Iterator<Item = AcknowledgementsConfig> + '_ {
         #[cfg(feature = "otlp")]
@@ -418,41 +448,98 @@ impl Config {
                 .enabled
                 .then_some(self.webhook.acknowledgements),
             self.wec.enabled.then_some(self.wec.acknowledgements),
+            // Its offsets always wait for the destinations.
+            self.kafka_in
+                .enabled
+                .then_some(AcknowledgementsConfig::new(true)),
         ]
         .into_iter()
         .flatten()
     }
 
-    /// Whether records or dead letters can land on Kafka topic `topic`.
+    /// The setting that has records or dead letters land on Kafka topic
+    /// `topic`, `None` where none does.
     ///
     /// # Errors
     ///
     /// Rules that don't compile.
-    fn writes_records_to(&self, topic: &str) -> Result<bool> {
+    fn writes_records_to(&self, topic: &str) -> Result<Option<String>> {
         let router = Router::new(self, &self.resolved_destinations())?;
         let (routing, dlq) = (&self.routing, &self.routing.dlq);
-        let rows = self.rules.rules.iter();
-        let rows = rows.filter_map(|row| row.set.get(SOURCE_FIELD)?.value.as_deref());
-        // A row may copy its source out of a record, so any name can come with the suffix.
-        let suffix = &*routing.topic_suffix;
-        let any = topic.strip_suffix(suffix).filter(|_| !suffix.is_empty());
-        let mut sources = rows
-            .chain(any)
-            .chain([&*routing.default_source])
-            .chain(routing.source_to_topic.keys().map(String::as_str));
-        let named = self.destinations.named.values();
-        let mut named = named
-            .filter_map(|spec| spec.kafka.as_ref()?.topic.as_ref())
-            .chain(self.webhook.callers.iter().map(|own| &own.topic))
-            .chain(router.listener_topics());
         let dead = if dlq.topic.is_empty() {
             !dlq.topic_suffix.is_empty() && topic.ends_with(&dlq.topic_suffix)
         } else {
             topic == dlq.topic
         };
-        Ok(dead
-            || named.any(|own| own == topic)
-            || sources.any(|source| router.topic_of(source) == topic))
+        if dead {
+            return Ok(Some("routing.dlq".into()));
+        }
+        for (name, spec) in &self.destinations.named {
+            if spec.kafka.as_ref().and_then(|own| own.topic.as_deref()) == Some(topic) {
+                return Ok(Some(format!("destinations.{name}.kafka.topic")));
+            }
+        }
+        if let Some(caller) = self.webhook.callers.iter().find(|own| own.topic == topic) {
+            return Ok(Some(format!("webhook.callers {}", caller.name)));
+        }
+        if router.listener_topics().any(|own| own == topic) {
+            return Ok(Some("flow.split".into()));
+        }
+        let rows = self.rules.rules.iter();
+        let rows = rows.filter_map(|row| row.set.get(SOURCE_FIELD)?.value.as_deref());
+        // A row may copy its source out of a record, so any name can come with the suffix.
+        let suffix = &*routing.topic_suffix;
+        let any = topic.strip_suffix(suffix).filter(|_| !suffix.is_empty());
+        let mapped = routing.source_to_topic.keys();
+        let mut sources = [("routing.default_source", &*routing.default_source)]
+            .into_iter()
+            .chain(mapped.map(|source| ("routing.source_to_topic", source.as_str())))
+            .chain(rows.map(|source| ("rules", source)))
+            .chain(any.map(|source| (ANY_SOURCE, source)));
+        Ok(sources
+            .find(|(_, source)| router.topic_of(source) == topic)
+            .map(|(place, _)| place.into()))
+    }
+
+    /// Refuse a `kafka_in` section that can't run, or that would read a topic
+    /// this config writes to on the same brokers. `cap` is the most one request
+    /// may take.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] naming the key, and for such a topic both places.
+    pub(crate) fn check_kafka_in(&self, cap: usize) -> Result<()> {
+        if !self.kafka_in.enabled {
+            return Ok(());
+        }
+        let is_site = self.relay_path().is_some();
+        if !is_site && !self.routing.dlq.enabled {
+            return Err(Error::Config(
+                "kafka_in needs routing.dlq.enabled: a record that can't be taken is dead-lettered"
+                    .into(),
+            ));
+        }
+        let kafka = self.kafka_in.resolved(cap)?;
+        if !self.kafka_in.shares_brokers(&self.kafka) {
+            return Ok(());
+        }
+        let bookmarks = self.wec.enabled.then_some(&self.wec.bookmarks.kafka.topic);
+        for topic in &kafka.topics {
+            let place = if bookmarks == Some(topic) {
+                Some("wec.bookmarks.kafka.topic".into())
+            } else if is_site {
+                None
+            } else {
+                self.writes_records_to(topic)?
+            };
+            if let Some(place) = place {
+                return Err(Error::Config(format!(
+                    "kafka_in.kafka.topics names '{topic}', which the receiver also writes to on \
+                     the same brokers ({place})"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Validate the configuration.
@@ -461,6 +548,10 @@ impl Config {
         if self.server.bind_address.is_empty() {
             return Err(Error::Config("server.bind_address is required".into()));
         }
+
+        crate::relay::sending::validate(self).map_err(Error::Config)?;
+        // A site's records all go to its own queue, so none needs a broker.
+        let needs_brokers = self.relay_path().is_none() && self.kafka.brokers.is_empty();
 
         let known_transports = [TRANSPORT_KAFKA, TRANSPORT_GRPC];
         if !known_transports.contains(&self.transport.as_str()) {
@@ -518,7 +609,7 @@ impl Config {
         // `loader` with `loader.transport: kafka` is a bus destination, so a
         // brokerless config that routes there is refused here rather than per
         // record under traffic.
-        if self.resolved_destinations().uses_bus() && self.kafka.brokers.is_empty() {
+        if needs_brokers && self.resolved_destinations().uses_bus() {
             return Err(Error::Config(
                 "kafka.brokers is required when a destination is on the bus \
                  (destinations, or loader.transport: kafka)"
@@ -540,6 +631,7 @@ impl Config {
             ));
         }
         crate::tenancy::validate(&self.ingest_bindings).map_err(Error::Config)?;
+        crate::relay::validate(self).map_err(Error::Config)?;
         // A reload whose rules do not compile is refused here, so the running set stays.
         crate::routing::compile_rules(self)?;
 
@@ -548,6 +640,10 @@ impl Config {
         if self.one_way_udp.enabled {
             let cap = crate::pipeline::reserve::cap_at_load(self.server.max_request_memory)?;
             self.one_way_udp.resolved(&self.server.ip_filter, cap)?;
+        }
+        if self.kafka_in.enabled {
+            let cap = crate::pipeline::reserve::cap_at_load(self.server.max_request_memory)?;
+            self.check_kafka_in(cap)?;
         }
         crate::server::client_ip::TrustedProxies::parse(&self.server.trusted_proxies)
             .map_err(|e| Error::Config(format!("server.trusted_proxies: {e}")))?;
@@ -575,7 +671,7 @@ impl Config {
             .map_err(|e| Error::Config(format!("flow: {e}")))?;
         // A caller's topic is a Kafka topic; without brokers every accepted
         // record would fail at delivery.
-        if self.webhook.enabled && self.kafka.brokers.is_empty() {
+        if self.webhook.enabled && needs_brokers {
             return Err(Error::Config(
                 "webhook.enabled is true but kafka.brokers is empty -- every webhook \
                  caller delivers to a Kafka topic"
@@ -1193,6 +1289,11 @@ impl Normalize for Config {
         {
             sasl.enabled = true;
         }
+        if let Some(relay) = &self.relay
+            && self.wec.bookmarks.file == wec::WecBookmarkFiles::default()
+        {
+            self.wec.bookmarks.file.path = relay.path.join(crate::relay::sending::WINDOWS);
+        }
     }
 }
 
@@ -1619,8 +1720,8 @@ pub struct BearerConfig {
     /// is part of a token, never a separator.
     pub secret_source: Option<String>,
 
-    /// Token refresh interval in seconds (for secret-sourced tokens). 0 loads
-    /// the secret once at startup.
+    /// Seconds between reads of `secret_source`. 0 reads it at startup and on
+    /// each config reload alone. A failed read keeps the tokens in use.
     /// Default: 300 (5 minutes)
     pub refresh_interval_secs: u64,
 }
@@ -1773,7 +1874,8 @@ pub struct OtlpConfig {
     /// milliseconds. OTel exporters give up after 10 s by default, so a longer
     /// hold keeps the bytes of a request nobody is waiting on. Raise it with
     /// the exporters' `timeout`. A gRPC export is bounded by its own
-    /// `grpc-timeout` instead.
+    /// `grpc-timeout` instead. A relay site's block isn't bounded by this: it
+    /// is held up to 25 s.
     pub http_max_hold_ms: u64,
 }
 
@@ -2556,7 +2658,7 @@ pub struct IngestBindingsConfig {
 
     /// By listener, for a request that carries no credential the receiver can
     /// name: `http`, `grpc`, `otlp`, `splunk_hec`, `prometheus_rw`, `syslog`,
-    /// `fluent`, `lumberjack`, `gelf`, `one_way_udp`, `netflow`, `sflow`.
+    /// `fluent`, `lumberjack`, `gelf`, `one_way_udp`, `kafka_in`, `netflow`, `sflow`.
     pub listeners: std::collections::BTreeMap<Listener, OrgBinding>,
 }
 
@@ -2570,6 +2672,10 @@ pub struct OrgBinding {
     /// The org a record takes when no rule picks one of `orgs`. Unset is the
     /// first of `orgs`.
     pub default_org: Option<String>,
+
+    /// The credential is a relay's: a receiver at another site. It has this in
+    /// place of `orgs`, and is taken on `POST /ingest` and both OTLP ports.
+    pub relay: Option<crate::relay::config::RelayBinding>,
 }
 
 /// What the receiver does with an `_org_id` the sender put in the record.
@@ -5710,6 +5816,57 @@ kafka:
             assert_eq!(listen.max_session_bytes, 3 << 20, "{name}");
             assert_eq!(listen.address, "0.0.0.0:7400", "{name}");
             assert_eq!(listen.max_in_flight_bytes, 0, "{name}");
+        }
+    }
+
+    /// A site is set up from the env alone, in both double-underscore forms.
+    #[cfg(feature = "otlp")]
+    #[test]
+    fn a_relay_reaches_the_config_from_the_env() {
+        use scalo::transport::otlp::OtlpProtocol;
+
+        for prefix in ["DFE_RECEIVER_RELAY", "DFE_RECEIVER__RELAY"] {
+            let vars = [
+                ("PATH", "/data/relay"),
+                ("MAX_DISK_BYTES", "8589934592"),
+                ("OTLP__ENDPOINT", "http://central.example.com:4318"),
+                ("OTLP__PROTOCOL", "http"),
+                ("OTLP__TOKEN_FILE", "/run/secrets/relay-token"),
+                ("OTLP__ALLOW_INSECURE_TRANSPORT", "true"),
+            ]
+            .map(|(key, value)| (format!("{prefix}__{key}"), Some(value)));
+            let config = temp_env::with_vars(vars, || Config::from_cascade(&cascade())).unwrap();
+            let want = RelayConfig {
+                path: "/data/relay".into(),
+                max_disk_bytes: 8 << 30,
+                otlp: Some(RelayOtlp {
+                    endpoint: "http://central.example.com:4318".into(),
+                    protocol: OtlpProtocol::Http,
+                    token_file: "/run/secrets/relay-token".into(),
+                    allow_insecure_transport: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(config.relay, Some(want), "{prefix}");
+
+            let vars = [
+                ("PATH", "/data/relay"),
+                ("HTTP__ENDPOINT", "https://central.example.com:8443"),
+                ("HTTP__TOKEN_FILE", "/run/secrets/relay-token"),
+            ]
+            .map(|(key, value)| (format!("{prefix}__{key}"), Some(value)));
+            let config = temp_env::with_vars(vars, || Config::from_cascade(&cascade())).unwrap();
+            let want = RelayConfig {
+                path: "/data/relay".into(),
+                http: Some(RelayHttp {
+                    endpoint: "https://central.example.com:8443".into(),
+                    token_file: "/run/secrets/relay-token".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(config.relay, Some(want), "{prefix}");
         }
     }
 

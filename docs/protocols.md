@@ -79,9 +79,15 @@ The pipeline refuses JSON nested past 64 levels, and `arrays: always` makes each
 
 `syslog.message_xml: true` (default `false`) adds a message that begins with `<` as one JSON document in `message_xml`, beside `message`. It is never split and a SOAP envelope is left whole. A message the reader refuses is counted on `receiver_parse_failures_total{transport="syslog"}` and lands without the field.
 
+## OTLP exports
+
+The HTTP port takes `/v1/logs`, `/v1/traces` and `/v1/metrics` as protobuf or OTLP/JSON. JSON needs a `Content-Type` of `application/json`. An export with no `Content-Type`, or one that isn't JSON, is read as protobuf. The answer is in the export's own format. The gRPC port takes the three `Export` methods. Both take a body as it is or compressed with gzip or zstd, and answer any other encoding with a 415 or `UNIMPLEMENTED`.
+
+In `hyperdx` mode an OTLP log record is one row of the `otel_logs` table, with the columns the OpenTelemetry Collector's ClickHouse exporter writes. scalo's `iter_log_rows` makes it, and the receiver names an empty `SeverityText` from `SeverityNumber` (`TRACE` to `FATAL`). A record with no event time takes its observed time as `Timestamp`, and `ObservedTimestamp` isn't sent because the table has no such column. In `generic` mode the record is a JSON envelope with both times, the body as native JSON and bytes as hex.
+
 ## Vector and OTLP metric records
 
-The gRPC listener speaks Vector's sink protocol. A Vector metric becomes a record with `_vector_type: "metric"`, its name, namespace, kind, tags (`tags_v2` where sent, a multi-valued tag as an array) and `interval_ms`, and its value under its kind: `counter`, `gauge`, `set`, `distribution`, `aggregated_histogram`, `aggregated_summary` or `sketch`. One with no value is refused with `INVALID_ARGUMENT`.
+The gRPC listener speaks Vector's sink protocol and scalo's own. A record over scalo's is the JSON its sender wrote, handled as a line of an NDJSON body is, and its key and headers aren't read. A Vector metric becomes a record with `_vector_type: "metric"`, its name, namespace, kind, tags (`tags_v2` where sent, a multi-valued tag as an array) and `interval_ms`, and its value under its kind: `counter`, `gauge`, `set`, `distribution`, `aggregated_histogram`, `aggregated_summary` or `sketch`. One with no value is refused with `INVALID_ARGUMENT`.
 
 Each OTLP data point is one record. An exponential histogram has its buckets either side of zero as `positive_offset` and `positive_bucket_counts` and the `negative_` pair (`PositiveOffset`, `PositiveBucketCounts` and so on in `hyperdx` mode), with `zero_threshold` in `generic`. A data point's exemplars ride on its record: `exemplars` in `generic`, the `Exemplars.*` arrays in `hyperdx`, trace and span ids as hex. Remote write builds its records the same way, and both modes hold every OTLP exemplar and bucket.
 
@@ -126,6 +132,10 @@ The other listeners do not offer the knob: their payload is JSON or passes throu
 ## One-way UDP
 
 Off by default. Each payload a scalo `transport-udp` sender packs is one JSON record. See [one-way-udp.md](one-way-udp.md).
+
+## Kafka
+
+Off by default. Each record of the topics named is one JSON record. See [kafka-in.md](kafka-in.md).
 
 ## Flow (NetFlow + sFlow)
 

@@ -43,6 +43,7 @@ use crate::config::PrometheusRwConfig;
 use crate::error::{Error, RETRY_AFTER_SECS, Result};
 use crate::metrics::Metrics;
 use crate::pipeline::{Acks, PipelineState};
+use crate::relay::gate::Gate;
 use crate::server::auth::{TokenAuth, principal_or_listener};
 use crate::server::budget::{self, Field, Shape};
 use crate::server::charged::{count_refusal, hold_here, take_here};
@@ -174,16 +175,15 @@ async fn run_prometheus_rw_server(
     shutdown: CancellationToken,
     bound: &BoundAddr,
 ) -> Result<()> {
-    let handshake = Handshake::of(&config.tls);
-    let auth_state = create_auth_state(&config.auth, handshake).await?;
-    crate::server::http::spawn_auth_reload_watcher(
+    let auth_state = create_auth_state(
         pipeline.shared_config(),
-        auth_state.clone(),
+        &config.auth,
         |config| &config.prometheus_rw.auth,
-        handshake,
+        Handshake::of(&config.tls),
         TRANSPORT,
         shutdown.clone(),
-    );
+    )
+    .await?;
     let mode = config.mode;
 
     // `server.ip_filter` and `server.rate_limit` govern the ingest surface, not
@@ -211,7 +211,7 @@ async fn run_prometheus_rw_server(
             crate::server::http::shed_under_pressure,
         ))
         .layer(axum::middleware::from_fn_with_state(
-            TokenAuth::new(auth_state, metrics.clone(), TRANSPORT),
+            TokenAuth::new(auth_state, metrics.clone(), TRANSPORT, Gate::of(&pipeline)),
             crate::server::auth::token_auth_middleware,
         ))
         .with_state(state);

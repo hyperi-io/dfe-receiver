@@ -26,6 +26,7 @@ fn exemplar() -> Exemplar {
             value: Some(pb::common::v1::AnyValue {
                 value: Some(pb::common::v1::any_value::Value::StringValue("/api".into())),
             }),
+            ..Default::default()
         }],
         time_unix_nano: NOW + 500_000_000,
         span_id: vec![0xde, 0xf4, 0x56, 0x00, 0x00, 0x00, 0x00, 0x01],
@@ -220,6 +221,7 @@ fn two_resources_of_two_scopes(
         value: Some(pb::common::v1::AnyValue {
             value: Some(pb::common::v1::any_value::Value::StringValue(v.into())),
         }),
+        ..Default::default()
     };
     let scope = ScopeMetrics {
         scope: Some(pb::common::v1::InstrumentationScope {

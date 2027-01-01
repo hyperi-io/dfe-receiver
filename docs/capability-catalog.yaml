@@ -9,7 +9,7 @@
     maturity: stable
   - kind: ingest
     name: grpc
-    description: gRPC ingest (scalo Vector-compatible push service).
+    description: gRPC ingest (Vector's protocol and scalo's own).
     maturity: stable
   - kind: ingest
     name: otlp
@@ -42,6 +42,10 @@
   - kind: ingest
     name: one_way_udp
     description: scalo one-way UDP, for links with no path back.
+    maturity: stable
+  - kind: ingest
+    name: kafka_in
+    description: Topics on a Kafka cluster, each record one JSON object.
     maturity: stable
   - kind: ingest
     name: flow

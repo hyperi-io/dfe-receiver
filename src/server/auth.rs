@@ -36,21 +36,26 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::{Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use scalo::SensitiveString;
 use scalo::logger::log_debounced;
 use scalo::logger::security::{self, SecurityEvent, SecurityOutcome};
 use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::config::{AuthConfig, AuthMode, BearerConfig};
 use crate::error::Result;
 use crate::metrics::{AuthFailureReason, Metrics};
+use crate::relay::gate::Gate;
 use crate::server::client_ip::ClientIp;
 use crate::tenancy::{Principal, is_credential_id};
 
 /// Shortest gap between two log lines for one failure reason, or one misconfiguration.
 const AUTH_LOG_INTERVAL_MS: u64 = 5_000;
+
+/// The longest a token secret may take to read.
+const SECRET_READ: Duration = Duration::from_secs(10);
 
 /// When a request last found the auth configuration unusable.
 static AUTH_MISCONFIGURED_LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -59,6 +64,17 @@ static AUTH_MISCONFIGURED_LOGGED: AtomicU64 = AtomicU64::new(0);
 pub struct Auth {
     pub config: AuthConfig,
     pub bearer_provider: Option<Arc<BearerTokenProvider>>,
+}
+
+impl Auth {
+    /// Read the bearer token secret again, where there is one.
+    pub async fn refresh_tokens(&self) {
+        if let Some(provider) = &self.bearer_provider
+            && let Some(source) = &self.config.bearer.secret_source
+        {
+            provider.refresh(source).await;
+        }
+    }
 }
 
 /// A listener's authentication, replaced whole when its config reloads, so a
@@ -248,6 +264,11 @@ fn token_table<'a>(
 pub struct BearerTokenProvider {
     /// SHA-256 hashes of valid tokens and the credential each names (thread-safe for hot reloading).
     token_hashes: RwLock<TokenTable>,
+    /// The source the tokens were read from, `None` while they're the config's.
+    /// Locked across a read, so the last read to start is the one that stays.
+    read_from: tokio::sync::Mutex<Option<String>>,
+    /// The last read to go over [`SECRET_READ`].
+    slow_read: Mutex<Option<JoinHandle<Result<String>>>>,
     /// How static, loaded and rotated entries are read.
     entries: Entries,
     /// Shutdown signal for background refresh.
@@ -274,6 +295,8 @@ impl BearerTokenProvider {
 
         Self {
             token_hashes: RwLock::new(table),
+            read_from: tokio::sync::Mutex::new(None),
+            slow_read: Mutex::new(None),
             entries,
             shutdown_tx,
         }
@@ -298,7 +321,17 @@ impl BearerTokenProvider {
     /// secret source that cannot load is a misconfiguration the operator has
     /// to see.
     pub async fn from_config(config: &BearerConfig) -> Result<Self> {
-        Self::load(config, Entries::Named).await
+        Self::load(config, Entries::Named, None).await
+    }
+
+    /// [`Self::from_config`] on a reload. Where the secret can't be read, the
+    /// tokens `running` read from the same source stay in use.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_config`], where `running` has none from that source.
+    pub async fn reload_from_config(config: &BearerConfig, running: Option<&Self>) -> Result<Self> {
+        Self::load(config, Entries::Named, running).await
     }
 
     /// A provider whose every entry is one whole shared secret, never a credential id and token.
@@ -307,19 +340,27 @@ impl BearerTokenProvider {
     ///
     /// As [`Self::from_config`].
     pub async fn shared_secret_from_config(config: &BearerConfig) -> Result<Self> {
-        Self::load(config, Entries::Verbatim).await
+        Self::load(config, Entries::Verbatim, None).await
     }
 
     /// The provider `config` describes, its entries read as `entries` says.
-    async fn load(config: &BearerConfig, entries: Entries) -> Result<Self> {
+    async fn load(config: &BearerConfig, entries: Entries, running: Option<&Self>) -> Result<Self> {
         token_table(config.tokens.iter().map(SensitiveString::expose), entries)
             .map_err(|e| crate::error::Error::Config(format!("bearer.tokens: {e}")))?;
         let provider = Self::with_entries(&config.tokens, entries);
 
         // If secret source is configured, load tokens from secret manager
         if let Some(ref source) = config.secret_source
-            && let Err(e) = provider.load_tokens(source).await
+            && let Err(e) = provider
+                .load_tokens(source, running.unwrap_or(&provider))
+                .await
         {
+            if let Some(running) = running
+                && provider.keep_tokens_of(running, source).await
+            {
+                log_failed_refresh(&e);
+                return Ok(provider);
+            }
             if config.tokens.is_empty() {
                 return Err(crate::error::Error::Config(format!(
                     "bearer secret_source '{source}' failed to load ({e}) and no \
@@ -338,30 +379,74 @@ impl BearerTokenProvider {
     /// The source is a `provider:path[:key]` reference as
     /// [`crate::secrets::read`] accepts. The content holds one token entry per
     /// line. One that does not parse leaves the current tokens in place.
-    async fn load_tokens(&self, source: &str) -> Result<()> {
-        let content = crate::secrets::read(source).await?;
+    /// A `token.rotated` event says the tokens differ from those of `replaced`.
+    async fn load_tokens(&self, source: &str, replaced: &Self) -> Result<()> {
+        let mut read_from = self.read_from.lock().await;
+        let content = self.read_secret(source).await?;
         let new_hashes = token_table(secret_entries(&content), self.entries)
             .map_err(|e| crate::error::Error::Config(format!("bearer secret '{source}': {e}")))?;
 
         let count = new_hashes.len();
         info!(count, source = %source, "Loaded bearer tokens from secret");
+        let changed = *replaced.token_hashes.read() != new_hashes;
         *self.token_hashes.write() = new_hashes;
+        *read_from = Some(source.to_owned());
 
-        security::token_rotated(
-            "bearer_refresh",
-            &format!("{count} tokens loaded from secret"),
-        );
+        if changed {
+            security::token_rotated(
+                "bearer_refresh",
+                &format!("{count} tokens loaded from secret"),
+            );
+        }
 
         Ok(())
     }
 
+    /// Read `source` within [`SECRET_READ`]. A file read can't be stopped and
+    /// holds a thread, so no other starts until a slow one ends.
+    async fn read_secret(&self, source: &str) -> Result<String> {
+        let failed =
+            |why: &str| crate::error::Error::Config(format!("secret source '{source}' {why}"));
+        let still_going = |read: &JoinHandle<_>| !read.is_finished();
+        if self.slow_read.lock().as_ref().is_some_and(still_going) {
+            return Err(failed("is still being read"));
+        }
+        let spec = source.to_owned();
+        let mut read = tokio::spawn(async move { crate::secrets::read(&spec).await });
+        if let Ok(done) = tokio::time::timeout(SECRET_READ, &mut read).await {
+            return done.map_err(|e| failed(&e.to_string()))?;
+        }
+        *self.slow_read.lock() = Some(read);
+        Err(failed("took too long to read"))
+    }
+
+    /// Take the tokens `running` read from `source`. False where it has none.
+    async fn keep_tokens_of(&self, running: &Self, source: &str) -> bool {
+        let read_from = running.read_from.lock().await;
+        if read_from.as_deref() != Some(source) {
+            return false;
+        }
+        let tokens = running.token_hashes.read().clone();
+        *self.token_hashes.write() = tokens;
+        self.read_from.lock().await.clone_from(&read_from);
+        true
+    }
+
+    /// Read the tokens from `source` again. A read that fails is logged and
+    /// keeps the ones in use.
+    pub async fn refresh(&self, source: &str) {
+        if let Err(e) = self.load_tokens(source, self).await {
+            log_failed_refresh(&e);
+        }
+    }
+
     /// Start background token refresh task, `None` for a zero `interval`,
-    /// which refreshes never: the secret was loaded once at build.
+    /// where a config reload alone reads the secret again.
     pub fn start_refresh_task(
         self: Arc<Self>,
         source: String,
         interval: Duration,
-    ) -> Option<tokio::task::JoinHandle<()>> {
+    ) -> Option<JoinHandle<()>> {
         // A zero-period timer panics the task it runs in.
         if interval.is_zero() {
             return None;
@@ -378,19 +463,7 @@ impl BearerTokenProvider {
                         info!("Bearer token refresh task stopping");
                         break;
                     }
-                    _ = ticker.tick() => {
-                        if let Err(e) = self.load_tokens(&source).await {
-                            error!(error = %e, "Failed to refresh bearer tokens");
-                            security::SecurityEvent::new(
-                                "token.rotated",
-                                "bearer_refresh",
-                                security::SecurityOutcome::Error,
-                            )
-                            .reason("refresh_failed")
-                            .detail(&e.to_string())
-                            .emit();
-                        }
-                    }
+                    _ = ticker.tick() => self.refresh(&source).await,
                 }
             }
         }))
@@ -425,6 +498,14 @@ impl Drop for BearerTokenProvider {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn log_failed_refresh(error: &crate::error::Error) {
+    error!(error = %error, "Token refresh failed, so the ones in use stay");
+    SecurityEvent::new("token.rotated", "bearer_refresh", SecurityOutcome::Error)
+        .reason("refresh_failed")
+        .detail(&error.to_string())
+        .emit();
 }
 
 /// The client a refused request is reported against: the attributed
@@ -505,18 +586,40 @@ pub struct TokenAuth {
     auth: AuthState,
     metrics: Arc<Metrics>,
     transport: &'static str,
+    relays: Gate,
 }
 
 impl TokenAuth {
-    /// Check requests against `auth`, recording refusals on `metrics` under `transport`.
+    /// Check requests against `auth`, recording refusals on `metrics` under
+    /// `transport`. `relays` turns away a relay's credential.
     #[must_use]
-    pub fn new(auth: AuthState, metrics: Arc<Metrics>, transport: &'static str) -> Self {
+    pub fn new(
+        auth: AuthState,
+        metrics: Arc<Metrics>,
+        transport: &'static str,
+        relays: Gate,
+    ) -> Self {
         Self {
             auth,
             metrics,
             transport,
+            relays,
         }
     }
+}
+
+/// `principal`, unless `relays` turns it away on `transport`, which answers as
+/// an unknown token does. A relay let through counts as contact with its site.
+fn past_gate(
+    relays: &Gate,
+    principal: Principal,
+    transport: &str,
+) -> std::result::Result<Principal, AuthError> {
+    if relays.refuses(&principal, transport) {
+        return Err(AuthError::unknown_token());
+    }
+    relays.heard_from(&principal);
+    Ok(principal)
 }
 
 /// A tonic interceptor checking the `authorization` metadata key against
@@ -527,11 +630,12 @@ impl TokenAuth {
 /// headers `accepted_headers` names. Under `mtls` it checks nothing, as the
 /// HTTP middleware does: the handshake has verified the client certificate.
 /// Under `none`, which a reload can switch a running listener to, it checks
-/// nothing either.
+/// nothing either. `relays` turns away a relay's credential.
 pub fn grpc_auth_interceptor(
     auth: AuthState,
     metrics: Arc<Metrics>,
     transport: &'static str,
+    relays: Gate,
 ) -> impl Fn(tonic::Request<()>) -> std::result::Result<tonic::Request<()>, tonic::Status> + Clone {
     move |mut req: tonic::Request<()>| {
         let mut headers = axum::http::HeaderMap::new();
@@ -547,7 +651,7 @@ pub fn grpc_auth_interceptor(
             AuthMode::Mtls | AuthMode::None => Ok(Principal::Listener(transport)),
             _ => validate_bearer_auth(&current, &headers),
         };
-        match verdict {
+        match verdict.and_then(|principal| past_gate(&relays, principal, transport)) {
             Ok(principal) => {
                 req.extensions_mut().insert(principal);
                 Ok(req)
@@ -622,7 +726,7 @@ pub async fn token_auth_middleware(
         AuthMode::None | AuthMode::Mtls => Ok(Principal::Listener(gate.transport)),
     };
 
-    match auth_result {
+    match auth_result.and_then(|principal| past_gate(&gate.relays, principal, gate.transport)) {
         Ok(principal) => {
             request.extensions_mut().insert(principal);
             next.run(request).await
@@ -705,10 +809,7 @@ pub fn validate_bearer_auth(
             debug!("Bearer token accepted");
             Ok(principal)
         }
-        None => Err(AuthError::refused(
-            AuthFailureReason::InvalidToken,
-            "invalid_bearer_token",
-        )),
+        None => Err(AuthError::unknown_token()),
     }
 }
 
@@ -730,6 +831,11 @@ impl AuthError {
             message: message.to_string(),
             reason: Some(reason),
         }
+    }
+
+    /// The refusal of a token no entry holds.
+    fn unknown_token() -> Self {
+        Self::refused(AuthFailureReason::InvalidToken, "invalid_bearer_token")
     }
 
     /// A 500 for auth the configuration asks for and cannot check.
@@ -1227,6 +1333,7 @@ mod tests {
                     AuthState::with_bearer_provider_arc(config, Arc::new(provider)),
                     Arc::new(Metrics::default()),
                     "http",
+                    Gate::no_relays(),
                 ),
                 token_auth_middleware,
             ));
@@ -1362,7 +1469,7 @@ mod tests {
         let source = dir.path().join("tokens");
         std::fs::write(&source, "d\n").unwrap();
         provider
-            .load_tokens(&format!("file:{}", source.display()))
+            .load_tokens(&format!("file:{}", source.display()), &provider)
             .await
             .unwrap();
 
@@ -1371,6 +1478,108 @@ mod tests {
             assert!(!provider.is_valid(old), "{old} must be revoked");
         }
         assert!(provider.is_valid("d"));
+    }
+
+    /// A read that's still waiting when a later one starts doesn't put its
+    /// tokens back over the later one's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_slow_read_never_replaces_the_tokens_of_a_later_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (pipe, file) = (dir.path().join("pipe"), dir.path().join("file"));
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success(), "mkfifo");
+        std::fs::write(&file, "later\n").unwrap();
+        let provider = Arc::new(BearerTokenProvider::new(&["first".into()]));
+        let read = |path: &std::path::Path| {
+            let (provider, source) = (Arc::clone(&provider), format!("file:{}", path.display()));
+            tokio::spawn(async move { provider.refresh(&source).await })
+        };
+
+        // Opening a pipe to read waits for a writer.
+        let slow = read(&pipe);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let later = read(&file);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::fs::write(&pipe, "slow\n").await.unwrap();
+        slow.await.unwrap();
+        later.await.unwrap();
+
+        assert!(provider.is_valid("later"));
+        assert!(!provider.is_valid("slow"));
+    }
+
+    /// A secret that doesn't answer in time fails the read, and so does the
+    /// next one while the first still waits.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_secret_too_slow_to_read_keeps_the_tokens_in_use() {
+        async fn ended(mut refresh: std::pin::Pin<&mut impl Future<Output = ()>>) -> bool {
+            std::future::poll_fn(|cx| std::task::Poll::Ready(refresh.as_mut().poll(cx).is_ready()))
+                .await
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success(), "mkfifo");
+        let source = format!("file:{}", pipe.display());
+        let provider = BearerTokenProvider::new(&["first".into()]);
+
+        // Opening a pipe to read waits for a writer.
+        let first = {
+            let mut refresh = std::pin::pin!(provider.refresh(&source));
+            let early = ended(refresh.as_mut()).await;
+            tokio::time::advance(SECRET_READ + Duration::from_secs(1)).await;
+            (early, ended(refresh.as_mut()).await)
+        };
+        let next = ended(std::pin::pin!(provider.refresh(&source))).await;
+        // The runtime waits for the thread that holds the pipe.
+        drop(std::fs::File::options().write(true).open(&pipe).unwrap());
+
+        assert_eq!(first, (false, true), "ends at the limit");
+        assert!(next, "ends at once");
+        assert!(provider.is_valid("first"));
+    }
+
+    /// `token.rotated` is written where the tokens changed, however they're read.
+    #[tokio::test]
+    async fn a_rotation_is_logged_only_where_the_tokens_changed() {
+        let logs = crate::metrics::testing::capture_logs();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tokens");
+        let source = format!("file:{}", file.display());
+        let config = BearerConfig {
+            secret_source: Some(source.clone()),
+            ..BearerConfig::default()
+        };
+        let mut running: Option<BearerTokenProvider> = None;
+        // (the tokens, whether the section is built again, the events by then)
+        for (tokens, rebuilt, events) in [
+            ("site-a:one", true, 1),
+            ("site-a:one", false, 1),
+            ("site-a:one", true, 1),
+            ("site-a:two", false, 2),
+            ("site-a:three", true, 3),
+        ] {
+            std::fs::write(&file, tokens).unwrap();
+            let provider = match running.take() {
+                Some(provider) if !rebuilt => {
+                    provider.refresh(&source).await;
+                    provider
+                }
+                old => BearerTokenProvider::reload_from_config(&config, old.as_ref())
+                    .await
+                    .unwrap(),
+            };
+            let text = logs.text();
+            let written = text.lines().filter(|line| line.contains("token.rotated"));
+            assert_eq!(
+                written.count(),
+                events,
+                "{tokens}, rebuilt {rebuilt}: {text}"
+            );
+            running = Some(provider);
+        }
     }
 
     /// A spray of refused requests writes one log line and counts every refusal.
@@ -1382,7 +1591,12 @@ mod tests {
         let app = axum::Router::new()
             .route("/ingest", axum::routing::post(|| async { "ok" }))
             .layer(axum::middleware::from_fn_with_state(
-                TokenAuth::new(AuthState::new(test_config()), metrics.clone(), "http"),
+                TokenAuth::new(
+                    AuthState::new(test_config()),
+                    metrics.clone(),
+                    "http",
+                    Gate::no_relays(),
+                ),
                 token_auth_middleware,
             ));
         for _ in 0..50 {
@@ -1419,6 +1633,7 @@ mod tests {
                     AuthState::with_bearer_provider_arc(config, Arc::new(provider)),
                     Arc::new(Metrics::default()),
                     "http",
+                    Gate::no_relays(),
                 ),
                 token_auth_middleware,
             ));
@@ -1492,7 +1707,12 @@ mod tests {
             ),
         ];
         for (case, auth, token, admitted) in cases {
-            let check = grpc_auth_interceptor(auth, Arc::new(Metrics::default()), "grpc");
+            let check = grpc_auth_interceptor(
+                auth,
+                Arc::new(Metrics::default()),
+                "grpc",
+                Gate::no_relays(),
+            );
             let mut request = tonic::Request::new(());
             if let Some(token) = token {
                 request

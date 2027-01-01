@@ -40,17 +40,11 @@ use dfe_receiver::server::http::{split_batch_body, split_json_array};
 use dfe_receiver::server::lumberjack::codec::{CompressedFrames, read_frame};
 use dfe_receiver::server::netflow::decoder::NetflowDecoder;
 #[cfg(feature = "otlp")]
-use dfe_receiver::server::otlp::budget as otlp_budget;
-#[cfg(feature = "otlp")]
 use dfe_receiver::server::otlp::convert::{
     OtlpMode, convert_logs, convert_metrics, convert_traces,
 };
 #[cfg(feature = "otlp")]
-use dfe_receiver::server::otlp::pb::collector::logs::v1::ExportLogsServiceRequest;
-#[cfg(feature = "otlp")]
-use dfe_receiver::server::otlp::pb::collector::metrics::v1::ExportMetricsServiceRequest;
-#[cfg(feature = "otlp")]
-use dfe_receiver::server::otlp::pb::collector::trace::v1::ExportTraceServiceRequest;
+use dfe_receiver::server::otlp::estimate::request_bytes;
 use dfe_receiver::server::prometheus_rw::convert::{PrometheusRwMode, write_request_to_json};
 use dfe_receiver::server::prometheus_rw::proto::WriteRequest;
 use dfe_receiver::server::prometheus_rw::{admit, decompress};
@@ -73,6 +67,8 @@ use picky_krb::crypto::CipherSuite;
 use picky_krb::messages::ApReq;
 use prost::Message;
 use scalo::memory::{MemoryGuard, MemoryGuardConfig};
+#[cfg(feature = "otlp")]
+use scalo::transport::otlp::{OtlpEncoding, OtlpExport, OtlpSignal};
 use tokio_util::codec::Decoder;
 
 /// Most events a batched `/ingest` body may split into.
@@ -133,35 +129,32 @@ pub fn content_encoding(data: &[u8]) {
 }
 
 #[cfg(feature = "otlp")]
-/// OTLP request budget walk, protobuf decode and conversion, one signal per selector.
+/// OTLP decode, conversion estimate and conversion, one signal and encoding per
+/// selector.
 pub fn otlp(data: &[u8]) {
     let Some((selector, body)) = pick(data) else {
         return;
     };
+    let signal = match selector % 3 {
+        0 => OtlpSignal::Logs,
+        1 => OtlpSignal::Traces,
+        _ => OtlpSignal::Metrics,
+    };
+    let encoding = match selector / 3 % 2 {
+        0 => OtlpEncoding::Protobuf,
+        _ => OtlpEncoding::Json,
+    };
+    let Ok(export) = OtlpExport::decode(signal, encoding, body, MAX_RECORDS) else {
+        return;
+    };
     for mode in [OtlpMode::HyperDx, OtlpMode::Generic] {
-        match selector % 3 {
-            0 => {
-                if otlp_budget::admit::<ExportLogsServiceRequest>(body, DEFAULT_CAP).is_ok()
-                    && let Ok(request) = ExportLogsServiceRequest::decode(body)
-                {
-                    let _ = convert_logs(&request, mode);
-                }
-            }
-            1 => {
-                if otlp_budget::admit::<ExportTraceServiceRequest>(body, DEFAULT_CAP).is_ok()
-                    && let Ok(request) = ExportTraceServiceRequest::decode(body)
-                {
-                    let _ = convert_traces(&request, mode);
-                }
-            }
-            _ => {
-                if otlp_budget::admit::<ExportMetricsServiceRequest>(body, DEFAULT_CAP).is_ok()
-                    && let Ok(request) = ExportMetricsServiceRequest::decode(body)
-                {
-                    let _ = convert_metrics(&request, mode);
-                }
-            }
-        }
+        let _ = request_bytes(&export, body.len(), mode);
+        let _ = match &export {
+            OtlpExport::Logs(logs) => convert_logs(logs, mode),
+            OtlpExport::Traces(traces) => convert_traces(traces, mode),
+            OtlpExport::Metrics(metrics) => convert_metrics(metrics, mode),
+            _ => return,
+        };
     }
 }
 

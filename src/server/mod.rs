@@ -30,6 +30,7 @@ mod hold;
 pub mod http;
 pub mod ip_filter;
 mod json;
+pub mod kafka_in;
 pub mod kernel_drops;
 mod listen;
 pub mod lumberjack;
@@ -67,6 +68,7 @@ use crate::server::fluent::FluentHandler;
 use crate::server::gelf::GelfHandler;
 use crate::server::grpc::GrpcVectorHandler;
 use crate::server::http::HttpHandler;
+use crate::server::kafka_in::KafkaInHandler;
 use crate::server::lumberjack::LumberjackHandler;
 use crate::server::one_way_udp::OneWayUdpHandler;
 #[cfg(feature = "otlp")]
@@ -233,6 +235,15 @@ impl Server {
         if config.one_way_udp.enabled {
             handlers.push(Box::new(OneWayUdpHandler::new(
                 config.one_way_udp.clone(),
+                self.state.clone(),
+                self.metrics.clone(),
+            )));
+        }
+
+        // Topics on a Kafka cluster (if enabled)
+        if config.kafka_in.enabled {
+            handlers.push(Box::new(KafkaInHandler::new(
+                config.kafka_in.clone(),
                 self.state.clone(),
                 self.metrics.clone(),
             )));

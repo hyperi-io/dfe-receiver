@@ -360,6 +360,7 @@ async fn a_batch_held_across_a_reload_keeps_its_org() {
         let binding = OrgBinding {
             orgs: vec![org.to_string()],
             default_org: None,
+            relay: None,
         };
         let listeners = &mut config.ingest_bindings.listeners;
         listeners.insert(Listener::OneWayUdp, binding);
@@ -473,4 +474,41 @@ async fn a_filtered_record_is_dead_lettered_as_on_ingest() {
             assert_eq!(entry.payload, entries[0].payload, "{}", read());
         }
     }
+}
+
+/// On a site a filtered record goes to the queue as a dead letter.
+#[cfg(feature = "otlp")]
+#[tokio::test]
+async fn a_site_queues_a_filtered_record_as_a_dead_letter() {
+    use crate::relay::testing;
+
+    let dir = testing::folder();
+    let relay = testing::relay(dir.path(), testing::NO_CENTRAL);
+    let handler = handler(|config| config.relay = Some(relay)).await;
+    let filtered = FilteredDlqEntry {
+        payload: br#"{"a":1,"_org_id":"other"}"#.to_vec(),
+        key: None,
+        reason: "has(a)".into(),
+    };
+    let batch = WorkBatch::from_records(vec![record(br#"{"n":1}"#.to_vec())])
+        .with_dlq_entries(vec![filtered]);
+
+    // A record nothing takes is offered again for good.
+    let stop = CancellationToken::new();
+    let offered = handler.offer(batch, until(&stop));
+    let left = tokio::time::timeout(Duration::from_secs(10), offered).await;
+
+    assert_eq!(left.expect("a record was never taken"), 0);
+    assert_eq!(handler.metrics.get_requests_success(), 2);
+    assert_eq!(handler.metrics.get_records_dropped(), 0);
+    let calls = testing::stored(dir.path()).await;
+    let [letters, records] = calls.as_slice() else {
+        panic!("{calls:?}");
+    };
+    let letter = serde_json::json!({
+        "_dead_letter": "has(a)", "_org_id": "default", "_raw": r#"{"a":1}"#,
+    });
+    assert_eq!(*letters, [letter]);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["n"], 1);
 }

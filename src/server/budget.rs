@@ -82,13 +82,14 @@ pub(crate) const VALUE: usize = 3 * size_of::<serde_json::Value>();
 pub(crate) const ENTRY: usize = VALUE + 3 * size_of::<(usize, String)>() + 64;
 
 /// What one JSON member takes besides its text: `"":"",`.
-const MEMBER: usize = 6;
+pub(crate) const MEMBER: usize = 6;
 
 /// What escaping adds to a member's own quotes in a value written as text.
+#[cfg(feature = "otlp")]
 const TEXT_QUOTES: usize = 4;
 
 /// The longest text of any JSON number and its comma.
-const NUMBER: usize = 25;
+pub(crate) const NUMBER: usize = 25;
 
 /// The longest text of any float written without an exponent.
 pub(crate) const LONG_FLOAT: usize = 327;
@@ -109,6 +110,7 @@ const MAX_FIELDS: usize = 15;
 static ESCAPED: [u8; 256] = escaped_lengths(false);
 
 /// [`ESCAPED`] once more, for a string inside a value written as text.
+#[cfg(feature = "otlp")]
 static ESCAPED_TWICE: [u8; 256] = escaped_lengths(true);
 
 const fn escaped_lengths(twice: bool) -> [u8; 256] {
@@ -175,8 +177,6 @@ const fn holds_escaped(word: u64) -> bool {
 enum Kind {
     /// Holds records, and none of its own fields are written.
     Group,
-    /// Holds records, its own strings copied into every one of them.
-    Copying,
     /// A record the converter emits.
     Record,
     /// Copied into every record beneath the message that holds it.
@@ -190,15 +190,73 @@ enum Kind {
 /// The JSON one message becomes: the bytes of text, and the bytes its values
 /// take before they are written.
 #[derive(Debug, Default, Clone, Copy)]
-struct Written {
-    text: usize,
-    tree: usize,
+pub(crate) struct Written {
+    pub(crate) text: usize,
+    pub(crate) tree: usize,
 }
 
 impl Written {
+    /// `text` bytes, and `members` JSON values.
+    pub(crate) const fn new(text: usize, members: usize) -> Self {
+        let tree = members * ENTRY;
+        Self { text, tree }
+    }
+
     fn add(&mut self, other: Self) {
         self.text = self.text.saturating_add(other.text);
         self.tree = self.tree.saturating_add(other.tree);
+    }
+}
+
+/// What U+2028 or U+2029 grows by in a value written as text, where scalo's log
+/// rows write its 3 bytes as a `u2028` after two backslashes.
+#[cfg(feature = "otlp")]
+const SEPARATOR_GROWS: usize = 4;
+
+/// How many of U+2028 and U+2029 are in `text`.
+#[cfg(feature = "otlp")]
+fn separators(text: &[u8]) -> usize {
+    memchr::memmem::find_iter(text, b"\xe2\x80")
+        .filter(|at| matches!(text.get(at + 2), Some(0xa8 | 0xa9)))
+        .count()
+}
+
+/// What a listener that has the message decoded adds up itself.
+#[cfg(feature = "otlp")]
+impl Written {
+    /// Hold its text as a string too, in a buffer that doubled as it grew.
+    pub(crate) fn hold_as_string(&mut self) {
+        self.tree = self.tree.saturating_add(self.text.saturating_mul(2));
+    }
+
+    /// The string `value`, `as_text` inside a value written as text.
+    pub(crate) fn string(value: &[u8], as_text: bool) -> Self {
+        let text = if as_text {
+            sum_lengths(value, &ESCAPED_TWICE) + SEPARATOR_GROWS * separators(value)
+        } else {
+            sum_lengths(value, &ESCAPED)
+        };
+        Self {
+            text,
+            tree: value.len(),
+        }
+    }
+
+    /// This, its own quotes escaped where it sits in a value written as text.
+    pub(crate) const fn quoted(mut self, as_text: bool) -> Self {
+        if as_text {
+            self.text += TEXT_QUOTES;
+        }
+        self
+    }
+
+    pub(crate) fn and(mut self, other: Self) -> Self {
+        self.add(other);
+        self
+    }
+
+    pub(crate) fn sum(all: impl IntoIterator<Item = Self>) -> Self {
+        all.into_iter().fold(Self::default(), Self::and)
     }
 }
 
@@ -208,14 +266,10 @@ pub struct Shape {
     kind: Kind,
     /// What one takes besides its fields.
     own: Written,
-    /// Whether the converter writes this message as JSON inside a string.
-    text: bool,
     /// Whether some mode writes this record into the last one beside it.
     rides: bool,
     /// Whether field 1 is a gap of empty buckets after the one before it.
     gaps: bool,
-    /// The key of the entry the converter also writes as a column of its own.
-    column: Option<&'static str>,
     fields: &'static [Field],
 }
 
@@ -225,10 +279,8 @@ impl Shape {
         Self {
             kind,
             own,
-            text: false,
             rides: false,
             gaps: false,
-            column: None,
             fields,
         }
     }
@@ -238,16 +290,10 @@ impl Shape {
         Self::new(Kind::Group, Written { text: 0, tree: 0 }, fields)
     }
 
-    /// A message that holds records and copies its own strings into each.
-    pub const fn copying(fields: &'static [Field]) -> Self {
-        Self::new(Kind::Copying, Written { text: 0, tree: 0 }, fields)
-    }
-
     /// A record, of at most `text` bytes and `members` JSON values besides
     /// what its fields hold.
     pub const fn record(text: usize, members: usize, fields: &'static [Field]) -> Self {
-        let tree = members * ENTRY;
-        Self::new(Kind::Record, Written { text, tree }, fields)
+        Self::new(Kind::Record, Written::new(text, members), fields)
     }
 
     /// A message copied into every record beside it.
@@ -262,8 +308,7 @@ impl Shape {
     /// A message written into the one that holds it, as at most `text` bytes
     /// and `members` JSON values besides what its fields hold.
     pub const fn value(text: usize, members: usize, fields: &'static [Field]) -> Self {
-        let tree = members * ENTRY;
-        Self::new(Kind::Value, Written { text, tree }, fields)
+        Self::new(Kind::Value, Written::new(text, members), fields)
     }
 
     /// The key and value of one JSON member.
@@ -274,13 +319,6 @@ impl Shape {
     /// A message decoded and never written.
     pub const fn unwritten(fields: &'static [Field]) -> Self {
         Self::new(Kind::Unwritten, Written { text: 0, tree: 0 }, fields)
-    }
-
-    /// This message, written as JSON inside a string.
-    #[must_use]
-    pub const fn as_text(mut self) -> Self {
-        self.text = true;
-        self
     }
 
     /// This record, which some mode writes into the last one beside it.
@@ -294,13 +332,6 @@ impl Shape {
     #[must_use]
     pub const fn gaps(mut self) -> Self {
         self.gaps = true;
-        self
-    }
-
-    /// This message, its entry under `key` written a second time as a column.
-    #[must_use]
-    pub const fn column(mut self, key: &'static str) -> Self {
-        self.column = Some(key);
         self
     }
 
@@ -327,8 +358,6 @@ enum Holds {
     Message(&'static Shape),
     /// A string of a list.
     Text,
-    /// Bytes written as hex.
-    Hex,
     /// Bytes written as a string where they are UTF-8, as base64 otherwise.
     Raw,
     /// Numbers: how each is laid out, and what each becomes besides its text
@@ -369,11 +398,6 @@ impl Field {
 
     pub const fn strings(tag: u32) -> Self {
         Self::new(tag, size_of::<String>(), Holds::Text)
-    }
-
-    /// Bytes the converter writes as hex.
-    pub const fn hex(tag: u32) -> Self {
-        Self::new(tag, 0, Holds::Hex)
     }
 
     /// Bytes the converter writes as they are where they are UTF-8.
@@ -438,14 +462,24 @@ struct Spent {
 
 /// The records beneath a message.
 #[derive(Debug, Default)]
-struct Rows {
-    count: usize,
-    text: usize,
+pub(crate) struct Rows {
+    pub(crate) count: usize,
+    pub(crate) text: usize,
     /// The largest of them.
     longest: Written,
 }
 
 impl Rows {
+    /// What converting them takes beside the decoded request.
+    pub(crate) fn converting(&self) -> usize {
+        self.text
+            .saturating_add(ROW.saturating_mul(self.count))
+            // A record's values are built beside the shared ones they copy, and
+            // the text it is written into doubles as it grows.
+            .saturating_add(self.longest.tree.saturating_mul(2))
+            .saturating_add(self.longest.text.saturating_mul(3))
+    }
+
     fn add(&mut self, row: Written) {
         self.count += 1;
         self.text = self.text.saturating_add(row.text);
@@ -472,6 +506,25 @@ impl Rows {
     }
 }
 
+#[cfg(feature = "otlp")]
+impl Rows {
+    /// Each of `records`, with `shared` copied into it.
+    pub(crate) fn of(records: impl Iterator<Item = Written>, shared: Written) -> Self {
+        let mut rows = Self::default();
+        records.for_each(|record| rows.add(record));
+        rows.copy(shared);
+        rows
+    }
+
+    /// Every record of `groups`, with `shared` copied into it.
+    pub(crate) fn beneath(groups: impl Iterator<Item = Self>, shared: Written) -> Self {
+        let mut rows = Self::default();
+        groups.for_each(|group| rows.merge(&group));
+        rows.copy(shared);
+        rows
+    }
+}
+
 /// The most bytes `body`, a `what` laid out as `shape`, takes in memory while
 /// it is decoded, converted and sent.
 ///
@@ -486,14 +539,8 @@ impl Rows {
 pub fn admit(body: &[u8], shape: &Shape, what: &str, cap: usize) -> Result<usize> {
     let refuse = |why: &str| Error::Validation(format!("{what} {why}, send smaller batches"));
     let mut spent = Spent::default();
-    let (_, rows) = walk(body, shape, 0, false, &mut spent).map_err(refuse)?;
-    let convert = rows
-        .text
-        .saturating_add(ROW.saturating_mul(rows.count))
-        // A record's values are built beside the shared ones they copy, and
-        // the text it is written into doubles as it grows.
-        .saturating_add(rows.longest.tree.saturating_mul(2))
-        .saturating_add(rows.longest.text.saturating_mul(3));
+    let (_, rows) = walk(body, shape, 0, &mut spent).map_err(refuse)?;
+    let convert = rows.converting();
     let decode = spent.decoded.saturating_add(spent.growing);
     // The body is let go once it is decoded, and the decoded request once it
     // is converted.
@@ -553,7 +600,7 @@ fn next_field<'a>(buf: &mut &'a [u8]) -> Option<Wire<'a>> {
 
 /// The most text a float takes. One in a value written as text, or near
 /// enough to 1, needs no long run of zeros.
-fn float_len(number: f64, as_text: bool) -> usize {
+pub(crate) fn float_len(number: f64, as_text: bool) -> usize {
     let near_one = number == 0.0 || (1e-5..1e17).contains(&number.abs());
     if as_text || near_one || !number.is_finite() {
         NUMBER
@@ -568,13 +615,6 @@ fn whole_len(number: u64) -> usize {
         0..100_000 => 5,
         _ => NUMBER,
     }
-}
-
-/// Whether `entry` is a key and value under `key`.
-fn is_entry(entry: &[u8], key: &str) -> bool {
-    let mut fields = entry;
-    std::iter::from_fn(|| next_field(&mut fields))
-        .any(|field| matches!(field, Wire::Delimited(1, name) if name == key.as_bytes()))
 }
 
 /// The empty buckets field 1 of `span` puts ahead of it.
@@ -596,21 +636,13 @@ fn gap_before(span: &[u8]) -> Written {
 }
 
 /// What the message `buf` of `shape` becomes, and the records beneath it.
-/// `as_text` is whether it sits in a value written as text.
 fn walk(
     buf: &[u8],
     shape: &Shape,
     depth: u32,
-    as_text: bool,
     spent: &mut Spent,
 ) -> std::result::Result<(Written, Rows), &'static str> {
-    let outermost = shape.text && !as_text;
-    let as_text = as_text || shape.text;
-    let lengths = if as_text { &ESCAPED_TWICE } else { &ESCAPED };
     let mut own = shape.own;
-    if as_text {
-        own.text += TEXT_QUOTES;
-    }
     let mut shared = Written::default();
     let mut rows = Rows::default();
     let mut riding = Written::default();
@@ -639,24 +671,19 @@ fn walk(
                     counts[at] += 1;
                     own.add(number_in_list());
                 } else if shape.kind == Kind::Value {
-                    own.text += float_len(number, as_text);
+                    own.text += float_len(number, false);
                 }
                 continue;
             }
         };
         let Some((at, field)) = shape.field(tag) else {
             spent.decoded += value.len().max(8);
-            let string = Written {
-                text: sum_lengths(value, lengths),
-                tree: value.len(),
-            };
             match shape.kind {
-                Kind::Copying => shared.add(Written {
-                    text: string.text + MEMBER,
-                    tree: string.tree + ENTRY,
-                }),
                 Kind::Group | Kind::Unwritten => {}
-                Kind::Record | Kind::Shared | Kind::Value => own.add(string),
+                Kind::Record | Kind::Shared | Kind::Value => own.add(Written {
+                    text: json_len(value),
+                    tree: value.len(),
+                }),
             }
             continue;
         };
@@ -673,17 +700,13 @@ fn walk(
                     // prost refuses a message nested past here.
                     continue;
                 }
-                let (mut written, beneath) = walk(value, child, depth + 1, as_text, spent)?;
+                let (mut written, beneath) = walk(value, child, depth + 1, spent)?;
                 // The first one's field is where the buckets start, which fills none.
                 if child.gaps && counts[at] > 1 {
                     written.add(gap_before(value));
                 }
-                if shape.column.is_some_and(|key| is_entry(value, key)) {
-                    let column = written;
-                    written.add(column);
-                }
                 match child.kind {
-                    Kind::Group | Kind::Copying => rows.merge(&beneath),
+                    Kind::Group => rows.merge(&beneath),
                     Kind::Record => {
                         rows.add(written);
                         if child.rides {
@@ -699,22 +722,15 @@ fn walk(
                 counts[at] += 1;
                 spent.decoded += value.len().max(8);
                 own.add(Written {
-                    text: sum_lengths(value, lengths) + MEMBER,
+                    text: json_len(value) + MEMBER,
                     tree: value.len() + VALUE,
-                });
-            }
-            Holds::Hex => {
-                spent.decoded += value.len().max(8);
-                own.add(Written {
-                    text: 2 * value.len(),
-                    tree: 2 * value.len(),
                 });
             }
             Holds::Raw => {
                 spent.decoded += value.len().max(8);
                 let base64 = value.len().div_ceil(3) * 4;
                 own.add(Written {
-                    text: sum_lengths(value, lengths).max(base64),
+                    text: json_len(value).max(base64),
                     tree: base64,
                 });
             }
@@ -746,11 +762,7 @@ fn walk(
             spent.growing = spent.growing.max(count.saturating_mul(field.slot));
         }
     }
-    if outermost {
-        // Held as a string too, in a buffer that doubled as it grew.
-        own.tree = own.tree.saturating_add(own.text.saturating_mul(2));
-    }
-    if shape.kind == Kind::Copying || shape.kind == Kind::Group {
+    if shape.kind == Kind::Group {
         rows.copy(shared);
         rows.longest.add(riding);
     }
@@ -845,8 +857,7 @@ mod tests {
     }
 
     type Slot = [u64; 4];
-    static TEXT: Shape = Shape::value(0, 0, &[]).as_text();
-    static LABEL: Shape = Shape::shared(&[Field::one(2, &TEXT), Field::hex(3)]);
+    static LABEL: Shape = Shape::shared(&[]);
     static NUMBERS: Shape = Shape::value(0, 0, &[]);
     static SPAN: Shape = Shape::value(0, 0, &[]).gaps();
     static ITEM: Shape = Shape::record(
@@ -860,8 +871,6 @@ mod tests {
     );
     static GROUP: Shape = Shape::group(&[Field::one(1, &LABEL), Field::many::<Slot>(2, &ITEM)]);
     static REQUEST: Shape = Shape::group(&[Field::many::<Slot>(1, &GROUP)]);
-    static NAMED: Shape = Shape::copying(&[Field::many::<Slot>(2, &ITEM)]);
-    static NAMED_REQUEST: Shape = Shape::group(&[Field::many::<Slot>(1, &NAMED)]);
 
     fn items(count: usize) -> Vec<u8> {
         field(2, &[]).repeat(count)
@@ -874,8 +883,7 @@ mod tests {
         // A label holding 100 of `byte` in its field `tag`, over three records.
         let label = |tag: u32, byte: u8| field(1, &field(tag, &[byte; 100]));
         let labelled = |label: Vec<u8>| field(1, &[label, items(3)].concat());
-        let nested = |byte: u8| labelled(field(1, &field(2, &field(1, &[byte; 100]))));
-        let named = |byte: u8| field(1, &[field(3, &[byte; 100]), items(3)].concat());
+        let named = field(1, &[field(3, &[b'x'; 100]), items(3)].concat());
         let item = |holds: Vec<u8>| field(1, &field(2, &holds));
         let double = |number: f64| {
             let mut out = Vec::new();
@@ -890,7 +898,7 @@ mod tests {
             };
             item(offsets.map(span).concat())
         };
-        let cases: [(&str, Vec<u8>, &Shape, usize); 21] = [
+        let cases: [(&str, Vec<u8>, &Shape, usize); 15] = [
             ("shared text", labelled(label(1, b'x')), &REQUEST, 3 * 106),
             (
                 "a shared message after its records",
@@ -914,18 +922,7 @@ mod tests {
             ("quotes", labelled(label(1, b'"')), &REQUEST, 3 * 206),
             ("backslashes", labelled(label(1, b'\\')), &REQUEST, 3 * 206),
             ("high bytes", labelled(label(1, 0xc3)), &REQUEST, 3 * 106),
-            ("hex", labelled(label(3, 0xff)), &REQUEST, 3 * 206),
-            ("text in text", nested(b'x'), &REQUEST, 3 * 110),
-            ("control characters in text", nested(1), &REQUEST, 3 * 710),
-            ("line feeds in text", nested(b'\n'), &REQUEST, 3 * 310),
-            ("quotes in text", nested(b'"'), &REQUEST, 3 * 410),
-            (
-                "a copying message's string",
-                named(b'x'),
-                &NAMED_REQUEST,
-                3 * 106,
-            ),
-            ("a group's own string", named(b'x'), &REQUEST, 0),
+            ("a group's own string", named, &REQUEST, 0),
             ("base64", item(field(4, &[0xff; 99])), &REQUEST, 132),
             ("a short float", double(0.25), &REQUEST, NUMBER),
             (
@@ -939,8 +936,25 @@ mod tests {
             ("a first bucket far out", spans([5000, 0]), &REQUEST, 0),
         ];
         for (name, body, shape, want) in cases {
-            let (_, rows) = walk(&body, shape, 0, false, &mut Spent::default()).unwrap();
+            let (_, rows) = walk(&body, shape, 0, &mut Spent::default()).unwrap();
             assert_eq!(rows.text, want, "{name}");
+        }
+    }
+
+    /// Each byte of a string in JSON, and in JSON inside a string.
+    #[cfg(feature = "otlp")]
+    #[test]
+    fn a_string_inside_text_is_escaped_twice() {
+        for (byte, once, twice) in [
+            (b'x', 1, 1),
+            (0xc3, 1, 1),
+            (1, 6, 7),
+            (b'\n', 2, 3),
+            (b'"', 2, 4),
+            (b'\\', 2, 4),
+        ] {
+            let text = |as_text| Written::string(&[byte; 9], as_text).text;
+            assert_eq!((text(false), text(true)), (9 * once, 9 * twice), "{byte}");
         }
     }
 

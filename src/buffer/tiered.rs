@@ -36,7 +36,7 @@ const DRAIN_BATCH: usize = 100;
 
 /// How long `flush` keeps draining before it gives up and reports what is left.
 /// Sits under a Kubernetes `terminationGracePeriodSeconds` of 30.
-const FLUSH_DEADLINE: Duration = Duration::from_secs(10);
+pub(crate) const FLUSH_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Message queued during sink unavailability.
 #[derive(Clone)]

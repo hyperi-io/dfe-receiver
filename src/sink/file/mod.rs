@@ -73,12 +73,13 @@ impl FileSink {
 
 #[async_trait]
 impl Sink for FileSink {
-    /// Write the payload as a single NDJSON line.
+    /// Write the payload as a single NDJSON line, in the file on return.
     async fn send(&self, topic: &str, payload: Bytes) -> Result<()> {
         let bytes = payload.len();
         self.blocking("write", move |w| {
             w.write_all(&payload)?;
-            w.write_all(b"\n")
+            w.write_all(b"\n")?;
+            w.flush()
         })
         .await?;
         debug!(topic = %topic, bytes, "Written to file sink");
@@ -111,7 +112,6 @@ mod tests {
 
         let payload = Bytes::from(r#"{"event":"test"}"#);
         sink.send("topic", payload).await.unwrap();
-        sink.flush().await.unwrap();
 
         let contents = std::fs::read_to_string(&path).unwrap();
         assert_eq!(contents, "{\"event\":\"test\"}\n");
@@ -126,7 +126,6 @@ mod tests {
         let sink = FileSink::new(path_str).unwrap();
         sink.send("t", Bytes::from(r#"{"a":1}"#)).await.unwrap();
         sink.send("t", Bytes::from(r#"{"b":2}"#)).await.unwrap();
-        sink.flush().await.unwrap();
 
         let contents = std::fs::read_to_string(&path).unwrap();
         assert_eq!(contents, "{\"a\":1}\n{\"b\":2}\n");

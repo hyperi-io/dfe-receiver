@@ -203,6 +203,13 @@ impl Reservation {
             return;
         }
         self.converted();
+        self.shrink(bytes);
+    }
+
+    /// Give back all but `bytes` while the request is read. What it frees of its
+    /// own must not count as another's memory to wait for.
+    pub(crate) fn shrink(&mut self, bytes: usize) {
+        self.ledger.lock().converting -= std::mem::take(&mut self.converting);
         if (bytes as u64) < self.lease.bytes {
             self.lease.resize(bytes);
         }
@@ -416,7 +423,7 @@ pub(crate) mod tests {
         pipeline_reading(UsageSource::Reservations, limit, max_request_memory).await
     }
 
-    async fn pipeline_reading(
+    pub(crate) async fn pipeline_reading(
         source: UsageSource,
         limit: u64,
         max_request_memory: usize,
@@ -519,10 +526,10 @@ pub(crate) mod tests {
 
     /// Sets what the kernel says a guard's cgroup holds, and waits out the
     /// guard's own cache of the last reading.
-    struct Usage(tempfile::TempDir);
+    pub(crate) struct Usage(tempfile::TempDir);
 
     impl Usage {
-        fn of(bytes: u64) -> (Self, UsageSource) {
+        pub(crate) fn of(bytes: u64) -> (Self, UsageSource) {
             let dir = tempfile::tempdir().unwrap();
             let source = UsageSource::CgroupV2(dir.path().to_path_buf());
             let usage = Self(dir);
@@ -530,7 +537,7 @@ pub(crate) mod tests {
             (usage, source)
         }
 
-        fn set(&self, bytes: u64) {
+        pub(crate) fn set(&self, bytes: u64) {
             std::fs::write(self.0.path().join("memory.current"), bytes.to_string()).unwrap();
             std::thread::sleep(Duration::from_millis(60));
         }
@@ -661,6 +668,27 @@ pub(crate) mod tests {
                 room,
                 "{mine} of {reserved} raised to {bytes} with {used} used"
             );
+        }
+    }
+
+    /// A record the memory limit has no room for is refused for good, and can
+    /// still be dead-lettered, as its bytes are in hand.
+    #[tokio::test]
+    async fn a_record_too_large_to_take_can_be_dead_lettered() {
+        let state = pipeline(100_000, 0).await;
+        {
+            let mut ledger = state.ledger.lock();
+            (ledger.ceiling, ledger.freed) = (100_000, Instant::now() - SETTLE);
+        }
+        let acks = Acks::at_enqueue();
+        let ingest = Ingest::sent(Principal::Listener("kafka_in"));
+        let record = [Bytes::from(format!(r#"{{"a":"{}"}}"#, "x".repeat(60_000)))];
+        for (filtered, taken) in [(None, 0), (Some("too large"), 1)] {
+            let mut reserved = state.reservation();
+            let offer = state.offer_reserved(&mut reserved, &record, &acks, &ingest, filtered);
+            let outcome = offer.await;
+            assert_eq!(outcome.accepted, taken, "{filtered:?}: {outcome:?}");
+            assert_eq!(outcome.first_rejection.is_none(), taken == 1);
         }
     }
 

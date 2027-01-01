@@ -383,6 +383,83 @@ properties:
         decoders: 2
         recv_timeout_ms: 100
         filters_in: []
+  kafka_in:
+    description: Records read from topics on a Kafka cluster.
+    $ref: "#/$defs/KafkaInConfig"
+    default:
+      enabled: false
+      kafka:
+        profile: production
+        brokers: []
+        group: scalo-consumer
+        client_id: dfe-receiver-kafka-in
+        client_rack: null
+        group_instance_id: null
+        consumer_protocol: classic
+        consumer_protocol_probe_ms: 5000
+        topics: []
+        auto_discover: false
+        topic_include: []
+        topic_exclude:
+        - ^__
+        - ^strimzi\.
+        - ^_confluent
+        - ^_redpanda
+        - ^_schemas$
+        - ^connect-(configs|offsets|status)$
+        - _dlq$
+        topic_pins: []
+        topic_refresh_secs: 60
+        topic_suppression_rules:
+        - preferred_suffix: _load
+          suppressed_suffix: _land
+        security_protocol: plaintext
+        provider: null
+        sasl_mechanism: null
+        sasl_username: null
+        sasl_password: null
+        tls:
+          profile: cnsa2
+          exception: null
+          trust: native
+          ca_paths: []
+          client_cert_path: null
+          client_key_path: null
+          pin_sha256: []
+          server_name: null
+          key_share: profile
+        allow_insecure_transport: false
+        allow_auto_create_topics: false
+        auth_refusal_grace_secs: 120
+        enable_auto_commit: false
+        auto_commit_interval_ms: 5000
+        session_timeout_ms: 45000
+        heartbeat_interval_ms: 3000
+        max_poll_interval_ms: 300000
+        auto_offset_reset: earliest
+        enable_partition_eof: false
+        sizing:
+          profile: throughput
+          consumer:
+            fetch_min_bytes: null
+            fetch_max_wait_ms: null
+            max_partition_fetch_bytes: null
+            fetch_max_bytes: null
+            max_poll_records: null
+          producer:
+            batch_size_bytes: null
+            linger_ms: null
+            compression: null
+            buffer_memory_bytes: null
+            max_in_flight: null
+            idempotence: null
+            message_max_bytes: null
+          consumer_librdkafka: {}
+          producer_librdkafka: {}
+        librdkafka_overrides: {}
+        extra_config: {}
+        filters_in: []
+        filters_out: []
   flow:
     description: Flow (NetFlow v5/v9 + IPFIX + sFlow v5) receiver configuration.
     $ref: "#/$defs/FlowConfig"
@@ -525,11 +602,24 @@ properties:
   ingest_bindings:
     description: |-
       The orgs each credential's and each listener's records may land in.
-      Reloads with no restart.
+      Reloads with no restart. The one exception is a `relay` credential: it
+      needs a restart where the receiver started with `server.acknowledgements`,
+      `kafka` or `routing.dlq` settings that could lose a confirmed record, or
+      with `otlp.enabled`, `otlp.acknowledgements` or `otlp.auth.mode`
+      settings that can't take the site's blocks and confirm them.
     $ref: "#/$defs/IngestBindingsConfig"
     default:
       credentials: {}
       listeners: {}
+  relay:
+    description: |-
+      Send every record to another receiver, and keep it on disk until that
+      one has stored it. Unset, records go to `destinations`. A change takes a
+      restart.
+    anyOf:
+    - $ref: "#/$defs/RelayConfig"
+    - type: "null"
+    default: null
   destinations:
     description: Destination configuration.
     $ref: "#/$defs/DestinationsConfig"
@@ -1211,8 +1301,8 @@ $defs:
         default: null
       refresh_interval_secs:
         description: |-
-          Token refresh interval in seconds (for secret-sourced tokens). 0 loads
-          the secret once at startup.
+          Seconds between reads of `secret_source`. 0 reads it at startup and on
+          each config reload alone. A failed read keeps the tokens in use.
           Default: 300 (5 minutes)
         type: integer
         format: uint64
@@ -1660,7 +1750,8 @@ $defs:
           milliseconds. OTel exporters give up after 10 s by default, so a longer
           hold keeps the bytes of a request nobody is waiting on. Raise it with
           the exporters' `timeout`. A gRPC export is bounded by its own
-          `grpc-timeout` instead.
+          `grpc-timeout` instead. A relay site's block isn't bounded by this: it
+          is held up to 25 s.
         type: integer
         format: uint64
         minimum: 0
@@ -2353,7 +2444,7 @@ $defs:
             minimum: 0
             default: 2
           recv_timeout_ms:
-            description: How long `recv` waits for a first record, in ms. Default 100.
+            description: How long `recv` waits for a first record, in ms. Above 0. Default 100.
             type: integer
             format: uint64
             minimum: 0
@@ -2364,6 +2455,7 @@ $defs:
             items:
               $ref: "#/$defs/FilterRule"
             default: []
+        additionalProperties: false
         default:
           address: 0.0.0.0:7400
           ip_filter:
@@ -2451,6 +2543,964 @@ $defs:
     - description: Route the message to the dead-letter queue (counted + security audit).
       type: string
       const: dlq
+  KafkaInConfig:
+    description: |-
+      Records read from topics on a Kafka cluster, each one JSON object, handled as
+      a line of an NDJSON body on `/ingest`.
+
+      The records' org comes from `ingest_bindings.listeners.kafka_in`. Their keys
+      and headers are not read.
+    type: object
+    properties:
+      enabled:
+        description: Enable the listener. Needs `routing.dlq.enabled`, except on a site.
+        type: boolean
+        default: false
+      kafka:
+        description: |-
+          scalo's Kafka settings: `brokers`, `topics`, `group`, `security_protocol`,
+          `sasl_*`, `tls` and `librdkafka_overrides` among them. `topics` names each
+          topic in full, `topic_pins` stays empty, and `auto_discover` and
+          `enable_auto_commit` stay off.
+        type: object
+        properties:
+          profile:
+            description: |-
+              Configuration profile (production, devtest).
+
+              The profile provides baseline librdkafka settings optimized for the use case.
+              Use `librdkafka_overrides` to customize specific settings.
+            $ref: "#/$defs/KafkaProfile"
+            default: production
+          brokers:
+            description: Kafka broker addresses.
+            type: array
+            items:
+              type: string
+            default: []
+          group:
+            description: |-
+              Consumer group ID.
+
+              Empty means `KafkaTransport::new` (`transport-kafka` feature) builds no
+              consumer, and `KafkaTransport::receiver` refuses the config. The admin's
+              offset-query consumer takes a group id derived from this field, or from
+              `client_id` when it is empty, so a broker granting groups by prefix
+              covers it too.
+            type: string
+            default: scalo-consumer
+          client_id:
+            description: Client ID for identification in broker logs.
+            type: string
+            default: dfe-receiver-kafka-in
+          client_rack:
+            description: |-
+              Rack (availability zone) this client runs in, for fetch-from-follower.
+
+              librdkafka: `client.rack` (KIP-392). When it matches a replica's
+              `broker.rack` the consumer fetches from that replica instead of the
+              partition leader, which halves cross-AZ traffic on a three-AZ MSK or
+              Strimzi cluster and removes its inter-AZ charge. `None` (the default)
+              leaves the property unset and every fetch goes to the leader.
+
+              Wire it from the platform's own zone label -- the K8s
+              `topology.kubernetes.io/zone` node label via the downward API, or the
+              EC2 instance's availability zone -- into `KAFKA_CLIENT_RACK`. The
+              broker side has to be configured for it too: replicas need `broker.rack`
+              set and the topic needs `min.insync.replicas` satisfied in-zone.
+            type:
+            - string
+            - "null"
+            default: null
+          group_instance_id:
+            description: |-
+              Static group membership id (`group.instance.id`). Opt-in: `None` (the
+              default) uses dynamic membership.
+
+              Set this to a STABLE, UNIQUE-per-replica value (the K8s pod name is the
+              canonical choice -- e.g. from `$HOSTNAME` / the downward API) to take
+              static membership (KIP-345). A static member that restarts rejoins with
+              its prior partitions WITHOUT triggering a group-wide rebalance, which
+              turns a rolling restart of a large consumer fleet from dozens of
+              stop-the-world rebalances into zero. Two replicas sharing one value get
+              fenced -- the value MUST be unique per replica.
+            type:
+            - string
+            - "null"
+            default: null
+          consumer_protocol:
+            description: |-
+              Consumer-group rebalance protocol to join with (default: `classic`).
+
+              `consumer` opts in to KIP-848. The resolved value is
+              [`effective_consumer_protocol`](Self::effective_consumer_protocol) --
+              a provider known not to implement KIP-848 is forced to `classic` -- and
+              a KIP-848 consumer the broker refuses is rebuilt as `classic` by the
+              receive that meets the refusal, with a warning.
+            $ref: "#/$defs/ConsumerProtocol"
+            default: classic
+          consumer_protocol_probe_ms:
+            description: |-
+              No longer read: nothing waits on a KIP-848 join, because librdkafka
+              reports no join for a member that holds no partitions.
+
+              Kept so configs that set it still parse. It has no effect.
+            type: integer
+            format: uint64
+            minimum: 0
+            default: 5000
+          topics:
+            description: Topics to subscribe to. Ignored when `group` is empty.
+            type: array
+            items:
+              type: string
+            default: []
+          auto_discover:
+            description: |-
+              Enable auto-discovery when `topics` is empty.
+              When false (default), empty `topics` means no subscription (producer-only).
+              When true, empty `topics` triggers broker auto-discovery with
+              `topic_include`/`topic_exclude` filters and suppression rules.
+            type: boolean
+            default: false
+          topic_include:
+            description: |-
+              Regex patterns for topic include filtering (empty = accept all).
+              Topics must match at least one pattern (OR logic).
+            type: array
+            items:
+              type: string
+            default: []
+          topic_exclude:
+            description: |-
+              Regex patterns for topic exclude filtering.
+              Topics matching any pattern are excluded. Exclude wins over include.
+              Default: Kafka internal topics (`^__`), the internal topics of Strimzi,
+              Confluent, Redpanda, Schema Registry and Kafka Connect, and a downstream
+              dead-letter-topic convention (`_dlq$`, a DLQ consumer sets its own include).
+            type: array
+            items:
+              type: string
+            default:
+            - ^__
+            - ^strimzi\.
+            - ^_confluent
+            - ^_redpanda
+            - ^_schemas$
+            - ^connect-(configs|offsets|status)$
+            - _dlq$
+          topic_pins:
+            description: |-
+              Topics always subscribed, on top of `topics` or what auto-discovery
+              finds. A pin skips `topic_include`, `topic_exclude` and the suppression
+              rules, and stays subscribed while the broker has no such topic.
+              Ignored when `group` is empty.
+            type: array
+            items:
+              type: string
+            default: []
+          topic_refresh_secs:
+            description: |-
+              Periodic topic refresh interval in seconds (0 = disabled).
+              Only applies when `topics` is empty (auto-discovery mode).
+              Above 0, a broker that cannot list its topics at construction is not
+              fatal: the transport starts subscribed to nothing and a later refresh
+              subscribes. At 0, construction fails instead.
+            type: integer
+            format: uint64
+            minimum: 0
+            default: 60
+          topic_suppression_rules:
+            description: |-
+              Suppression rules: if a topic with preferred_suffix exists,
+              suppress the topic with suppressed_suffix for the same base name.
+              Default: _load suppresses _land (the convention).
+            type: array
+            items:
+              $ref: "#/$defs/SuppressionRule"
+            default:
+            - preferred_suffix: _load
+              suppressed_suffix: _land
+          security_protocol:
+            description: Security protocol (plaintext, ssl, sasl_plaintext, sasl_ssl).
+            type: string
+            default: plaintext
+          provider:
+            description: |-
+              Optional managed-Kafka provider name (strimzi / redpanda / confluent-cloud /
+              redpanda-cloud / msk / plaintext). When set, DERIVES security_protocol +
+              sasl_mechanism from the opt-in provider presets -- the caller does NOT
+              hand-set them. Applied by [`apply_provider`](KafkaConfig::apply_provider)
+              before validate(). See [`providers`](super::providers).
+            type:
+            - string
+            - "null"
+            default: null
+          sasl_mechanism:
+            description: SASL mechanism (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER).
+            type:
+            - string
+            - "null"
+            default: null
+          sasl_username:
+            description: SASL username.
+            type:
+            - string
+            - "null"
+            default: null
+          sasl_password:
+            description: SASL password.
+            type:
+            - string
+            - "null"
+            x-scalo-secret: true
+            writeOnly: true
+            default: null
+          tls:
+            description: |-
+              Client TLS for `ssl` and `sasl_ssl`: the
+              [`ClientTlsConfig`](crate::tls_config::ClientTlsConfig) every transport
+              reads, mapped onto librdkafka's properties, which owns the TLS stack.
+
+              `profile` sets the TLS 1.2 cipher list, the groups and the signature
+              schemes, which need librdkafka on OpenSSL 3.5 or later, and
+              `exception` widens all three. The version floor goes through the file
+              `OPENSSL_CONF` names, one per process (`docs/tls-kafka.md`).
+              `trust: native` with CA files trusts the OS store and the files,
+              `bundle` the files alone, and `platform` is the Windows certificate
+              store, taken on Windows only. Pins, `server_name` and a classical
+              `key_share` are refused: librdkafka checks the broker's chain and name
+              itself.
+            $ref: "#/$defs/ClientTlsConfig"
+            default:
+              profile: cnsa2
+              exception: null
+              trust: native
+              ca_paths: []
+              client_cert_path: null
+              client_key_path: null
+              pin_sha256: []
+              server_name: null
+              key_share: profile
+          allow_insecure_transport:
+            description: |-
+              Deliberately permit an unencrypted transport (`plaintext` /
+              `sasl_plaintext`) in production. Default `false`: production
+              [`validate`](KafkaConfig::validate) rejects unencrypted transports so a
+              misconfiguration cannot ship data/credentials in the clear. Set `true`
+              only for an audited case (e.g. mesh-encrypted in-cluster traffic).
+            type: boolean
+            default: false
+          allow_auto_create_topics:
+            description: |-
+              Let scalo's producers ask the broker to create a topic they write to
+              (librdkafka `allow.auto.create.topics`, default `false`).
+
+              Applies to every producer scalo builds: the transport's, `KafkaProducer`
+              and the Kafka DLQ's. Never to a consumer or an admin client. Off, a send
+              to a missing topic backpressures until the topic exists, and a producer
+              that once wrote to a topic does not bring it back after a delete. On,
+              a broker with `auto.create.topics.enable` creates it. A raw
+              `librdkafka_overrides` or `sizing.producer_librdkafka` value wins.
+            type: boolean
+            default: false
+          auth_refusal_grace_secs:
+            description: |-
+              Seconds a client a broker has accepted may go on failing authentication
+              or TLS, with no success between, before it counts as refused again
+              (default 120).
+
+              Inside it a failure is a restarting broker and changes nothing. Past it
+              readiness fails and the clients are rebuilt to read a rotated CA bundle,
+              certificate or password. Raising it rides out a longer broker restart
+              at the cost of that many seconds of a ready pod delivering nothing after
+              a rotation. No record is lost either way: a refused client backpressures.
+            type: integer
+            format: uint64
+            minimum: 0
+            default: 120
+          enable_auto_commit:
+            description: "Enable auto-commit (default: false for manual commit)."
+            type: boolean
+            default: false
+          auto_commit_interval_ms:
+            description: Auto-commit interval in milliseconds.
+            type: integer
+            format: uint32
+            minimum: 0
+            default: 5000
+          session_timeout_ms:
+            description: Session timeout in milliseconds.
+            type: integer
+            format: uint32
+            minimum: 0
+            default: 45000
+          heartbeat_interval_ms:
+            description: Heartbeat interval in milliseconds.
+            type: integer
+            format: uint32
+            minimum: 0
+            default: 3000
+          max_poll_interval_ms:
+            description: Maximum poll interval in milliseconds.
+            type: integer
+            format: uint32
+            minimum: 0
+            default: 300000
+          auto_offset_reset:
+            description: Auto offset reset (earliest, latest, none).
+            type: string
+            default: earliest
+          enable_partition_eof:
+            description: Enable partition EOF events.
+            type: boolean
+            default: false
+          sizing:
+            description: |-
+              Kafka sizing surface: profile + named knobs + raw librdkafka escape hatch.
+
+              Controls the byte-budget and latency envelope for GET (consumer) and
+              SEND (producer) paths. See [`KafkaSizingConfig`] for full documentation.
+
+              Example YAML:
+              ```yaml
+              kafka:
+                sizing:
+                  profile: throughput
+                  consumer:
+                    fetch_min_bytes: 2097152  # 2 MiB, overrides profile default
+                  producer:
+                    compression: {codec: lz4} # the default is zstd at level 3
+                  consumer_librdkafka:
+                    fetch.wait.max.ms: "75"   # raw override wins over the knobs
+                  producer_librdkafka:
+                    linger.ms: "50"
+              ```
+            $ref: "#/$defs/KafkaSizingConfig"
+            default:
+              profile: throughput
+              consumer:
+                fetch_min_bytes: null
+                fetch_max_wait_ms: null
+                max_partition_fetch_bytes: null
+                fetch_max_bytes: null
+                max_poll_records: null
+              producer:
+                batch_size_bytes: null
+                linger_ms: null
+                compression: null
+                buffer_memory_bytes: null
+                max_in_flight: null
+                idempotence: null
+                message_max_bytes: null
+              consumer_librdkafka: {}
+              producer_librdkafka: {}
+          librdkafka_overrides:
+            description: |-
+              Librdkafka configuration overrides.
+
+              These settings override the profile defaults, the explicit config
+              fields and the whole sizing surface: every producer and consumer path
+              applies them after all three, except that the consumer sets its
+              security, TLS, `client_id` and `client_rack` fields after them. Use this
+              to customize any librdkafka setting not exposed as an explicit field.
+              [`validate`](Self::validate) judges the security keys set here.
+
+              Example:
+              ```yaml
+              librdkafka_overrides:
+                statistics.interval.ms: "5000"
+                fetch.min.bytes: "2097152"
+              ```
+            type: object
+            additionalProperties:
+              type: string
+            default: {}
+          extra_config:
+            description: Legacy field - use `librdkafka_overrides` instead.
+            type: object
+            additionalProperties:
+              type: string
+            deprecated: true
+            default: {}
+          filters_in:
+            description: Inbound message filters (applied on recv before caller sees messages).
+            type: array
+            items:
+              $ref: "#/$defs/FilterRule"
+            default: []
+          filters_out:
+            description: Outbound message filters (applied on send before transport dispatches).
+            type: array
+            items:
+              $ref: "#/$defs/FilterRule"
+            default: []
+        additionalProperties: false
+        default:
+          profile: production
+          brokers: []
+          group: scalo-consumer
+          client_id: dfe-receiver-kafka-in
+          client_rack: null
+          group_instance_id: null
+          consumer_protocol: classic
+          consumer_protocol_probe_ms: 5000
+          topics: []
+          auto_discover: false
+          topic_include: []
+          topic_exclude:
+          - ^__
+          - ^strimzi\.
+          - ^_confluent
+          - ^_redpanda
+          - ^_schemas$
+          - ^connect-(configs|offsets|status)$
+          - _dlq$
+          topic_pins: []
+          topic_refresh_secs: 60
+          topic_suppression_rules:
+          - preferred_suffix: _load
+            suppressed_suffix: _land
+          security_protocol: plaintext
+          provider: null
+          sasl_mechanism: null
+          sasl_username: null
+          sasl_password: null
+          tls:
+            profile: cnsa2
+            exception: null
+            trust: native
+            ca_paths: []
+            client_cert_path: null
+            client_key_path: null
+            pin_sha256: []
+            server_name: null
+            key_share: profile
+          allow_insecure_transport: false
+          allow_auto_create_topics: false
+          auth_refusal_grace_secs: 120
+          enable_auto_commit: false
+          auto_commit_interval_ms: 5000
+          session_timeout_ms: 45000
+          heartbeat_interval_ms: 3000
+          max_poll_interval_ms: 300000
+          auto_offset_reset: earliest
+          enable_partition_eof: false
+          sizing:
+            profile: throughput
+            consumer:
+              fetch_min_bytes: null
+              fetch_max_wait_ms: null
+              max_partition_fetch_bytes: null
+              fetch_max_bytes: null
+              max_poll_records: null
+            producer:
+              batch_size_bytes: null
+              linger_ms: null
+              compression: null
+              buffer_memory_bytes: null
+              max_in_flight: null
+              idempotence: null
+              message_max_bytes: null
+            consumer_librdkafka: {}
+            producer_librdkafka: {}
+          librdkafka_overrides: {}
+          extra_config: {}
+          filters_in: []
+          filters_out: []
+  KafkaProfile:
+    description: |-
+      Kafka configuration profile.
+
+      Profiles provide opinionated librdkafka defaults for specific use cases.
+      Users can override any setting via `librdkafka_overrides`.
+    oneOf:
+    - description: |-
+        Production profile: lean baseline for all data-plane services.
+
+        Only sets values that differ from librdkafka defaults.
+        Services add overrides via `librdkafka_overrides`.
+      type: string
+      const: production
+    - description: |-
+        Development/test profile: fast iteration, low memory.
+
+        Cooperative rebalancing, fast reconnects, debug logging.
+      type: string
+      const: devtest
+  ConsumerProtocol:
+    description: |-
+      Which consumer-group rebalance protocol the consumer joins with.
+
+      `classic` is the default. A KIP-848 member is refused outright by a group
+      still holding classic members, and librdkafka reports no join for a KIP-848
+      member that holds no partitions, so the transport cannot tell a working
+      KIP-848 consumer from a stuck one. KIP-848 is therefore opt-in.
+    oneOf:
+    - description: |-
+        KIP-848: the broker's group coordinator computes the assignment and
+        pushes it on the heartbeat, so adding or removing a member costs no
+        stop-the-world rebalance -- the difference a KEDA scale event feels.
+        Requires a Kafka 4.0+ broker. A consumer the broker refuses is rebuilt
+        as [`Classic`](Self::Classic).
+      type: string
+      const: consumer
+    - description: |-
+        The pre-4.0 protocol: the group leader computes the assignment and
+        every member stops consuming while it does. Every broker speaks it.
+      type: string
+      const: classic
+  SuppressionRule:
+    description: |-
+      Topic suppression rule for auto-discovery.
+
+      When auto-discovering topics, if a topic with `preferred_suffix` exists
+      for a base name, the topic with `suppressed_suffix` for that same base
+      is removed. Default: `_load` suppresses `_land`.
+    type: object
+    properties:
+      preferred_suffix:
+        description: The suffix of the preferred (kept) topic.
+        type: string
+      suppressed_suffix:
+        description: The suffix of the suppressed (removed) topic.
+        type: string
+    required:
+    - preferred_suffix
+    - suppressed_suffix
+  ClientTlsConfig:
+    description: |-
+      The `tls:` section every TLS client reads: a profile, a trust choice, CA
+      files, an optional client certificate, key pins, the name the server's
+      certificate is checked against, and the key share sent first.
+
+      A transport that cannot honour a key says so at config load: Kafka takes no
+      pin, server name or key share, and `platform` trust only on Windows.
+    type: object
+    properties:
+      profile:
+        description: |-
+          `cnsa2` (default), `cnsa2-strict`, or `public-web` for an HTTP client
+          reaching public sites. A Kafka connection rejects `public-web`.
+        $ref: "#/$defs/CryptoProfile"
+        default: cnsa2
+      exception:
+        description: |-
+          What this connection adds to `cnsa2` for a peer that can't meet it,
+          with the reason, as in [`TlsException`]. Kafka takes groups, signatures
+          and TLS 1.2 suites, never TLS 1.3 suites.
+        anyOf:
+        - $ref: "#/$defs/TlsException"
+        - type: "null"
+        default: null
+      trust:
+        description: "`native` (default), `platform` or `bundle`, as in [`TrustChoice`]."
+        $ref: "#/$defs/TrustChoice"
+        default: native
+      ca_paths:
+        description: |-
+          CA PEM files, trusted beside the OS store under `native` and
+          `platform`, and alone under `bundle`. One path or a list.
+        anyOf:
+        - type: string
+        - type: array
+          items:
+            type: string
+        default: []
+      client_cert_path:
+        description: Client certificate PEM for mutual TLS, with `client_key_path`.
+        type:
+        - string
+        - "null"
+        default: null
+      client_key_path:
+        description: |-
+          Client private key PEM for mutual TLS, with `client_cert_path`. May
+          name the same file when it holds both.
+        type:
+        - string
+        - "null"
+        default: null
+      pin_sha256:
+        description: |-
+          SHA-256 pins on the server's public key, as in [`SpkiPin`]. Once the
+          chain verifies, the key must match one. Empty checks no key.
+        type: array
+        items:
+          $ref: "#/$defs/SpkiPin"
+        default: []
+      server_name:
+        description: |-
+          The name checked against the server's certificate and sent as SNI.
+          Default the endpoint's host.
+        type:
+        - string
+        - "null"
+        default: null
+      key_share:
+        description: |-
+          `profile` (default) sends the profile's first group, a post-quantum
+          one. `classical` sends a classical share first.
+        $ref: "#/$defs/KeyShare"
+        default: profile
+    additionalProperties: false
+  TrustChoice:
+    description: |-
+      Which certificates a client accepts a server's certificate from.
+
+      Every choice trusts the CA files given beside it, and `bundle` trusts
+      nothing else.
+    oneOf:
+    - description: |-
+        The OS root store, read through `rustls-native-certs` and checked by
+        rustls.
+      type: string
+      const: native
+    - description: |-
+        The OS verifier, through `rustls-platform-verifier`, so Windows and
+        macOS apply their own policy and revocation checks.
+      type: string
+      const: platform
+    - description: "Only the CA files given: an exclusive pin, with no OS root trusted."
+      type: string
+      const: bundle
+  SpkiPin:
+    description: >-
+      SHA-256 of a server certificate's SubjectPublicKeyInfo, in base64 or 64 hex
+      digits.
+    type: string
+    pattern: ^([0-9A-Fa-f]{64}|[A-Za-z0-9+/]{43}=)$
+  KeyShare:
+    description: Which key share a client sends first.
+    oneOf:
+    - description: "The profile's order: a post-quantum group first."
+      type: string
+      const: profile
+    - description: |-
+        A classical group first, with the post-quantum groups listed but not
+        shared, for a receiver behind a middlebox that drops the larger
+        ClientHello. A server that prefers a post-quantum group asks for it in
+        a second round trip.
+      type: string
+      const: classical
+  KafkaSizingConfig:
+    description: |-
+      Kafka sizing surface: profile + named per-knob overrides + raw escape hatch.
+
+      Resolution precedence (lowest to highest), the same on every producer and
+      consumer path:
+      1. `SelfRegulationProfile` defaults
+      2. Named knobs in `consumer` / `producer` (explicit `Some(v)` wins)
+      3. Raw librdkafka maps `consumer_librdkafka` / `producer_librdkafka`
+      4. [`KafkaConfig::librdkafka_overrides`], which the transport applies after
+         this whole surface
+
+      The raw maps are logged (one line per key) when they override a property
+      that the sizing surface depends on (the fetch byte sizes and
+      `enable.auto.commit`).
+    type: object
+    properties:
+      profile:
+        description: Sizing profile (throughput / balanced / low_latency).
+        $ref: "#/$defs/SelfRegulationProfile"
+        default: throughput
+      consumer:
+        description: Per-knob consumer overrides (any `Some(v)` beats the profile default).
+        $ref: "#/$defs/ConsumerKnobs"
+        default:
+          fetch_min_bytes: null
+          fetch_max_wait_ms: null
+          max_partition_fetch_bytes: null
+          fetch_max_bytes: null
+          max_poll_records: null
+      producer:
+        description: Per-knob producer overrides (any `Some(v)` beats the profile default).
+        $ref: "#/$defs/ProducerKnobs"
+        default:
+          batch_size_bytes: null
+          linger_ms: null
+          compression: null
+          buffer_memory_bytes: null
+          max_in_flight: null
+          idempotence: null
+          message_max_bytes: null
+      consumer_librdkafka:
+        description: |-
+          Raw librdkafka consumer properties, winning over the profile and the
+          named knobs. [`KafkaConfig::librdkafka_overrides`] is applied after
+          them.
+
+          Keys must be valid librdkafka property names (e.g. `fetch.wait.max.ms`).
+          An invalid key silently no-ops in librdkafka -- double-check spelling.
+          A key replaces the other librdkafka name for its property from the
+          layers below it (`fetch.message.max.bytes` for
+          `max.partition.fetch.bytes`).
+        type: object
+        additionalProperties:
+          type: string
+        default: {}
+      producer_librdkafka:
+        description: |-
+          Raw librdkafka producer properties, winning over the profile and the
+          named knobs. Only [`KafkaConfig::librdkafka_overrides`] is applied after
+          them.
+
+          Keys must be valid librdkafka property names (e.g. `linger.ms`). A key
+          replaces the other librdkafka name for its property from the layers
+          below it (`compression.codec` for `compression.type`,
+          `request.required.acks` for `acks`).
+        type: object
+        additionalProperties:
+          type: string
+        default: {}
+  SelfRegulationProfile:
+    description: |-
+      Opinionated sizing profile for the Kafka GET/SEND surface.
+
+      The profile sets default values for all named knobs below. An explicit
+      per-knob value in [`KafkaSizingConfig`] always wins over the profile
+      default. The raw librdkafka maps win over both, and
+      [`KafkaConfig::librdkafka_overrides`] is applied after all of them.
+
+      Profiles target the BYTE-level throughput budget and latency envelope.
+      They differ in batching and latency only: every profile produces with
+      `zstd` at `compression.level` 3.
+
+      | Profile | Use case |
+      |---|---|
+      | `throughput` (default) | PB/day batch ingest, large fanout topics |
+      | `balanced` | Mixed OLTP + analytics, moderate batch size |
+      | `low_latency` | Near-real-time, event-driven, small messages |
+    oneOf:
+    - description: |-
+        Maximum throughput: generous byte budgets, tolerates batching delay.
+
+        Consumer: 1 MiB fetch.min.bytes, 50 ms wait, 1 MiB per-partition,
+        50 MiB total, 2000 poll-safety cap.
+        Producer: 128 KiB batch, 20 ms linger, zstd level 3, 64 MiB buffer,
+        5 in-flight, 16 MiB record ceiling.
+      type: string
+      const: throughput
+    - description: |-
+        Balanced: moderate batching, 5 ms linger, smaller per-partition budget.
+
+        Consumer: 256 KiB fetch.min.bytes, 25 ms wait, 1 MiB per-partition,
+        50 MiB total, 1000 poll-safety cap.
+        Producer: 64 KiB batch, 5 ms linger, zstd level 3, 32 MiB buffer,
+        5 in-flight, 16 MiB record ceiling.
+      type: string
+      const: balanced
+    - description: |-
+        Low latency: minimal batching delay, smaller buffers.
+
+        Consumer: 1 byte fetch.min.bytes, 5 ms wait, 1 MiB per-partition,
+        16 MiB total, 500 poll-safety cap.
+        Producer: 16 KiB batch, 0 ms linger, zstd level 3, 16 MiB buffer,
+        5 in-flight, 16 MiB record ceiling.
+      type: string
+      const: low_latency
+  ConsumerKnobs:
+    description: |-
+      Named consumer sizing knobs.
+
+      All fields are `Option<T>`: `None` means "use the profile default".
+      An explicit `Some(v)` wins over the profile default.
+    type: object
+    properties:
+      fetch_min_bytes:
+        description: |-
+          Minimum bytes the broker must have ready before responding to a Fetch.
+
+          librdkafka: `fetch.min.bytes` (default 1 byte).
+          Raising this batches more data per round-trip but adds latency when
+          topic traffic is low.
+        type:
+        - integer
+        - "null"
+        format: int32
+        default: null
+      fetch_max_wait_ms:
+        description: |-
+          Maximum milliseconds the broker may wait to fill `fetch.min.bytes`.
+
+          librdkafka: `fetch.wait.max.ms` (default 500 ms).
+          Works in tandem with `fetch_min_bytes` -- the broker returns whatever
+          it has when this timer fires even if `fetch.min.bytes` is not met.
+        type:
+        - integer
+        - "null"
+        format: uint32
+        minimum: 0
+        default: null
+      max_partition_fetch_bytes:
+        description: |-
+          Bytes requested per partition per Fetch request.
+
+          librdkafka: `max.partition.fetch.bytes` (alias `fetch.message.max.bytes`,
+          default 1 MiB). It bounds memory, not record size: librdkafka grows the
+          fetch for a record larger than it until the whole record arrives, and
+          decompresses everything a fetch returns before the application reads it.
+          Every profile sets [`PARTITION_FETCH_BYTES`].
+        type:
+        - integer
+        - "null"
+        format: int32
+        default: null
+      fetch_max_bytes:
+        description: |-
+          Maximum total bytes returned by the broker for a single Fetch request
+          across all partitions.
+
+          librdkafka: `fetch.max.bytes` (default 50 MiB). A first batch larger
+          than it is still returned whole. Keep it at or under 50 MiB: MSK
+          Express holds the broker's own 55 MiB fetch ceiling read-only, so
+          asking for more is a number that can never be honoured.
+        type:
+        - integer
+        - "null"
+        format: int32
+        default: null
+      max_poll_records:
+        description: |-
+          Maximum number of messages one `KafkaTransport::recv()` or `recv_limited()`
+          call returns, whatever `max` the caller passes. At least 1: a receiving
+          transport refuses 0 when it is built, because a receive always takes its
+          first record.
+
+          `max.poll.records` does NOT exist in librdkafka, so this is a CLIENT-SIDE
+          cap, read through `KafkaSizingConfig::effective_poll_cap()` when the
+          transport is built. It bounds the batch size delivered to the WorkBatch
+          layer, not the network fetch size (which is byte-governed by the knobs
+          above).
+        type:
+        - integer
+        - "null"
+        format: uint
+        minimum: 0
+        default: null
+  ProducerKnobs:
+    description: |-
+      Named producer sizing knobs.
+
+      All fields are `Option<T>`: `None` means "use the profile default".
+    type: object
+    properties:
+      batch_size_bytes:
+        description: |-
+          Maximum bytes per MessageSet (librdkafka `batch.size`, default 1 MiB).
+
+          This is the PER-BATCH ceiling, not the total queue size. Raise this for
+          fewer, larger network writes. Note: `batch.size` in librdkafka is in
+          bytes (matches the Java Kafka client name and unit).
+        type:
+        - integer
+        - "null"
+        format: int32
+        default: null
+      linger_ms:
+        description: |-
+          Accumulation delay before transmitting a MessageSet.
+
+          librdkafka: `linger.ms` (alias for `queue.buffering.max.ms`, default 5 ms).
+          Higher values fill larger batches; 0 sends immediately.
+        type:
+        - integer
+        - "null"
+        format: uint32
+        minimum: 0
+        default: null
+      compression:
+        description: |-
+          Codec and level for MessageSets: librdkafka's `compression.type` and
+          `compression.level`. Codec `none`, `gzip`, `snappy`, `lz4` or `zstd`.
+          Default (all profiles): zstd at level 3.
+
+          An unset level is the codec's default (zstd 3, gzip 6), and lz4, snappy
+          and none set no level, so lz4 never drops into its slow high-compression
+          mode. A raw map that names a codec takes that codec's default level, or
+          keeps this level when it names this codec.
+        type: object
+        properties:
+          codec:
+            description: Codec for kafka.sizing.producer.compression.
+            type: string
+            enum:
+            - none
+            - zstd
+            - lz4
+            - gzip
+            - snappy
+          level:
+            description: "Level, by codec: zstd 1-22, gzip 1-9. Unset, the codec's default."
+            type:
+            - integer
+            - "null"
+            minimum: 1
+            maximum: 22
+        additionalProperties: false
+        required:
+        - codec
+        default: null
+      buffer_memory_bytes:
+        description: |-
+          Total byte budget for the producer's in-memory queue.
+
+          librdkafka: `queue.buffering.max.kbytes` (in KiB, default 1 GiB).
+          This is the TOTAL queue, not per-batch. Set lower to bound memory
+          usage in containers. Stored as bytes in this struct. Divided by 1024
+          when applied to librdkafka.
+        type:
+        - integer
+        - "null"
+        format: uint64
+        minimum: 0
+        default: null
+      max_in_flight:
+        description: |-
+          Maximum concurrent in-flight requests per broker connection.
+
+          librdkafka: `max.in.flight.requests.per.connection` (default 1,000,000).
+          Set to 5 to match the exactly-once safe limit (KIP-98) and to bound
+          memory/reorder window. Matches the Java Kafka producer default for
+          idempotent producers.
+        type:
+        - integer
+        - "null"
+        format: uint32
+        minimum: 0
+        default: null
+      idempotence:
+        description: |-
+          Enable the Kafka idempotent producer (`enable.idempotence`).
+
+          `None` (default) -> ON: scalo enables idempotence by default (v2.10) as
+          the cheap "effectively-once" step -- it dedups producer-retry writes in
+          the broker at near-zero cost. Idempotence REQUIRES `acks=all`,
+          `max.in.flight<=5` and `retries>0`, so when on
+          [`resolved_producer_map`](KafkaSizingConfig::resolved_producer_map)
+          forces `acks=all` and clamps `max.in.flight` to 5. Set `Some(false)` to
+          opt out (e.g. a latency-bound topic that wants `acks=1`). The raw
+          `producer_librdkafka` escape hatch still wins over this.
+        type:
+        - boolean
+        - "null"
+        default: null
+      message_max_bytes:
+        description: |-
+          Largest single record the producer will put on the wire, in bytes.
+
+          librdkafka: `message.max.bytes`, whose default of 1,000,000 rejects an
+          oversize record LOCALLY with `MSG_SIZE_TOO_LARGE` -- the broker never
+          sees it, so raising the broker's ceiling alone changes nothing. Three
+          layers have to agree: the broker's `message.max.bytes`, the topic's
+          `max.message.bytes`, and this. Default on every profile:
+          [`MESSAGE_MAX_BYTES`] (16 MiB). `batch.size` is unrelated -- it is a
+          soft target and a larger record still ships as its own batch.
+        type:
+        - integer
+        - "null"
+        format: int32
+        default: null
   FlowConfig:
     description: |-
       Unified-mode listener config -- one block applies to all decoders on
@@ -3118,7 +4168,9 @@ $defs:
     type: object
     properties:
       path:
-        description: An absolute path on a disk that outlives the receiver.
+        description: |-
+          An absolute path on a disk that outlives the receiver. With `relay` it
+          has to be under `relay.path`, and the default is `windows` there.
         type: string
         default: /var/lib/dfe-receiver/wec
     additionalProperties: false
@@ -3515,7 +4567,7 @@ $defs:
         description: |-
           By listener, for a request that carries no credential the receiver can
           name: `http`, `grpc`, `otlp`, `splunk_hec`, `prometheus_rw`, `syslog`,
-          `fluent`, `lumberjack`, `gelf`, `one_way_udp`, `netflow`, `sflow`.
+          `fluent`, `lumberjack`, `gelf`, `one_way_udp`, `kafka_in`, `netflow`, `sflow`.
         type: object
         properties:
           fluent:
@@ -3525,6 +4577,8 @@ $defs:
           grpc:
             $ref: "#/$defs/OrgBinding"
           http:
+            $ref: "#/$defs/OrgBinding"
+          kafka_in:
             $ref: "#/$defs/OrgBinding"
           lumberjack:
             $ref: "#/$defs/OrgBinding"
@@ -3563,6 +4617,155 @@ $defs:
         - string
         - "null"
         default: null
+      relay:
+        description: |-
+          The credential is a relay's: a receiver at another site. It has this in
+          place of `orgs`, and is taken on `POST /ingest` and both OTLP ports.
+        anyOf:
+        - $ref: "#/$defs/RelayBinding"
+        - type: "null"
+        default: null
+    additionalProperties: false
+  RelayBinding:
+    description: What the site a credential names may write. The credential id is the site.
+    type: object
+    properties:
+      writes:
+        description: |-
+          The orgs the site writes to, each with the sources it may write there.
+          A record of any other pair is dead-lettered.
+        type: array
+        items:
+          $ref: "#/$defs/RelayWrites"
+        default: []
+      forwards:
+        description: |-
+          The sites whose records this one passes on, each a relay credential
+          here. It names them over OTLP: `POST /ingest` takes its own records
+          alone.
+        type: array
+        items:
+          type: string
+        default: []
+    additionalProperties: false
+  RelayWrites:
+    description: One org a site writes to.
+    type: object
+    properties:
+      org:
+        description: The org, as a record's `_org_id` names it.
+        type: string
+        default: ""
+      sources:
+        description: The sources, as a record's `_source` names them.
+        type: array
+        items:
+          type: string
+        default: []
+    additionalProperties: false
+  RelayConfig:
+    description: |-
+      A receiver at a remote site, which keeps its records on disk until they have
+      gone out by `otlp` or `http`.
+    type: object
+    properties:
+      path:
+        description: |-
+          The directory the records wait in, on a volume that outlives the
+          receiver.
+        type: string
+        default: ""
+      max_disk_bytes:
+        description: |-
+          The most bytes the waiting records may take, 8388608 or more. 0 is all
+          the disk has free. Full, the receiver turns new records away and keeps
+          the old.
+        type: integer
+        format: uint64
+        minimum: 0
+        default: 0
+      otlp:
+        description: Send over OTLP.
+        anyOf:
+        - $ref: "#/$defs/RelayOtlp"
+        - type: "null"
+        default: null
+      http:
+        description: Send as NDJSON to the other receiver's `POST /ingest`.
+        anyOf:
+        - $ref: "#/$defs/RelayHttp"
+        - type: "null"
+        default: null
+    additionalProperties: false
+  RelayOtlp:
+    description: The receiver a site sends to over OTLP.
+    type: object
+    properties:
+      endpoint:
+        description: Its address, such as `https://central.example.com:4317`.
+        type: string
+        default: ""
+      protocol:
+        description: "`grpc` (default) or `http`."
+        type: string
+        default: grpc
+      token_file:
+        description: |-
+          The file with this site's `<credential>:<token>`, read again when it
+          changes.
+        type: string
+        default: ""
+      tls:
+        description: Client TLS for an `https://` endpoint.
+        $ref: "#/$defs/ClientTlsConfig"
+        default:
+          profile: cnsa2
+          exception: null
+          trust: native
+          ca_paths: []
+          client_cert_path: null
+          client_key_path: null
+          pin_sha256: []
+          server_name: null
+          key_share: profile
+      allow_insecure_transport:
+        description: Send the token and the records to an `http://` endpoint in the clear.
+        type: boolean
+        default: false
+    additionalProperties: false
+  RelayHttp:
+    description: The receiver a site posts to at `/ingest`.
+    type: object
+    properties:
+      endpoint:
+        description: |-
+          Its address, such as `https://central.example.com:8443`. `/ingest` is
+          added where it doesn't end in it.
+        type: string
+        default: ""
+      token_file:
+        description: |-
+          The file with this site's `<credential>:<token>`, read again when it
+          changes.
+        type: string
+        default: ""
+      tls:
+        description: Client TLS for an `https://` endpoint, without `server_name`.
+        $ref: "#/$defs/ClientTlsConfig"
+        default:
+          profile: cnsa2
+          exception: null
+          trust: native
+          ca_paths: []
+          client_cert_path: null
+          client_key_path: null
+          pin_sha256: []
+          server_name: null
+          key_share: profile
+      allow_insecure_transport:
+        description: Send the token and the records to an `http://` endpoint in the clear.
+        type: boolean
+        default: false
     additionalProperties: false
   DestinationsConfig:
     description: |-
@@ -3658,121 +4861,6 @@ $defs:
         default: null
     required:
     - endpoint
-  ClientTlsConfig:
-    description: |-
-      The `tls:` section every TLS client reads: a profile, a trust choice, CA
-      files, an optional client certificate, key pins, the name the server's
-      certificate is checked against, and the key share sent first.
-
-      A transport that cannot honour a key says so at config load: Kafka takes no
-      pin, server name or key share, and `platform` trust only on Windows.
-    type: object
-    properties:
-      profile:
-        description: |-
-          `cnsa2` (default), `cnsa2-strict`, or `public-web` for an HTTP client
-          reaching public sites. A Kafka connection rejects `public-web`.
-        $ref: "#/$defs/CryptoProfile"
-        default: cnsa2
-      exception:
-        description: |-
-          What this connection adds to `cnsa2` for a peer that can't meet it,
-          with the reason, as in [`TlsException`]. Kafka takes groups, signatures
-          and TLS 1.2 suites, never TLS 1.3 suites.
-        anyOf:
-        - $ref: "#/$defs/TlsException"
-        - type: "null"
-        default: null
-      trust:
-        description: "`native` (default), `platform` or `bundle`, as in [`TrustChoice`]."
-        $ref: "#/$defs/TrustChoice"
-        default: native
-      ca_paths:
-        description: |-
-          CA PEM files, trusted beside the OS store under `native` and
-          `platform`, and alone under `bundle`. One path or a list.
-        anyOf:
-        - type: string
-        - type: array
-          items:
-            type: string
-        default: []
-      client_cert_path:
-        description: Client certificate PEM for mutual TLS, with `client_key_path`.
-        type:
-        - string
-        - "null"
-        default: null
-      client_key_path:
-        description: |-
-          Client private key PEM for mutual TLS, with `client_cert_path`. May
-          name the same file when it holds both.
-        type:
-        - string
-        - "null"
-        default: null
-      pin_sha256:
-        description: |-
-          SHA-256 pins on the server's public key, as in [`SpkiPin`]. Once the
-          chain verifies, the key must match one. Empty checks no key.
-        type: array
-        items:
-          $ref: "#/$defs/SpkiPin"
-        default: []
-      server_name:
-        description: |-
-          The name checked against the server's certificate and sent as SNI.
-          Default the endpoint's host.
-        type:
-        - string
-        - "null"
-        default: null
-      key_share:
-        description: |-
-          `profile` (default) sends the profile's first group, a post-quantum
-          one. `classical` sends a classical share first.
-        $ref: "#/$defs/KeyShare"
-        default: profile
-    additionalProperties: false
-  TrustChoice:
-    description: |-
-      Which certificates a client accepts a server's certificate from.
-
-      Every choice trusts the CA files given beside it, and `bundle` trusts
-      nothing else.
-    oneOf:
-    - description: |-
-        The OS root store, read through `rustls-native-certs` and checked by
-        rustls.
-      type: string
-      const: native
-    - description: |-
-        The OS verifier, through `rustls-platform-verifier`, so Windows and
-        macOS apply their own policy and revocation checks.
-      type: string
-      const: platform
-    - description: "Only the CA files given: an exclusive pin, with no OS root trusted."
-      type: string
-      const: bundle
-  SpkiPin:
-    description: >-
-      SHA-256 of a server certificate's SubjectPublicKeyInfo, in base64 or 64 hex
-      digits.
-    type: string
-    pattern: ^([0-9A-Fa-f]{64}|[A-Za-z0-9+/]{43}=)$
-  KeyShare:
-    description: Which key share a client sends first.
-    oneOf:
-    - description: "The profile's order: a post-quantum group first."
-      type: string
-      const: profile
-    - description: |-
-        A classical group first, with the post-quantum groups listed but not
-        shared, for a receiver behind a middlebox that drops the larger
-        ClientHello. A server that prefers a post-quantum group asks for it in
-        a second round trip.
-      type: string
-      const: classical
   KafkaDestination:
     description: A bus destination.
     type: object

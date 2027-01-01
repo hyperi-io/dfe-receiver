@@ -39,17 +39,20 @@ A change under `one_way_udp`, `enabled` included, needs a restart. So does a cha
 
 Unless `max_in_flight_bytes` is set, it comes from the memory limit, and the receiver doesn't start if four messages of `max_message_bytes` don't fit in it. A byte limit over half the most one request may take (`server.max_request_memory`) stops the start too.
 
+`listen.max_sessions` is 2,000 by default, which holds 1,000 senders with room for a restart of each. For more, set it to twice the number of senders.
+
 ## What isn't promised
 
 - Nothing is confirmed, and nothing is signed or encrypted. `ip_filter` (else `server.ip_filter`) is the only check on who sends, so use a network where every host is trusted.
 - The repair covers 5% of packets lost at random together with one gap of the sender's `burst_packets` (100). On default settings the chance it fails is under 1 in 5,000. Past that loss, whole messages are lost.
 - A record can arrive twice after the destination has stalled.
 - At shutdown the listener has 3 seconds to hand on the records it holds. Those left are counted under `reason="shutdown"` and logged once (`One-way UDP records dropped`), though one the destination was already taking may still arrive.
+- A receiver that is killed loses the messages it had read and not yet delivered. A sender heard late by the next one counts none of them.
 - Records still queued for a stalled destination once the shutdown flush ends are lost and logged (`queued records were not delivered`). With `buffer.spillover.enabled`, those in the spool stay for the next start.
 
 ## What to watch
 
-- `udp_records_lost_total` and `udp_messages_total{outcome}`: `lost`, `incomplete`, `refused` or `corrupt` mean records didn't arrive.
+- `udp_records_lost_total` and `udp_messages_total{outcome}`: `lost`, `incomplete`, `refused` or `corrupt` mean records didn't arrive. After a restart the lost count includes messages the last process delivered, so read it as a sign to look and not as a number of records.
 - `transport_dropped_total{transport="udp",reason}`: packets turned away. `kernel` means the host is too slow or its buffer too small, and `ip_filter` a sender the filter refused.
 - `receiver_records_dropped_total{transport="one_way_udp",reason}`: records the receiver took and couldn't deliver.
 - `receiver_messages_waiting{transport="one_way_udp"}`: batches waiting for memory, while the listener reads no more.
@@ -58,6 +61,8 @@ Unless `max_in_flight_bytes` is set, it comes from the memory limit, and the rec
 - `udp_sessions_joined_late_total`: senders already under way when first heard, as after a restart here.
 
 [metrics.md](metrics.md) has every label.
+
+[tests/one_way_udp_agents](../tests/one_way_udp_agents/run.sh) runs 50 hyperi-agents against a receiver image. At 50% packet loss that starts once every agent is heard and ends before they stop, each record sent is delivered or in `udp_records_lost_total`.
 
 While the pipeline can't take records, the listener stops reading and scalo counts what it refuses.
 

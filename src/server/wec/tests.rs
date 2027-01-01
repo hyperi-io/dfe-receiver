@@ -214,6 +214,7 @@ fn config_in(dir: &std::path::Path, own: &Pair, rows: Rows<'_>) -> Config {
     let binding = OrgBinding {
         orgs: vec!["acme".to_owned()],
         default_org: None,
+        relay: None,
     };
     let credentials = &mut config.ingest_bindings.credentials;
     credentials.insert("acme-windows".to_owned(), binding);
@@ -1188,6 +1189,7 @@ async fn a_certificate_signs_a_host_in_and_a_reload_takes_it_out() {
         let binding = OrgBinding {
             orgs: vec!["acme".to_owned()],
             default_org: None,
+            relay: None,
         };
         let credentials = &mut config.ingest_bindings.credentials;
         credentials.insert("acme-windows".to_owned(), binding);

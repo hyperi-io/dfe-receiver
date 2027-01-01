@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dfe_receiver::config::AuthMode;
-use dfe_receiver::config::{BUS_DESTINATION, Config, SharedConfig};
+use dfe_receiver::config::{BUS_DESTINATION, Config, OrgBinding, SharedConfig};
 use dfe_receiver::metrics::Metrics;
 use dfe_receiver::pipeline::PipelineState;
 use dfe_receiver::server::otlp::OtlpHandler;
@@ -117,8 +117,10 @@ fn build_logs_request() -> pb::collector::logs::v1::ExportLogsServiceRequest {
                     value: Some(AnyValue {
                         value: Some(any_value::Value::StringValue("test-service".into())),
                     }),
+                    ..Default::default()
                 }],
                 dropped_attributes_count: 0,
+                ..Default::default()
             }),
             scope_logs: vec![ScopeLogs {
                 scope: None,
@@ -158,8 +160,10 @@ fn build_traces_request() -> pb::collector::trace::v1::ExportTraceServiceRequest
                     value: Some(AnyValue {
                         value: Some(any_value::Value::StringValue("test-service".into())),
                     }),
+                    ..Default::default()
                 }],
                 dropped_attributes_count: 0,
+                ..Default::default()
             }),
             scope_spans: vec![ScopeSpans {
                 scope: None,
@@ -204,8 +208,10 @@ fn build_metrics_request() -> pb::collector::metrics::v1::ExportMetricsServiceRe
                     value: Some(AnyValue {
                         value: Some(any_value::Value::StringValue("test-service".into())),
                     }),
+                    ..Default::default()
                 }],
                 dropped_attributes_count: 0,
+                ..Default::default()
             }),
             scope_metrics: vec![ScopeMetrics {
                 scope: None,
@@ -478,79 +484,62 @@ async fn test_otlp_http_metrics() {
     otlp.shutdown.cancel();
 }
 
-/// An export that can't be read is refused 400 and counted as an error: one
-/// that is not protobuf, and one past `server.max_request_memory`.
+/// The OTLP HTTP port takes protobuf and JSON, as they are or compressed, and
+/// reads an export with no `Content-Type` as protobuf. The gRPC port takes zstd.
 #[tokio::test]
-async fn an_unreadable_http_export_is_counted_as_an_error() {
-    let mut large = build_logs_request();
-    let records = &mut large.resource_logs[0].scope_logs[0].log_records;
-    *records = vec![records[0].clone(); 1000];
-    for (name, body) in [
-        ("not protobuf", b"not valid protobuf".to_vec()),
-        ("past the cap", large.encode_to_vec()),
-    ] {
-        let mut config = test_config();
-        config.server.max_request_memory = 100_000;
-        let otlp = start_otlp_handler(config).await;
-        let resp = reqwest::Client::new()
-            .post(format!("http://{}/v1/logs", otlp.http))
-            .header("content-type", "application/x-protobuf")
-            .body(body)
-            .send()
-            .await
-            .expect("Failed to send request");
-        assert_eq!(resp.status(), 400, "{name}");
-        assert_eq!(otlp.metrics.get_requests_error(), 1, "{name}");
-        otlp.shutdown.cancel();
-    }
-}
+async fn otlp_takes_json_and_compressed_exports() {
+    let logs = build_logs_request().encode_to_vec();
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut encoder, &logs).unwrap();
+    let gzipped = encoder.finish().unwrap();
+    // A frame that names its size in four bytes, and holds one raw block.
+    let size = u32::try_from(logs.len()).unwrap();
+    let mut zstd = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];
+    zstd.extend_from_slice(&size.to_le_bytes());
+    zstd.extend_from_slice(&((size << 3) | 1).to_le_bytes()[..3]);
+    zstd.extend_from_slice(&logs);
+    let mut framed = vec![1];
+    framed.extend_from_slice(&u32::try_from(zstd.len()).unwrap().to_be_bytes());
+    framed.extend_from_slice(&zstd);
+    let json =
+        br#"{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":{"stringValue":"hi"}}]}]}]}"#;
 
-/// What the OTLP HTTP endpoint will not read is refused 415 with the supported
-/// forms named, and counted: OTLP/JSON and any `Content-Encoding` but gzip.
-#[tokio::test]
-async fn otlp_http_refuses_json_and_other_encodings_with_415() {
-    let body = build_logs_request().encode_to_vec();
-    // (Content-Type, Content-Encoding, text the answer names)
+    let protobuf = "application/x-protobuf";
+    // (Content-Type sent, Content-Encoding, body, Content-Type answered)
     let cases = [
-        ("application/json", None, "application/x-protobuf"),
-        ("application/x-protobuf", Some("zstd"), "gzip"),
-        ("application/x-protobuf", Some("snappy"), "gzip"),
-        ("application/x-protobuf", Some("deflate"), "gzip"),
+        (
+            Some("application/json"),
+            "identity",
+            json.to_vec(),
+            "application/json",
+        ),
+        (Some(protobuf), "gzip", gzipped, protobuf),
+        (Some(protobuf), "zstd", zstd, protobuf),
+        (None, "identity", logs, protobuf),
     ];
-    for (content_type, encoding, names) in cases {
-        let otlp = start_otlp_handler(test_config()).await;
+    let otlp = start_otlp_handler(test_config()).await;
+    let mut taken = 0;
+    for (sent, encoding, body, answered) in cases {
         let mut request = reqwest::Client::new()
             .post(format!("http://{}/v1/logs", otlp.http))
-            .header("content-type", content_type);
-        if let Some(encoding) = encoding {
-            request = request.header("content-encoding", encoding);
+            .header("content-encoding", encoding);
+        if let Some(sent) = sent {
+            request = request.header("content-type", sent);
         }
-
-        let resp = request
-            .body(body.clone())
-            .send()
-            .await
-            .expect("Failed to send request");
-
-        assert_eq!(resp.status(), 415, "{content_type} {encoding:?}");
-        let text = resp.text().await.unwrap();
-        assert!(text.contains(names), "{content_type} {encoding:?}: {text}");
-        assert_eq!(otlp.metrics.get_unsupported_encoding_total(), 1);
-        assert_eq!(otlp.metrics.get_requests_success(), 0);
-        assert_eq!(otlp.metrics.get_requests_error(), 1);
-        otlp.shutdown.cancel();
+        let resp = request.body(body).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "{sent:?} {encoding}");
+        assert_eq!(
+            resp.headers()["content-type"],
+            answered,
+            "{sent:?} {encoding}"
+        );
+        taken += 1;
+        assert_eq!(
+            otlp.metrics.get_requests_success(),
+            taken,
+            "{sent:?} {encoding}"
+        );
     }
-}
-
-/// A gRPC export compressed with an encoding the server does not read is
-/// answered `UNIMPLEMENTED`, with `grpc-accept-encoding` naming gzip, and counted.
-#[tokio::test]
-async fn otlp_grpc_refuses_an_unsupported_encoding_and_counts_it() {
-    let otlp = start_otlp_handler(test_config()).await;
-    let payload = build_logs_request().encode_to_vec();
-    let mut frame = vec![1_u8];
-    frame.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
-    frame.extend_from_slice(&payload);
 
     let resp = reqwest::Client::builder()
         .http2_prior_knowledge()
@@ -563,28 +552,204 @@ async fn otlp_grpc_refuses_an_unsupported_encoding_and_counts_it() {
         .header("content-type", "application/grpc")
         .header("te", "trailers")
         .header("grpc-encoding", "zstd")
-        .body(frame)
+        .body(framed)
         .send()
         .await
-        .expect("Failed to send gRPC request");
-    let status = resp
-        .headers()
-        .get("grpc-status")
-        .map(|v| v.to_str().unwrap().to_string());
-    let accepts = resp
-        .headers()
-        .get("grpc-accept-encoding")
-        .map(|v| v.to_str().unwrap().to_string());
+        .unwrap();
     otlp.shutdown.cancel();
-
-    assert_eq!(status.as_deref(), Some("12"), "UNIMPLEMENTED");
-    assert!(accepts.is_some_and(|a| a.contains("gzip")));
-    assert_eq!(otlp.metrics.get_unsupported_encoding_total(), 1);
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        otlp.metrics.get_requests_success(),
+        taken + 1,
+        "zstd on gRPC"
+    );
+    assert_eq!(otlp.metrics.get_requests_error(), 0);
 }
 
-/// Test bytes received tracking across multiple requests.
+/// What the HTTP port refuses before any record is taken is counted once, an
+/// export over any limit on scalo's counter, and what it doesn't serve isn't counted.
+#[tokio::test]
+async fn otlp_http_counts_what_it_refuses() {
+    use reqwest::Method;
+
+    const LOGS: &str = "/v1/logs";
+    const GRPC: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+    let logs = || build_logs_request().encode_to_vec();
+    let mut large = build_logs_request();
+    let records = &mut large.resource_logs[0].scope_logs[0].log_records;
+    *records = vec![records[0].clone(); 1000];
+    let many = length_delimited(1, &length_delimited(2, &[0x12_u8, 0x00].repeat(100_001)));
+    let as_is: fn(&mut Config) = |_| {};
+    let small: fn(&mut Config) = |config| config.server.max_body_size = 1024;
+    let tight: fn(&mut Config) = |config| config.server.max_request_memory = 100_000;
+    // (name, path, Content-Encoding, body, config, status,
+    // (requests, unsupported encodings))
+    let cases = [
+        (
+            "not protobuf",
+            LOGS,
+            "identity",
+            b"not protobuf".to_vec(),
+            as_is,
+            400,
+            (1, 0),
+        ),
+        (
+            "past the memory cap",
+            LOGS,
+            "identity",
+            large.encode_to_vec(),
+            tight,
+            413,
+            (1, 0),
+        ),
+        (
+            "past the body limit",
+            LOGS,
+            "identity",
+            vec![0; 4096],
+            small,
+            413,
+            (1, 0),
+        ),
+        (
+            "past the record limit",
+            LOGS,
+            "identity",
+            many,
+            as_is,
+            413,
+            (1, 0),
+        ),
+        ("snappy", LOGS, "snappy", logs(), as_is, 415, (1, 1)),
+        ("deflate", LOGS, "deflate", logs(), as_is, 415, (1, 1)),
+        (
+            "a gRPC method",
+            GRPC,
+            "identity",
+            logs(),
+            as_is,
+            404,
+            (0, 0),
+        ),
+        ("a GET", LOGS, "identity", Vec::new(), as_is, 405, (0, 0)),
+    ];
+    let totals = crate::record_counts::CounterTotals::default();
+    let _recorder = metrics::set_default_local_recorder(&totals);
+    let mut too_large = 0;
+    for (name, path, encoding, body, configure, status, counts) in cases {
+        let mut config = test_config();
+        configure(&mut config);
+        let otlp = start_otlp_handler(config).await;
+        let method = if name == "a GET" {
+            Method::GET
+        } else {
+            Method::POST
+        };
+        let media = if path == GRPC {
+            "application/grpc"
+        } else {
+            "application/x-protobuf"
+        };
+        let resp = reqwest::Client::new()
+            .request(method, format!("http://{}{path}", otlp.http))
+            .header("content-type", media)
+            .header("content-encoding", encoding)
+            .body(body)
+            .send()
+            .await
+            .expect("Failed to send request");
+        otlp.shutdown.cancel();
+
+        assert_eq!(resp.status(), status, "{name}");
+        let metrics = &otlp.metrics;
+        let counted = (
+            metrics.get_requests_total(),
+            metrics.get_unsupported_encoding_total(),
+        );
+        assert_eq!(counted, counts, "{name}");
+        assert_eq!(metrics.get_requests_error(), counts.0, "{name}");
+        assert_eq!(metrics.get_requests_success(), 0, "{name}");
+        assert_eq!(metrics.get_body_size_rejected_total(), 0, "{name}");
+        too_large += u64::from(status == 413);
+        let counted = totals.total("transport_message_too_large_total");
+        assert_eq!(counted, too_large, "{name}");
+    }
+}
+
+/// What the gRPC port refuses before any record is taken is counted once, and a
+/// path it doesn't serve isn't counted.
+#[tokio::test]
+async fn otlp_grpc_counts_what_it_refuses() {
+    const LOGS: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+    let frame = |flag: u8, message: &[u8]| {
+        let mut frame = vec![flag];
+        frame.extend_from_slice(&u32::try_from(message.len()).unwrap().to_be_bytes());
+        frame.extend_from_slice(message);
+        frame
+    };
+    let logs = build_logs_request().encode_to_vec();
+    let unreadable = frame(0, b"not protobuf");
+    let sent = unreadable.len() as u64;
+    // (path, grpc-encoding, body, grpc-status, requests, unsupported encodings, bytes)
+    let cases = [
+        (LOGS, "snappy", frame(1, &logs), "12", 1, 1, 0),
+        (LOGS, "identity", unreadable, "3", 1, 0, sent),
+        ("/v1/logs", "identity", frame(0, &logs), "12", 0, 0, 0),
+        (
+            "/no.such.Service/Export",
+            "identity",
+            frame(0, &logs),
+            "12",
+            0,
+            0,
+            0,
+        ),
+    ];
+    for (path, encoding, body, status, requests, unsupported, bytes) in cases {
+        let otlp = start_otlp_handler(test_config()).await;
+        let resp = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .build()
+            .unwrap()
+            .post(format!("http://{}{path}", otlp.grpc))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .header("grpc-encoding", encoding)
+            .body(body)
+            .send()
+            .await
+            .expect("Failed to send gRPC request");
+        otlp.shutdown.cancel();
+
+        let header = |name: &str| resp.headers().get(name).map(|v| v.to_str().unwrap());
+        assert_eq!(header("grpc-status"), Some(status), "{path} {encoding}");
+        if unsupported == 1 {
+            let accepts = header("grpc-accept-encoding");
+            assert!(accepts.is_some_and(|names| names.contains("gzip")));
+        }
+        let metrics = &otlp.metrics;
+        let counted = (
+            metrics.get_requests_total(),
+            metrics.get_requests_error(),
+            metrics.get_unsupported_encoding_total(),
+            metrics.get_bytes_received(),
+        );
+        assert_eq!(
+            counted,
+            (requests, requests, unsupported, bytes),
+            "{path} {encoding}"
+        );
+        assert_eq!(metrics.get_requests_success(), 0, "{path} {encoding}");
+    }
+}
+
+/// Both ports count a request body as it was sent.
 #[tokio::test]
 async fn test_otlp_bytes_received_tracked() {
+    use pb::collector::logs::v1::logs_service_client::LogsServiceClient;
+    use tonic::codec::CompressionEncoding::Gzip;
+
     let otlp = start_otlp_handler(test_config()).await;
 
     let client = reqwest::Client::new();
@@ -592,6 +757,7 @@ async fn test_otlp_bytes_received_tracked() {
     // Send logs
     let request = build_logs_request();
     let body = request.encode_to_vec();
+    let mut sent = body.len() as u64;
     let resp = client
         .post(format!("http://{}/v1/logs", otlp.http))
         .header("content-type", "application/x-protobuf")
@@ -604,6 +770,7 @@ async fn test_otlp_bytes_received_tracked() {
     // Send traces
     let request = build_traces_request();
     let body = request.encode_to_vec();
+    sent += body.len() as u64;
     let resp = client
         .post(format!("http://{}/v1/traces", otlp.http))
         .header("content-type", "application/x-protobuf")
@@ -619,10 +786,21 @@ async fn test_otlp_bytes_received_tracked() {
         "Expected at least 2 requests, got {}",
         requests_total(&otlp.metrics)
     );
-    assert!(
-        bytes_received(&otlp.metrics) > 0,
-        "Expected bytes to be tracked"
-    );
+    assert_eq!(bytes_received(&otlp.metrics), sent);
+
+    let client = LogsServiceClient::connect(format!("http://{}", otlp.grpc))
+        .await
+        .unwrap();
+    let request = build_logs_request();
+    // The compression flag and length come before each gRPC message.
+    sent += 5 + request.encoded_len() as u64;
+    client.clone().export(request).await.unwrap();
+    assert_eq!(bytes_received(&otlp.metrics), sent);
+
+    let long = long_logs_request(1 << 20);
+    client.send_compressed(Gzip).export(long).await.unwrap();
+    let compressed = bytes_received(&otlp.metrics) - sent;
+    assert!((1..1 << 19).contains(&compressed), "{compressed}");
 
     otlp.shutdown.cancel();
 }
@@ -709,6 +887,42 @@ async fn otlp_http_accepts_a_post_with_the_configured_token() {
     otlp.shutdown.cancel();
 }
 
+/// The id of the bearer token a gRPC export came with binds its records' org.
+#[tokio::test]
+async fn an_otlp_grpc_token_binds_its_records_to_an_org() {
+    use pb::collector::logs::v1::logs_service_client::LogsServiceClient;
+
+    let (endpoint, loader) = crate::common::grpc_destination().await;
+    let mut config = bearer_config();
+    config.loader.transport = "grpc".to_string();
+    config.loader.grpc_endpoint = Some(endpoint);
+    config.routing.dlq.enabled = false;
+    config.otlp.auth.bearer.tokens = vec!["acme-ingest:acme".into(), "beta-ingest:beta".into()];
+    for org in ["acme", "beta"] {
+        let binding = OrgBinding {
+            orgs: vec![format!("org-{org}")],
+            default_org: None,
+            relay: None,
+        };
+        let credentials = &mut config.ingest_bindings.credentials;
+        credentials.insert(format!("{org}-ingest"), binding);
+    }
+    let otlp = start_otlp_handler(config).await;
+    let mut client = LogsServiceClient::connect(format!("http://{}", otlp.grpc))
+        .await
+        .unwrap();
+    for token in ["acme", "beta"] {
+        let mut request = tonic::Request::new(build_logs_request());
+        let bearer = format!("Bearer {token}").parse().unwrap();
+        request.metadata_mut().insert("authorization", bearer);
+        client.export(request).await.unwrap();
+        let records = crate::common::receive_records(&loader, 1, Duration::from_secs(10)).await;
+        assert_eq!(records.len(), 1, "{token}");
+        assert_eq!(records[0]["_org_id"], format!("org-{token}"));
+    }
+    otlp.shutdown.cancel();
+}
+
 /// A refused credential counts on the auth-failure counter on either endpoint.
 #[tokio::test]
 async fn otlp_counts_a_refused_credential_on_both_endpoints() {
@@ -741,32 +955,6 @@ async fn otlp_counts_a_refused_credential_on_both_endpoints() {
 // =============================================================================
 // Request limits on the HTTP endpoint, and the counters behind them
 // =============================================================================
-
-/// An OTLP HTTP export past `server.max_body_size` is refused with 413 before
-/// any handler runs, and counted.
-#[tokio::test]
-async fn otlp_http_refuses_a_body_past_the_server_limit() {
-    let mut config = test_config();
-    config.server.max_body_size = 1024;
-    let otlp = start_otlp_handler(config).await;
-
-    let resp = reqwest::Client::new()
-        .post(format!("http://{}/v1/logs", otlp.http))
-        .header("content-type", "application/x-protobuf")
-        .body(vec![0u8; 4096])
-        .send()
-        .await
-        .expect("Failed to send OTLP HTTP request");
-    otlp.shutdown.cancel();
-
-    assert_eq!(resp.status(), 413);
-    assert_eq!(otlp.metrics.get_body_size_rejected_total(), 1);
-    assert_eq!(
-        requests_total(&otlp.metrics),
-        0,
-        "the refused export must not reach a handler"
-    );
-}
 
 /// An export larger than axum's own 2 MiB default but inside
 /// `server.max_body_size` is taken: the configured limit is the one that applies.
@@ -810,10 +998,12 @@ async fn otlp_http_times_out_a_stalled_export() {
 
     assert_eq!(status, Some(408));
     assert_eq!(otlp.metrics.get_request_timeouts_total(), 1);
+    assert_eq!(requests_total(&otlp.metrics), 1);
+    assert_eq!(otlp.metrics.get_requests_error(), 1);
 }
 
-/// A gRPC export past `otlp.max_message_size`, which tonic refuses before any
-/// handler runs, is counted as refused for its size.
+/// A gRPC export past `otlp.max_message_size` is refused for good, and counted
+/// as an error. scalo counts its size.
 #[tokio::test]
 async fn otlp_grpc_counts_an_export_refused_for_its_size() {
     use pb::collector::logs::v1::logs_service_client::LogsServiceClient;
@@ -836,8 +1026,9 @@ async fn otlp_grpc_counts_an_export_refused_for_its_size() {
         .expect_err("an export past the limit is refused");
     otlp.shutdown.cancel();
 
-    assert_eq!(status.code(), tonic::Code::OutOfRange);
-    assert_eq!(otlp.metrics.get_body_size_rejected_total(), 1);
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(otlp.metrics.get_requests_error(), 1);
+    assert_eq!(otlp.metrics.get_body_size_rejected_total(), 0);
 }
 
 /// A connection open on either OTLP endpoint counts in the active-connection
@@ -912,8 +1103,8 @@ async fn an_export_past_the_record_budget_is_refused_before_it_decodes() {
         .expect("the export was answered");
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
-    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{text}");
-    assert!(text.contains("records"), "{text}");
+    assert_eq!(status, reqwest::StatusCode::PAYLOAD_TOO_LARGE, "{text}");
+    assert!(text.contains("max_entries"), "{text}");
 
     let peak = receiver.peak_rss_kib().unwrap();
     assert!(peak < 256 * 1024, "the receiver peaked at {peak} KiB");
@@ -1034,8 +1225,8 @@ async fn an_exports_reservation_ends_with_the_request() {
     accepting.abort();
 }
 
-/// A gzipped gRPC export reserves for what it decodes to: beside other requests
-/// it is told to retry where that doesn't fit, and past the cap it is refused
+/// An export reserves for what it decodes to: beside other requests it is told
+/// to retry where that doesn't fit, and past the cap it is refused
 /// for good.
 #[tokio::test]
 async fn a_compressed_export_reserves_its_decoded_size() {
@@ -1056,10 +1247,19 @@ async fn a_compressed_export_reserves_its_decoded_size() {
     assert!(small.is_ok(), "{small:?}");
     let large = client.export(long_logs_request(10 << 20)).await;
     assert_eq!(large.unwrap_err().code(), Code::Unavailable);
-    // A message is reserved for before it is decoded, readable or not.
+    let over_http = reqwest::Client::new()
+        .post(format!("http://{}/v1/logs", otlp.http))
+        .header("content-type", "application/x-protobuf")
+        .body(long_logs_request(9 << 20).encode_to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_http.status(), 503);
+    assert!(over_http.headers().contains_key("retry-after"));
+    // A message is reserved for before it is decompressed, readable or not.
     guard.add_bytes(15 << 20);
     let undecodable = pb::common::v1::InstrumentationScope {
-        name: "\u{7}".repeat(13 << 20),
+        name: "\u{7}".repeat(26 << 20),
         ..Default::default()
     };
     let channel = tonic::transport::Endpoint::from_shared(format!("http://{}", otlp.grpc));
@@ -1082,11 +1282,7 @@ async fn a_compressed_export_reserves_its_decoded_size() {
         .export(long_logs_request(30 << 20))
         .await
         .unwrap_err();
-    assert_eq!(refused.code(), Code::InvalidArgument);
-    assert!(
-        refused.message().contains("server.max_request_memory"),
-        "{refused:?}"
-    );
+    assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
     assert_eq!(guard.reserved_bytes(), 0);
     otlp.shutdown.cancel();
 }

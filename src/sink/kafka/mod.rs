@@ -138,6 +138,12 @@ impl UnservedTopics {
             .get(topic)
             .is_some_and(|latch| !latch.admits(SINK_RETRY_AFTER))
     }
+
+    /// Whether no broker has taken a record for `topic` since the cluster said
+    /// it does not serve it.
+    fn lists(&self, topic: &str) -> bool {
+        self.listed.load(Ordering::Relaxed) > 0 && self.topics.read().contains_key(topic)
+    }
 }
 
 /// What the broker did with the records the sink queued.
@@ -970,6 +976,13 @@ impl KafkaSink {
         self.delivery.unserved.refuses(topic)
     }
 
+    /// Whether the last thing the cluster said of `topic` is that it does not
+    /// serve it, however long ago.
+    #[must_use]
+    pub fn topic_listed_unserved(&self, topic: &str) -> bool {
+        self.delivery.unserved.lists(topic)
+    }
+
     /// Records the producer holds that no broker has confirmed yet: queued
     /// or in flight, and those waiting to be queued again or for the DLQ.
     #[must_use]
@@ -1615,6 +1628,20 @@ mod tests {
         let latch = topics.get("absent").expect("listed");
         assert!(!latch.admits(SINK_RETRY_AFTER));
         assert!(latch.admits(Duration::ZERO));
+    }
+
+    /// A held record waits longer than the refusals last, and its topic is
+    /// still the reason it failed.
+    #[tokio::test(start_paused = true)]
+    async fn an_unserved_topic_stays_listed_past_the_retry_wait() {
+        let unserved = UnservedTopics::new();
+        unserved.mark("absent");
+        assert!(unserved.refuses("absent") && unserved.lists("absent"));
+        tokio::time::advance(SINK_RETRY_AFTER + Duration::from_millis(1)).await;
+        assert!(!unserved.refuses("absent"), "still refused past the wait");
+        assert!(unserved.lists("absent"), "no longer listed");
+        unserved.clear("absent");
+        assert!(!unserved.lists("absent"), "served, and still listed");
     }
 
     /// A cluster that serves one topic and not another, with no Docker:

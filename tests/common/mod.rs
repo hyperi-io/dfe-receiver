@@ -24,6 +24,15 @@ pub fn config() -> dfe_receiver::config::Config {
     config
 }
 
+/// The memory limit the deployed pod has, as the receiver's own setting. Without
+/// it the receiver reads the test job's cgroup, which holds the build's page cache.
+pub fn pod_memory() -> (&'static str, String) {
+    let limit = dfe_receiver::deployment::contract().resources.limits.memory;
+    let bytes = scalo::deployment::test_support::memory_quantity_bytes(&limit);
+    let bytes = bytes.expect("a memory limit in the contract");
+    ("DFE_RECEIVER_MEMORY_LIMIT_BYTES", bytes.to_string())
+}
+
 /// Test backend mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestMode {
@@ -144,6 +153,31 @@ pub async fn eventually(wait: std::time::Duration, condition: impl Fn() -> bool)
     condition()
 }
 
+/// Push `records` over scalo's own gRPC protocol, with the bearer `token` where
+/// there is one.
+pub async fn push_native(
+    addr: std::net::SocketAddr,
+    records: &[&str],
+    token: Option<&str>,
+) -> Result<tonic::Response<scalo::transport::grpc::proto::BatchAck>, tonic::Status> {
+    use scalo::transport::grpc::proto::transport_client::TransportClient;
+    use scalo::transport::grpc::proto::{Batch, Record};
+
+    let records = records.iter().map(|record| Record {
+        payload: record.as_bytes().to_vec().into(),
+        ..Record::default()
+    });
+    let mut request = tonic::Request::new(Batch {
+        records: records.collect(),
+    });
+    if let Some(token) = token {
+        let bearer = format!("Bearer {token}").parse().expect("a header value");
+        request.metadata_mut().insert("authorization", bearer);
+    }
+    let client = TransportClient::connect(format!("http://{addr}")).await;
+    client.expect("a connection").route_batch(request).await
+}
+
 /// Start a scalo gRPC Push server on a free loopback port, standing in for a
 /// destination such as dfe-loader, and return its endpoint URL with it.
 ///
@@ -196,7 +230,7 @@ pub async fn receive_records(
 /// A connection to it is refused, and no other socket can bind it while this
 /// holds it, so the address stays closed for as long as the test needs.
 pub struct ClosedPort {
-    _socket: socket2::Socket,
+    socket: socket2::Socket,
     addr: std::net::SocketAddr,
 }
 
@@ -207,19 +241,25 @@ impl ClosedPort {
     ///
     /// When the socket cannot be created or bound.
     pub fn loopback() -> std::io::Result<Self> {
+        Self::hold(0)
+    }
+
+    /// Hold loopback port `port`, or a free one for 0.
+    ///
+    /// # Errors
+    ///
+    /// When another socket has the port.
+    pub fn hold(port: u16) -> std::io::Result<Self> {
         use socket2::{Domain, Protocol, Socket, Type};
 
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
         // Left without SO_REUSEADDR, so no other socket can share the port, even one that sets it.
-        socket.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())?;
+        socket.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], port)).into())?;
         let addr = socket
             .local_addr()?
             .as_socket()
             .ok_or_else(|| std::io::Error::other("a bound IPv4 socket has no inet address"))?;
-        Ok(Self {
-            _socket: socket,
-            addr,
-        })
+        Ok(Self { socket, addr })
     }
 
     /// The address held closed.
@@ -227,8 +267,16 @@ impl ClosedPort {
         self.addr
     }
 
-    /// Give the port up for a server that must come up on this exact address.
-    pub fn release(self) -> std::net::SocketAddr {
+    /// Let a listener that sets `SO_REUSEADDR` open on the port, which stays held
+    /// until this process ends.
+    ///
+    /// # Panics
+    ///
+    /// When the option can't be set.
+    pub fn lend(self) -> std::net::SocketAddr {
+        let shared = self.socket.set_reuse_address(true);
+        shared.expect("a port to share with a listener");
+        std::mem::forget(self.socket);
         self.addr
     }
 }
@@ -452,6 +500,16 @@ impl KafkaTestConfig {
 /// Create `topic`, one partition, with the topic `config` given, before a
 /// test produces to it: scalo's producers do not create their topics.
 pub async fn create_topic(kf: &KafkaTestConfig, topic: &str, config: &[(&str, &str)]) {
+    create_partitioned(kf, topic, 1, config).await;
+}
+
+/// [`create_topic`] with `partitions` of them.
+pub async fn create_partitioned(
+    kf: &KafkaTestConfig,
+    topic: &str,
+    partitions: i32,
+    config: &[(&str, &str)],
+) {
     use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
     use rdkafka::client::DefaultClientContext;
 
@@ -460,7 +518,7 @@ pub async fn create_topic(kf: &KafkaTestConfig, topic: &str, config: &[(&str, &s
     kf.apply_sasl(&mut client);
     let admin: AdminClient<DefaultClientContext> = client.create().expect("admin client");
     let new_topic = config.iter().fold(
-        NewTopic::new(topic, 1, TopicReplication::Fixed(1)),
+        NewTopic::new(topic, partitions, TopicReplication::Fixed(1)),
         |new_topic, (key, value)| new_topic.set(key, value),
     );
     for created in admin
@@ -473,6 +531,35 @@ pub async fn create_topic(kf: &KafkaTestConfig, topic: &str, config: &[(&str, &s
             Err((name, code)) => panic!("create {name}: {code:?}"),
         }
     }
+    // The broker answers the create before it serves the topic.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !is_served(&admin, topic) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{topic} has no leader"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Whether every partition of `topic` has a leader.
+fn is_served(
+    admin: &rdkafka::admin::AdminClient<rdkafka::client::DefaultClientContext>,
+    topic: &str,
+) -> bool {
+    let metadata = admin
+        .inner()
+        .fetch_metadata(Some(topic), std::time::Duration::from_secs(5));
+    metadata.is_ok_and(|metadata| {
+        metadata.topics().iter().any(|found| {
+            let partitions = found.partitions();
+            found.error().is_none()
+                && !partitions.is_empty()
+                && partitions
+                    .iter()
+                    .all(|partition| partition.error().is_none() && partition.leader() >= 0)
+        })
+    })
 }
 
 /// Build a consumer subscribed to `topic` with a unique group. Caller can

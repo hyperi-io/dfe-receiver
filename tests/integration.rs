@@ -11,6 +11,9 @@
 //! Each `tests/*.rs` file compiles as a separate binary (separate link cycle).
 //! One entry point with submodules = 1 link cycle = ~3x faster test compilation.
 
+// A test that spawns a whole receiver nests past the default of 128.
+#![recursion_limit = "256"]
+
 #[path = "common/mod.rs"]
 #[allow(dead_code)]
 mod common;
@@ -27,6 +30,9 @@ mod config_dotenv;
 #[allow(clippy::panic)]
 #[path = "integration/container_hygiene.rs"]
 mod container_hygiene;
+#[cfg(feature = "otlp")]
+#[path = "integration/doc_examples.rs"]
+mod doc_examples;
 #[path = "integration/flow_corpus.rs"]
 mod flow_corpus;
 #[path = "integration/flow_netflow_e2e.rs"]
@@ -57,6 +63,8 @@ mod http_security;
 mod json_depth;
 #[path = "integration/json_only.rs"]
 mod json_only;
+#[path = "integration/kafka_in.rs"]
+mod kafka_in;
 #[path = "integration/kafka_sink.rs"]
 mod kafka_sink;
 #[path = "integration/kafka_tls.rs"]
@@ -96,6 +104,17 @@ mod raw_capture;
 mod record_counts;
 #[path = "integration/refused_records.rs"]
 mod refused_records;
+#[path = "integration/relay.rs"]
+mod relay;
+#[cfg(feature = "otlp")]
+#[path = "integration/relay_middle.rs"]
+mod relay_middle;
+#[cfg(feature = "otlp")]
+#[path = "integration/relay_outbound.rs"]
+mod relay_outbound;
+#[cfg(feature = "otlp")]
+#[path = "integration/relay_site.rs"]
+mod relay_site;
 #[path = "integration/reload_destinations.rs"]
 mod reload_destinations;
 // A loader that never answers has to fail the test, and the poll loop cannot express that as an assert.

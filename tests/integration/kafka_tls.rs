@@ -119,6 +119,7 @@ kafka:
             .arg("--metrics-addr")
             .arg(format!("127.0.0.1:{}", free_port()))
             .arg("run")
+            .envs([crate::common::pod_memory()])
             .env("SSL_CERT_FILE", broker.pki.file("ca.crt"))
             // The image sets it, and scalo refuses a Kafka TLS client without the floor file.
             .env("OPENSSL_CONF", dir.path().join("openssl.cnf"))

@@ -731,8 +731,7 @@ impl<S: Subscriptions> Port<S> {
             return;
         };
         let app = app.layer(Extension(Arc::new(link)));
-        let io = hyper_util::rt::TokioIo::new(stream);
-        serve_connection(io, app, peer, &self.accept, leaving).await;
+        serve_connection(stream, app, peer, &self.accept, leaving).await;
     }
 }
 

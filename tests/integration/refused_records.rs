@@ -589,6 +589,35 @@ async fn push(addr: SocketAddr, events: Vec<grpc_pb::event::EventWrapper>) -> to
     }
 }
 
+/// The codes a push of `messages` over Vector's protocol and one over scalo's own
+/// get, each from a listener over a pipeline of its own.
+async fn both_pushes(
+    config: &Config,
+    pipelines: [Arc<PipelineState>; 2],
+    messages: &[&str],
+) -> [tonic::Code; 2] {
+    let [vector, native] = pipelines;
+    let (addr, shutdown, metrics) = grpc_listener(config.clone(), vector).await;
+    let events = messages.iter().map(|text| log_event(&[("message", text)]));
+    let vector = push(addr, events.collect()).await;
+    shutdown.cancel();
+    assert_eq!(metrics.get_requests_success(), 0);
+
+    let (addr, shutdown, metrics) = grpc_listener(config.clone(), native).await;
+    let records: Vec<String> = messages
+        .iter()
+        .map(|text| serde_json::json!({ "message": text }).to_string())
+        .collect();
+    let records: Vec<&str> = records.iter().map(String::as_str).collect();
+    let native = crate::common::push_native(addr, &records, None).await;
+    shutdown.cancel();
+    assert_eq!(metrics.get_requests_success(), 0);
+    [
+        vector,
+        native.map_or_else(|e| e.code(), |_| tonic::Code::Ok),
+    ]
+}
+
 async fn grpc_listener(
     mut config: Config,
     pipeline: Arc<PipelineState>,
@@ -606,22 +635,31 @@ async fn grpc_listener(
 #[tokio::test]
 async fn grpc_push_answers_unavailable_when_part_of_a_push_is_not_taken() {
     let config = bus_config();
-    let pipeline = refusing_bus(&config).await;
-    let (addr, shutdown, metrics) = grpc_listener(config, pipeline).await;
+    let pipelines = [refusing_bus(&config).await, refusing_bus(&config).await];
 
-    let code = push(
-        addr,
-        vec![
-            log_event(&[("message", "one")]),
-            log_event(&[("message", "two")]),
-            log_event(&[("message", "three")]),
-        ],
-    )
-    .await;
+    let codes = both_pushes(&config, pipelines, &["one", "two", "three"]).await;
+
+    assert_eq!(codes, [tonic::Code::Unavailable; 2]);
+}
+
+/// Under memory pressure a push is one to send again, and it's taken once the
+/// pressure lifts.
+#[tokio::test]
+async fn grpc_push_under_memory_pressure_is_sent_again() {
+    let (endpoint, destination) = crate::common::grpc_destination().await;
+    let config = delivering_config(&endpoint);
+    let pipeline = pressured(&config).await;
+    let (addr, shutdown, _) = grpc_listener(config, Arc::clone(&pipeline)).await;
+    let record = [r#"{"message":"after the pressure"}"#];
+
+    let refused = crate::common::push_native(addr, &record, None).await;
+    assert_eq!(refused.unwrap_err().code(), tonic::Code::Unavailable);
+    lift(&pipeline);
+    let taken = crate::common::push_native(addr, &record, None).await;
     shutdown.cancel();
 
-    assert_eq!(code, tonic::Code::Unavailable);
-    assert_eq!(metrics.get_requests_success(), 0);
+    taken.expect("the pressure has lifted");
+    assert!(delivered(&destination, "after the pressure").await);
 }
 
 /// The gRPC push listener answers INVALID_ARGUMENT, which the peer drops, for
@@ -630,18 +668,15 @@ async fn grpc_push_answers_unavailable_when_part_of_a_push_is_not_taken() {
 #[tokio::test]
 async fn grpc_push_answers_invalid_argument_for_a_record_refused_for_good() {
     let config = requiring_config();
-    let pipeline = pipeline_for(&config).await;
-    let (addr, shutdown, metrics) = grpc_listener(config, pipeline).await;
+    let pipelines = [pipeline_for(&config).await, pipeline_for(&config).await];
 
-    let code = push(addr, vec![log_event(&[("message", "no required field")])]).await;
-    shutdown.cancel();
+    let codes = both_pushes(&config, pipelines, &["no required field"]).await;
 
-    assert_eq!(code, tonic::Code::InvalidArgument);
-    assert_eq!(metrics.get_requests_success(), 0);
+    assert_eq!(codes, [tonic::Code::InvalidArgument; 2]);
 }
 
-/// The gRPC push listener counts a push in an encoding it doesn't read, which
-/// tonic answers `UNIMPLEMENTED`, and no other.
+/// The gRPC push listener counts a push in an encoding it doesn't read, which is
+/// answered `UNIMPLEMENTED`, and no other.
 #[tokio::test]
 async fn grpc_push_counts_an_encoding_it_does_not_read() {
     let config = requiring_config();
@@ -650,25 +685,34 @@ async fn grpc_push_counts_an_encoding_it_does_not_read() {
 
     let client = reqwest::Client::builder().http2_prior_knowledge().build();
     let client = client.unwrap();
-    for (name, status, counted) in [
-        ("identity", "0", 0),
-        ("gzip", "0", 0),
-        ("zstd", "12", 1),
-        ("GZIP", "12", 2),
+    let mut counted = 0;
+    for path in [
+        "vector.Vector/PushEvents",
+        "scalo.transport.v1.Transport/RouteBatch",
     ] {
-        let answer = client
-            .post(format!("http://{addr}/vector.Vector/PushEvents"))
-            .header("content-type", "application/grpc")
-            .header("te", "trailers")
-            .header("grpc-encoding", name)
-            .body(vec![0_u8; 5])
-            .send()
-            .await
-            .unwrap();
-        // A status that follows an answer is in trailers, which reqwest drops.
-        let got = answer.headers().get("grpc-status");
-        assert_eq!(got.map_or("0", |v| v.to_str().unwrap()), status, "{name}");
-        assert_eq!(metrics.get_unsupported_encoding_total(), counted, "{name}");
+        for (name, status) in [
+            ("identity", "0"),
+            ("gzip", "0"),
+            ("zstd", "12"),
+            ("GZIP", "12"),
+        ] {
+            let answer = client
+                .post(format!("http://{addr}/{path}"))
+                .header("content-type", "application/grpc")
+                .header("te", "trailers")
+                .header("grpc-encoding", name)
+                .body(vec![0_u8; 5])
+                .send()
+                .await
+                .unwrap();
+            // A status that follows an answer is in trailers, which reqwest drops.
+            let got = answer.headers().get("grpc-status");
+            let got = got.map_or("0", |v| v.to_str().unwrap());
+            assert_eq!(got, status, "{path} {name}");
+            counted += u64::from(status == "12");
+            let total = metrics.get_unsupported_encoding_total();
+            assert_eq!(total, counted, "{path} {name}");
+        }
     }
     shutdown.cancel();
 }

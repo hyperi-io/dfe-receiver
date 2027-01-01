@@ -16,6 +16,7 @@
 //! and hands tonic a plain one.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::{self, Write};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -26,6 +27,7 @@ use flate2::write::MultiGzDecoder;
 use http::Request;
 use hyper::body::{Body, Frame, SizeHint};
 use parking_lot::Mutex;
+use scalo::transport::{ByteHold, ByteSource, BytesKind, NoRoom};
 use tokio::task::futures::TaskLocalFuture;
 use tonic::Status;
 
@@ -43,8 +45,8 @@ const NO_ROOM: &str = "server is overloaded, retry later";
 /// The most bytes gzip makes of one.
 pub(crate) const GZIP_RATIO: usize = 1032;
 
-/// The gRPC method that says whether the receiver is ready.
-const HEALTH_CHECK: &str = "/vector.Vector/HealthCheck";
+/// The gRPC method that says whether the receiver is ready, in each service.
+const HEALTH_CHECK: &str = "/HealthCheck";
 
 /// The compression flag and length ahead of a gRPC message.
 const PREFIX: usize = 5;
@@ -280,9 +282,84 @@ impl ReserveLayer {
         HERE.sync_scope(Here::new(&self.0), || (read(), take_here(&self.0.pipeline)))
     }
 
+    /// Run `request` as one whose body scalo reads, through this as its
+    /// [`ByteSource`].
+    #[cfg(feature = "otlp")]
+    pub(crate) fn scope<F: Future>(&self, request: F) -> TaskLocalFuture<Here, F> {
+        HERE.scope(Here::new(&self.0), request)
+    }
+
     /// Count a message of `bytes` that waits for room to be read.
     pub(crate) fn waiting(&self, bytes: usize) -> Waiting {
         self.0.pipeline.waiting(bytes, self.0.transport)
+    }
+}
+
+impl fmt::Debug for ReserveLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ReserveLayer")
+            .field(&self.0.transport)
+            .finish()
+    }
+}
+
+/// The memory guard's total, for a listener whose bodies scalo reads.
+impl ByteSource for ReserveLayer {
+    fn max_bytes(&self) -> usize {
+        self.0.pipeline.request_cap()
+    }
+
+    fn available(&self) -> usize {
+        let guard = self.0.pipeline.memory_guard();
+        let free = match guard.limit_bytes() {
+            0 => u64::MAX,
+            limit => limit.saturating_sub(guard.reserved_bytes()),
+        };
+        usize::try_from(free)
+            .unwrap_or(usize::MAX)
+            .min(self.max_bytes())
+    }
+
+    /// The hold is the task's own request where there is one, so [`take_here`]
+    /// can move it on with the records.
+    fn open(&self) -> Box<dyn ByteHold> {
+        let here = HERE.try_with(Here::clone);
+        Box::new(here.unwrap_or_else(|_| Here::new(&self.0)))
+    }
+}
+
+impl ByteHold for Here {
+    fn bytes(&self) -> usize {
+        let held = self.held.lock();
+        held.reservation.as_ref().map_or(0, Reservation::bytes)
+    }
+
+    fn try_grow(&mut self, bytes: usize, kind: BytesKind) -> std::result::Result<(), NoRoom> {
+        let growth = match kind {
+            BytesKind::Arrived => Growth::Arrived,
+            _ => Growth::Ahead,
+        };
+        let held = self.bytes();
+        let braked = if held == 0 {
+            self.listener.pipeline.brake()
+        } else {
+            Ok(())
+        };
+        braked
+            .and_then(|()| self.raise(held.saturating_add(bytes), growth))
+            .map_err(|e| {
+                if e.is_retryable() {
+                    NoRoom::now(NO_ROOM)
+                } else {
+                    NoRoom::never(e.public_message())
+                }
+            })
+    }
+
+    fn shrink_to(&mut self, bytes: usize) {
+        if let Some(reservation) = &mut self.held.lock().reservation {
+            reservation.shrink(bytes);
+        }
     }
 }
 
@@ -319,7 +396,7 @@ where
     fn call(&mut self, request: Request<B>) -> Self::Future {
         let here = Here::new(&self.listener);
         let grpc = matches!(self.listener.reads, Reads::Message(_));
-        let health_check = grpc && request.uri().path() == HEALTH_CHECK;
+        let health_check = grpc && request.uri().path().ends_with(HEALTH_CHECK);
         let encoding = request.headers().get("grpc-encoding");
         let gzip = grpc && encoding.is_some_and(|name| name == "gzip");
         let request = request.map(|body| ChargedBody {
@@ -515,8 +592,9 @@ impl Inflated {
     fn add(&mut self, mut data: &[u8]) -> Result<()> {
         let length = self.length + data.len();
         if length > self.limit {
+            // tonic's own words, which scalo's sender tells from a full receiver's.
             return Err(Error::TooLarge(format!(
-                "the message is over the {} byte limit once decompressed",
+                "Error decompressing: size limit, of {} bytes, exceeded",
                 self.limit
             )));
         }
@@ -694,12 +772,13 @@ mod tests {
 
     use axum::http::StatusCode;
     use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
+    use scalo::transport::InFlightBudget;
     use tonic::Code;
     use tonic::codec::Codec;
     use tower::{Layer, Service};
 
     use super::*;
-    use crate::pipeline::reserve::tests::pipeline;
+    use crate::pipeline::reserve::tests::{Usage, pipeline, pipeline_reading};
     use crate::server::budget::{BudgetCodec, Budgeted, admit};
     use crate::server::grpc::pb::vector::PushEventsRequest as Push;
 
@@ -1258,7 +1337,8 @@ mod tests {
         let _other = pipeline.reserve(900 * KB).unwrap();
         assert!(!pipeline.is_ready());
         for (path, refused) in [
-            (HEALTH_CHECK, None),
+            ("/vector.Vector/HealthCheck", None),
+            ("/scalo.transport.v1.Transport/HealthCheck", None),
             ("/vector.Vector/PushEvents", Some(Code::Unavailable)),
         ] {
             let body = Some(Bytes::from(message(0, 0)));
@@ -1315,5 +1395,80 @@ mod tests {
         assert_eq!(pipeline.memory_guard().reserved_bytes(), SMALL as u64 + 1);
         drop(reserved);
         assert_eq!(pipeline.memory_guard().reserved_bytes(), 0);
+    }
+
+    /// A budget over the guard's total grows and shrinks that total, says which
+    /// refusal is for good, and leaves a request's bytes for its records.
+    #[tokio::test]
+    async fn a_byte_source_draws_on_the_guards_total() {
+        let pipeline = Arc::new(pipeline(1000, 0).await);
+        let reserved = || pipeline.memory_guard().reserved_bytes();
+        let layer = http(&pipeline);
+        let budget = InFlightBudget::from_source(Arc::new(layer.clone()));
+        assert_eq!((budget.max_bytes(), budget.available()), (750, 750));
+
+        let (held, taken) = layer.run(|| {
+            let mut held = budget.try_reserve(0).unwrap();
+            held.grow(300, BytesKind::Arrived).unwrap();
+            held.grow(400, BytesKind::ToAllocate).unwrap();
+            assert_eq!(
+                (held.bytes(), reserved(), budget.available()),
+                (700, 700, 300)
+            );
+            held.shrink_to(500);
+            held.shrink_to(600);
+            assert_eq!((held.bytes(), reserved()), (500, 500));
+
+            let past_the_cap = held.grow(251, BytesKind::ToAllocate);
+            assert!(matches!(past_the_cap, Err(NoRoom::Never { .. })));
+            let other = pipeline.reserve(400).unwrap();
+            let beside = held.grow(200, BytesKind::ToAllocate);
+            assert!(matches!(beside, Err(NoRoom::Now { .. })), "{beside:?}");
+            assert_eq!(held.bytes(), 500, "a refusal takes nothing");
+            drop(other);
+            held
+        });
+        assert_eq!((held.bytes(), taken.bytes()), (0, 500));
+        drop(held);
+        assert_eq!(reserved(), 500, "the records have it now");
+        drop(taken);
+
+        let outside = budget.try_reserve(600).unwrap();
+        assert_eq!(reserved(), 600);
+        drop(outside);
+        assert_eq!(reserved(), 0);
+    }
+
+    /// The brake turns a request down at its first byte, and one already being
+    /// read goes on.
+    #[tokio::test]
+    async fn a_byte_source_brakes_before_the_first_byte() {
+        let (usage, source) = Usage::of(100);
+        let pipeline = Arc::new(pipeline_reading(source, 1000, 0).await);
+        let budget = InFlightBudget::from_source(Arc::new(http(&pipeline)));
+        let mut first = budget.try_reserve(0).unwrap();
+        first.grow(50, BytesKind::Arrived).unwrap();
+        usage.set(850);
+        first.grow(50, BytesKind::Arrived).unwrap();
+        drop(first);
+        let mut second = budget.try_reserve(0).unwrap();
+        let braked = second.grow(1, BytesKind::Arrived);
+        assert!(matches!(braked, Err(NoRoom::Now { .. })), "{braked:?}");
+        usage.set(100);
+        second.grow(1, BytesKind::Arrived).unwrap();
+    }
+
+    /// A request alone may pass the guard's limit, whatever it gave back itself
+    /// a moment ago.
+    #[tokio::test]
+    async fn a_request_does_not_wait_for_its_own_freed_bytes() {
+        let pipeline = Arc::new(pipeline(1000, 0).await);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let mut hold = http(&pipeline).open();
+        hold.try_grow(900, BytesKind::ToAllocate).unwrap();
+        hold.shrink_to(800);
+        hold.try_grow(300, BytesKind::ToAllocate).unwrap();
+        assert_eq!(hold.bytes(), 1100);
     }
 }

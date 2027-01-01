@@ -291,6 +291,7 @@ async fn test_webhook_to_kafka_roundtrip() {
         dfe_receiver::config::OrgBinding {
             orgs: vec!["acme".to_string()],
             default_org: None,
+            relay: None,
         },
     );
 

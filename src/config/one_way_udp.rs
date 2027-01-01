@@ -8,16 +8,13 @@
 
 //! The `one_way_udp` section: scalo's one-way UDP receiver as a listener.
 
-use std::net::SocketAddr;
-
-use scalo::grippo::ip::IpSet;
-use scalo::transport::filter::{FilterAction, FilterRule};
+use scalo::transport::filter::{FilterRule, TransportFilterEngine, TransportFilterTierConfig};
 use scalo::transport::udp::UdpListenConfig;
 use scalo::transport::{IpFilterConfig as SenderFilter, IpFilterMode};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::IpFilterConfig;
 use crate::error::{Error, Result};
@@ -71,7 +68,11 @@ fn default_listen() -> UdpListenConfig {
     }
 }
 
-const DESCRIPTIONS: [(&str, &str); 4] = [
+const DESCRIPTIONS: [(&str, &str); 5] = [
+    (
+        "recv_timeout_ms",
+        "How long `recv` waits for a first record, in ms. Above 0. Default 100.",
+    ),
     (
         "address",
         "Listen address, `ip:port`. Default `0.0.0.0:7400`.",
@@ -100,14 +101,8 @@ const DESCRIPTIONS: [(&str, &str); 4] = [
 /// field's default, and this listener's text where scalo's default differs.
 fn listen_schema(generator: &mut SchemaGenerator) -> Schema {
     let mut schema = UdpListenConfig::json_schema(generator);
-    if let Some(Value::Object(fields)) = schema.get_mut("properties")
-        && let Ok(Value::Object(defaults)) = serde_json::to_value(default_listen())
-    {
-        for (key, default) in defaults {
-            if let Some(Value::Object(field)) = fields.get_mut(&key) {
-                field.insert("default".into(), default);
-            }
-        }
+    with_defaults(&mut schema, &default_listen());
+    if let Some(Value::Object(fields)) = schema.get_mut("properties") {
         for (key, text) in DESCRIPTIONS {
             if let Some(Value::Object(field)) = fields.get_mut(key) {
                 field.insert("description".into(), text.into());
@@ -124,27 +119,22 @@ impl OneWayUdpConfig {
     ///
     /// # Errors
     ///
-    /// [`Error::Config`], naming the key, for an address that isn't `ip:port`, a
-    /// filter that doesn't parse or takes no sender, a zero receive timeout, and
-    /// byte limits that don't hold the largest message or are over half of `cap`.
+    /// [`Error::Config`], naming the key, for what scalo's receiver can't be
+    /// built from, a zero receive timeout and byte limits over half of `cap`.
     pub(crate) fn resolved(&self, server: &IpFilterConfig, cap: usize) -> Result<UdpListenConfig> {
         let mut listen = self.listen.clone();
-        if let Err(e) = listen.address.parse::<SocketAddr>() {
-            return Err(fault(&format!(
-                ".address: '{}' is not ip:port ({e})",
-                listen.address
-            )));
-        }
         if listen.ip_filter.mode == IpFilterMode::Disabled {
             listen.ip_filter = inherited(server)
                 .map_err(|e| Error::Config(format!("server.ip_filter for one_way_udp: {e}")))?;
         }
-        takes_a_sender(&listen.ip_filter).map_err(|e| fault(&format!(".ip_filter: {e}")))?;
         // A receive that waits for nothing is called again at once, for good.
         if listen.recv_timeout_ms == 0 {
             return Err(fault(".recv_timeout_ms must be above 0"));
         }
-        with_budgets(listen, cap).map_err(|e| fault(&e))
+        let listen = with_budgets(listen, cap).map_err(|e| fault(&e))?;
+        listen.validate().map_err(|e| fault(&format!(": {e}")))?;
+        compiled(&listen.filters_in, "one_way_udp.listen")?;
+        Ok(listen)
     }
 }
 
@@ -162,20 +152,6 @@ fn inherited(server: &IpFilterConfig) -> std::result::Result<SenderFilter, Strin
         mode,
         cidrs: cidrs_for_scalo(&server.cidrs)?,
     })
-}
-
-/// Refuse what scalo's receiver would refuse of `filter` when it binds.
-fn takes_a_sender(filter: &SenderFilter) -> std::result::Result<(), String> {
-    match filter.mode {
-        IpFilterMode::Disabled => return Ok(()),
-        IpFilterMode::Allowlist if filter.cidrs.is_empty() => {
-            return Err("mode is 'allowlist' but cidrs is empty, which admits no one".into());
-        }
-        IpFilterMode::Allowlist | IpFilterMode::Denylist => {}
-    }
-    IpSet::new(filter.cidrs.iter().map(|cidr| cidr.trim()))
-        .map(drop)
-        .map_err(|e| format!("cidrs {:?}: {e}", filter.cidrs))
 }
 
 /// `listen` with each byte limit left at 0 taken from `cap`.
@@ -217,13 +193,6 @@ fn with_budgets(
             .max(message.saturating_mul(2))
             .min(total);
     }
-    let session = listen.max_session_bytes;
-    if message > session || session > total {
-        return Err(format!(
-            ".max_message_bytes ({message}) must fit in max_session_bytes ({session}), and that \
-             in max_in_flight_bytes ({total})"
-        ));
-    }
     Ok(listen)
 }
 
@@ -236,25 +205,11 @@ fn over_defaults<'de, D: Deserializer<'de>>(
     let mut set = Map::<String, Value>::deserialize(section)?;
     let mut all = serde_json::to_value(default_listen()).map_err(D::Error::custom)?;
     known(&set, &all, "one_way_udp.listen").map_err(D::Error::custom)?;
-    if let Some(Value::Object(filter)) = set.get_mut("ip_filter") {
-        known(filter, &all["ip_filter"], "one_way_udp.listen.ip_filter")
-            .map_err(D::Error::custom)?;
-        // `server.ip_filter.mode` is read without regard to case too.
-        if let Some(Value::String(mode)) = filter.get_mut("mode") {
-            mode.make_ascii_lowercase();
-        }
-    }
-    // scalo passes over a key it lacks, and a rule with no `action` drops.
-    if let Some(Value::Array(rules)) = set.get("filters_in") {
-        let rule = serde_json::to_value(FilterRule {
-            expression: String::new(),
-            action: FilterAction::Drop,
-        })
-        .map_err(D::Error::custom)?;
-        for (index, set) in rules.iter().filter_map(Value::as_object).enumerate() {
-            let scope = format!("one_way_udp.listen.filters_in[{index}]");
-            known(set, &rule, &scope).map_err(D::Error::custom)?;
-        }
+    // `server.ip_filter.mode` is read without regard to case too.
+    if let Some(Value::Object(filter)) = set.get_mut("ip_filter")
+        && let Some(Value::String(mode)) = filter.get_mut("mode")
+    {
+        mode.make_ascii_lowercase();
     }
     if let Some(all) = all.as_object_mut() {
         all.extend(set);
@@ -262,12 +217,57 @@ fn over_defaults<'de, D: Deserializer<'de>>(
     serde_json::from_value(all).map_err(D::Error::custom)
 }
 
-/// Refuse a key of `set` that `all`, every key of the section `scope`, lacks.
-fn known(set: &Map<String, Value>, all: &Value, scope: &str) -> std::result::Result<(), String> {
-    match set.keys().find(|key| all.get(key.as_str()).is_none()) {
-        Some(key) => Err(format!("{scope}.{key} is not a setting")),
-        None => Ok(()),
+/// Refuse a key of `set` that `all`, every key of the section `scope`, lacks, in
+/// the sections inside it and its `filters_in` too. scalo passes over such a
+/// key, and a filter with no `action` drops. A map empty by default takes any.
+pub(super) fn known(
+    set: &Map<String, Value>,
+    all: &Value,
+    scope: &str,
+) -> std::result::Result<(), String> {
+    for (key, value) in set {
+        let inner = format!("{scope}.{key}");
+        match (all.get(key), value) {
+            (None, _) => return Err(format!("{inner} is not a setting")),
+            (Some(all), Value::Object(set))
+                if all.as_object().is_some_and(|all| !all.is_empty()) =>
+            {
+                known(set, all, &inner)?;
+            }
+            (Some(_), Value::Array(rules)) if key == "filters_in" => {
+                let rule = json!({"expression": "", "action": ""});
+                for (index, set) in rules.iter().filter_map(Value::as_object).enumerate() {
+                    known(set, &rule, &format!("{inner}[{index}]"))?;
+                }
+            }
+            _ => {}
+        }
     }
+    Ok(())
+}
+
+/// Refuse `filters_in` of the section `scope` that scalo can't compile.
+pub(super) fn compiled(filters: &[FilterRule], scope: &str) -> Result<()> {
+    let tiers = TransportFilterTierConfig::from_cascade()
+        .map_err(|e| Error::Config(format!("transport.filter_tiers: {e}")))?;
+    TransportFilterEngine::new(filters, &[], &tiers)
+        .map_err(|e| Error::Config(format!("{scope}.filters_in: {e}")))?;
+    Ok(())
+}
+
+/// Give each field of a scalo section's `schema` the listener's own default,
+/// and refuse a key it lacks, as the load does.
+pub(super) fn with_defaults(schema: &mut Schema, own: &impl Serialize) {
+    if let Some(Value::Object(fields)) = schema.get_mut("properties")
+        && let Ok(Value::Object(defaults)) = serde_json::to_value(own)
+    {
+        for (key, default) in defaults {
+            if let Some(Value::Object(field)) = fields.get_mut(&key) {
+                field.insert("default".into(), default);
+            }
+        }
+    }
+    schema.insert("additionalProperties".into(), false.into());
 }
 
 #[cfg(test)]
@@ -275,6 +275,7 @@ fn known(set: &Map<String, Value>, all: &Value, scope: &str) -> std::result::Res
 mod tests {
     use std::net::IpAddr;
 
+    use scalo::grippo::ip::IpSet;
     use serde_json::json;
 
     use super::*;
@@ -364,15 +365,15 @@ mod tests {
         for (listen, named) in [
             (
                 json!({"address": "host:7400"}),
-                "listen.address: 'host:7400'",
+                "address `host:7400` is not ip:port",
             ),
             (
                 json!({"ip_filter": {"mode": "allowlist"}}),
-                "listen.ip_filter: mode is 'allowlist' but cidrs is empty",
+                "ip_filter: an allowlist with no cidrs takes no sender",
             ),
             (
                 json!({"ip_filter": {"mode": "denylist", "cidrs": ["10.0.0/8"]}}),
-                "listen.ip_filter: cidrs [\"10.0.0/8\"]",
+                "ip_filter: `10.0.0/8`",
             ),
             (
                 json!({"max_in_flight_bytes": 32 * MIB + 1}),
@@ -381,6 +382,10 @@ mod tests {
             (
                 json!({"max_session_bytes": 32 * MIB + 1}),
                 "listen.max_session_bytes is 33554433, over the 33554432",
+            ),
+            (
+                json!({"filters_in": [{"expression": "not valid ((( CEL", "action": "drop"}]}),
+                "listen.filters_in",
             ),
             (
                 json!({"recv_timeout_ms": 0}),
@@ -393,11 +398,11 @@ mod tests {
             ),
             (
                 json!({"max_session_bytes": MIB - 1}),
-                "must fit in max_session_bytes (1048575)",
+                "max_session_bytes must be at least",
             ),
             (
                 json!({"max_session_bytes": 17 * MIB}),
-                "in max_in_flight_bytes (16777216)",
+                "max_in_flight_bytes at least max_session_bytes",
             ),
         ] {
             let mut config: Config = test_config();

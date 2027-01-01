@@ -9,9 +9,9 @@ The receiver serves Prometheus metrics on its metrics listener (`metrics.address
 | `receiver_requests_total` | Counter | `transport` | Requests received |
 | `receiver_requests_success_total` / `receiver_requests_error_total` | Counter | `transport` | Requests answered as taken, and as not |
 | `receiver_request_duration_seconds` | Histogram | `transport` | Time from receipt to the answer |
-| `receiver_bytes_received_total` | Counter | `transport` | Bytes ingested |
+| `receiver_bytes_received_total` | Counter | `transport` | Bytes received. OTLP on both ports counts each request body as sent, before it is decompressed |
 | `receiver_active_connections` | Gauge | `transport` | Open inbound connections |
-| `receiver_messages_waiting` | Gauge | `transport` | GELF and Fluent Forward messages read whole, and one-way UDP batches, that wait for memory ([hardening.md](hardening.md)) |
+| `receiver_messages_waiting` | Gauge | `transport` | GELF and Fluent Forward messages read whole, one-way UDP batches and Kafka blocks, that wait for memory ([hardening.md](hardening.md)) |
 | `receiver_connections_closed_total` | Counter | `transport`, `reason` | Connections closed for a limit: `over_limit`, `no_first_byte`, `frame_timeout`, `write_timeout`, `idle`, and on Windows event collection `not_signed_in` (too many connections with no host yet) and `host_connections` (a ninth for one host) |
 | `receiver_autoparse_hits_total` | Counter | `transport`, `format` | Records [autoparse](protocols.md#autoparse) sent as the fields of the format that took them |
 | `receiver_autoparse_misses_total` | Counter | `transport` | Records autoparse offered that no format took, sent as they came |
@@ -20,11 +20,12 @@ The receiver serves Prometheus metrics on its metrics listener (`metrics.address
 | `receiver_lossy_decodes_total` | Counter | `transport` | Syslog messages and Fluent Forward records kept with invalid UTF-8 replaced by U+FFFD |
 | `receiver_validation_failures_total` | Counter | `reason` | Records refused by validation: `invalid_json`, `missing_field`, `nesting_too_deep`, `not_an_object` |
 | `receiver_auth_failures_total` | Counter | `reason` | Refused credentials |
-| `receiver_request_timeouts_total`, `receiver_body_size_rejected_total` | Counter | `transport` | 408s and 413s, the second with gRPC messages over their size limit and Fluent Forward messages over a size, entry or memory limit |
+| `receiver_request_timeouts_total`, `receiver_body_size_rejected_total` | Counter | `transport` | 408s and 413s, the second with gRPC messages over their size limit and Fluent Forward messages over a size, entry or memory limit. An OTLP export counts on `transport_message_too_large_total` instead |
+| `transport_message_too_large_total` | Counter | `transport`, `reason` | OTLP exports over a limit: `body_bytes` for the size limit, `records` for 100,000 records, `entries` for the repeated entries in one export, `in_flight_bytes` for `server.max_request_memory` |
 | `backpressure_events_total` | Counter | | Requests and frames told to retry, and each try of a message that waits for room |
 | `receiver_rate_limited_total` | Counter | `transport` | 429s from `server.rate_limit` |
 | `receiver_ip_filter_rejected_total` | Counter | `transport` | Connections and datagrams the IP filter refused. One-way UDP's are on `transport_dropped_total{transport="udp",reason="ip_filter"}` |
-| `receiver_unsupported_encoding_total` | Counter | `transport` | 415s for a `Content-Encoding` or media type the receiver does not read, and gRPC calls in an encoding other than gzip |
+| `receiver_unsupported_encoding_total` | Counter | `transport` | 415s for a `Content-Encoding` or media type the receiver does not read, and gRPC calls in an encoding other than gzip, or zstd on OTLP |
 | `receiver_tls_handshake_failures_total` | Counter | | Handshakes that failed or timed out |
 | `receiver_header_replaced_total` | Counter | `path` | Records whose `_timestamp_received`, `_source` or `_org_id` a sender wrote and the receiver replaced: `swap` where only the time was swapped in place, `parse` where the record was read for every key first |
 | `receiver_records_dropped_total` | Counter | `transport`, `reason` | Records dropped with no way to tell the sender: `unavailable` (the pipeline couldn't take a UDP record, or a GELF or Fluent Forward message or a one-way UDP record had no room in memory), `filtered` (a one-way UDP record a filter dead-letters, with no dead-letter queue), `rejected` (it can never be taken, or read), `shutdown`, `oversize`, `kernel`, `incomplete` (part of a frame in hand when a syslog TCP, GELF or Fluent Forward connection ended), `queue_full` (a syslog UDP read that didn't fit in `syslog.udp_queue_size`) |
@@ -68,6 +69,46 @@ Enqueue and delivery are separate counts. librdkafka takes a record into its que
 | `receiver_destination_send_failures_total` | Counter | `reason` | Records a gRPC destination did not take: `unavailable` (down, refusing connections, busy or past its deadline) or `failed` (it answered with an error). Both are retried, and each class logs at most once per 10 s per destination |
 | `receiver_destination_build_failures_total` | Counter | | Destinations a config reload asked for with a sender that failed to build, logged at ERROR with the reason. Their records are answered unavailable until a reload builds the sender |
 | `receiver_retired_records_total` | Counter | `outcome` | Records held by a destination a config reload retired: `sent` to it, `dead_lettered`, `spooled` (left in its disk spool), or `dropped` (no DLQ backend could hold the entry, or shutdown came first) |
+
+## Relay sites
+
+What each remote site's blocks came to, and what the site says of itself ([relay.md](relay.md)). `site` is the id of the site's credential.
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `receiver_relay_records_stored_total` | Counter | `site` | Records delivered, dead letters not included |
+| `receiver_relay_records_dead_lettered_total` | Counter | `site`, `reason` | Records dead-lettered here, by central or a middle |
+| `receiver_relay_site_dead_letters_total` | Counter | `site` | The site's own dead letters, now in central's |
+| `receiver_relay_blocks_refused_total` | Counter | `site`, `reason` | Blocks refused whole, which the site keeps |
+| `receiver_relay_last_stored_timestamp_seconds` | Gauge | `site` | Unix time the last confirmed block arrived |
+| `receiver_relay_last_contact_timestamp_seconds` | Gauge | `site` | Unix time the site's token was last accepted, 0 until it is |
+| `receiver_relay_site_oldest_record_seconds` | Gauge | `site` | Age of the oldest record waiting at the site |
+| `receiver_relay_site_last_stored_timestamp_seconds` | Gauge | `site` | Unix time the site last had a block confirmed, by its own clock |
+| `receiver_relay_site_queue_bytes` | Gauge | `site` | Bytes waiting in the site's queue |
+| `receiver_relay_site_disk_free_bytes` | Gauge | `site` | Bytes the site's queue can still take, for its disk and `relay.max_disk_bytes` |
+| `receiver_relay_site_set_aside_records` | Gauge | `site` | Records central refused or the site could not read back, kept apart from its queue |
+
+Every relay credential in the config that no other `forwards` has a last contact from the start, or from the reload that adds it. One that is taken out reads NaN until central restarts. The last five gauges are the site's own words, so each appears once the site sends it.
+
+A record is dead-lettered for one of these reasons:
+
+- `invalid`: not a JSON object, nested too deep, or turned down by `validation`.
+- `repeated_key`: a reserved field, such as `_org_id`, is there twice.
+- `org_missing`, `source_missing`: no `_org_id` or `_source`, or one that isn't text.
+- `not_allowed`: the pair isn't in the site's `writes`.
+- `destination`: a destination turned it down for good.
+- `bad_site`: it names a site that isn't in its sender's `forwards`, or its site headers can't be read.
+- `loop`: more than 8 receivers have passed it on.
+- `loop_ended`: a dead letter that more than 8 have passed on. A middle drops it and logs an error.
+
+A block is refused for one of these:
+
+- `not_stored`, `no_topic`: central had no room or time to store it, or Kafka doesn't have a record's topic.
+- `no_count`, `bad_count`, `wrong_count`: `dfe-relay` is missing, isn't one whole number above zero, or doesn't match the records.
+- `too_many`, `record_too_large`: over 100,000 records, or a record over 900 KiB.
+- `cut_short`: an `/ingest` body with no last line feed.
+- `broken_body`: a body that can't be read, an OTLP block over the size limit, or an OTLP log record whose body isn't a string or bytes.
+- `not_logs`: OTLP traces. A site sends its records as logs.
 
 ## Windows event collection
 
@@ -134,7 +175,7 @@ groups:
         labels:
           severity: info
       - alert: OversizeBodyProbe
-        expr: sum by (transport) (rate(receiver_body_size_rejected_total[5m])) > 10
+        expr: sum by (transport) (rate({__name__=~"receiver_body_size_rejected_total|transport_message_too_large_total"}[5m])) > 10
         labels:
           severity: info
       - alert: IpFilterRejecting

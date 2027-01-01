@@ -20,6 +20,7 @@
 //! scalo's [`Tickets`]. The pipeline's own pressure brake and memory lease stay
 //! in front of them.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use scalo::transport::AcknowledgementsConfig;
@@ -117,7 +118,7 @@ impl Acks {
             max_hold: hold_budget(max_hold(), request_timeout),
             over: None,
         };
-        EffectiveGuarantee::of(Some(&ListenerAcks(config.enabled)), sink).publish_for(transport);
+        publish(transport, config, sink);
         acks
     }
 
@@ -170,6 +171,50 @@ impl Acks {
         let tickets = self.tickets.as_ref()?;
         let deadline = Instant::now() + hold_budget(self.max_hold, sender_deadline);
         Some(tickets.admit(bytes, deadline))
+    }
+}
+
+/// Publish the guarantee of `listener` in place of its last one.
+fn publish(listener: &'static str, config: AcknowledgementsConfig, sink: SinkConfirmation) {
+    let guarantee = EffectiveGuarantee::of(Some(&ListenerAcks(config.enabled)), sink);
+    EffectiveGuarantee::publish_by_source(listener, Some(guarantee), std::iter::empty());
+}
+
+/// What the weakest destination a record can reach confirms, and the listeners
+/// that report it.
+#[derive(Debug)]
+pub(crate) struct Reach {
+    sink: SinkConfirmation,
+    listeners: BTreeMap<&'static str, AcknowledgementsConfig>,
+}
+
+impl Reach {
+    pub(crate) fn new(sink: SinkConfirmation) -> Self {
+        Self {
+            sink,
+            listeners: BTreeMap::new(),
+        }
+    }
+
+    /// What the weakest destination confirms.
+    pub(crate) fn sink(&self) -> SinkConfirmation {
+        self.sink
+    }
+
+    /// Have `listener` report each later change.
+    pub(crate) fn add(&mut self, listener: &'static str, config: AcknowledgementsConfig) {
+        self.listeners.insert(listener, config);
+    }
+
+    /// The weakest destination now confirms `sink`.
+    pub(crate) fn set(&mut self, sink: SinkConfirmation) {
+        if self.sink == sink {
+            return;
+        }
+        self.sink = sink;
+        for (listener, config) in &self.listeners {
+            publish(listener, *config, sink);
+        }
     }
 }
 

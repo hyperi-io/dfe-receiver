@@ -128,10 +128,8 @@ server:
       # secret_source: "vault:secret/data/auth:bearer_tokens"
       refresh_interval_secs: 300
 
-# gRPC ingest. This listener serves `vector.Vector/PushEvents` only -- a Vector
-# `vector` sink, or scalo's VectorCompatClient. A scalo `GrpcTransport` client
-# (dfe-fetcher's `output.grpc`, dfe-receiver's own loader sink) speaks
-# `scalo.transport.v1.Transport/Push` and gets UNIMPLEMENTED here.
+# gRPC ingest: Vector's `vector` sink, and scalo's own protocol, which another
+# dfe-receiver's gRPC destination and dfe-fetcher's `output.grpc` send.
 grpc:
   enabled: false
   bind_address: "0.0.0.0:6000"
@@ -711,6 +709,17 @@ scaling:
   # Read, but nothing feeds this component, so it adds 0. Memory acts
   # through memory_gate_threshold above.
   weight_memory: 0.25
+
+# Topics on a Kafka cluster, each record one JSON object. Needs
+# routing.dlq.enabled, except with relay. docs/kafka-in.md has the rest.
+kafka_in:
+  enabled: false
+  kafka:                              # scalo's Kafka keys
+    brokers: ["localhost:9092"]
+    topics: []                        # each named in full
+    group: "dfe-receiver"
+    client_id: "dfe-receiver-kafka-in"
+    security_protocol: "plaintext"
 
 # --- Flow protocols (NetFlow v5/v9/IPFIX + sFlow v5) ---
 # Unified mode (default): one listener on each port accepts all flow protocols.
