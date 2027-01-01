@@ -7,17 +7,18 @@ The front door of a DFE deployment: takes events in the protocols agents already
 
 ## What it does
 
-- One service for HTTP(S) JSON, Vector's gRPC sink, OTLP, Beats, Splunk HEC, syslog, Fluent Forward, GELF, Prometheus Remote Write and webhooks, so an agent keeps the protocol it speaks. Every handler normalises to JSON and hands the record to Kafka or straight to dfe-loader over gRPC.
+- One service for HTTP(S) JSON, gRPC from Vector and scalo, Kafka topics, OTLP, Beats, Splunk HEC, syslog, Fluent Forward, GELF, Prometheus Remote Write and webhooks, so an agent keeps the protocol it speaks. Every handler normalises to JSON and hands the record to Kafka or straight to dfe-loader over gRPC.
 - Ordered routing rules that set each record's source and org from fields it has, such as `data_stream.dataset`, and pick its Kafka topic from the source.
 - A sender answered once every destination has confirmed its records, on by default for each listener that can hold its answer. `POST /ingest` answers 200 once the batch is confirmed, or taken where acknowledgements are off, 503 with `Retry-After` when it cannot take it, and 413 over the body limit, 10,485,760 bytes by default.
 - Each record's org held to what its sender may use. A credential or listener bound in `ingest_bindings` lands in its bound orgs alone, and an unbound sender in the deployment's default org.
+- At a remote site, a receiver that keeps each record on its own disk until the central one has stored it ([docs/relay.md](docs/relay.md)).
 - Header, bearer token and mTLS authentication.
 - Built on [scalo](https://github.com/hyperi-io/scalo-rs), so config, logs, metrics, health probes and memory backpressure work the way they do in every DFE Rust service.
 
 | Protocol | Port | Source |
 |---|---|---|
 | HTTP(S) JSON | 8080 | Vector, [NXLog](docs/nxlog.md), custom agents |
-| gRPC Vector sink | 6000 | Vector |
+| gRPC | 6000 | Vector, another dfe-receiver, dfe-fetcher and any [scalo](https://github.com/hyperi-io/scalo-rs) sender |
 | Webhook (`POST /webhook/{caller}`) | shares HTTP, or 8090 | Product alert rules and notification hooks (runZero, ...) |
 | OTLP gRPC | 4317 | OpenTelemetry collectors |
 | OTLP HTTP | 4318 | OpenTelemetry collectors |
@@ -27,13 +28,15 @@ The front door of a DFE deployment: takes events in the protocols agents already
 | Fluent Forward | 24224 | Fluentd, Fluent Bit, Zeek and Suricata logs through Fluent Bit |
 | GELF TCP | 12201 | Graylog GELF output, Fluent Bit, NXLog |
 | Prometheus Remote Write | 9091 | Prometheus, VictoriaMetrics |
+| One-way UDP | 7400 UDP | scalo's `transport-udp` sender, on a [network with no path back](docs/one-way-udp.md) |
+| Kafka | none | Topics on a [Kafka cluster](docs/kafka-in.md), read as a consumer group |
 | Flow (NetFlow + sFlow) | 2055 / 4739 / 6343 UDP | NetFlow v5/v9, IPFIX, sFlow v5 exporters (v7 not supported) |
 
-HTTP always runs, and the other listeners are opt-in. A listener that answers at enqueue (acknowledgements off, or syslog, GELF and flow) buffers in memory behind a circuit breaker, and disk spillover is opt-in.
+HTTP always runs, and the other listeners are opt-in. A listener that answers at enqueue (acknowledgements off, or syslog and GELF) buffers in memory behind a circuit breaker, as do one-way UDP and flow, which send no answer. Disk spillover is opt-in.
 
 ## Quick start
 
-The build needs `protoc`, a C toolchain, `pkg-config` and an installed librdkafka. The gRPC, OTLP and Prometheus Remote Write protocols compile the `.proto` files copied into `proto/`, `aws-lc-sys` compiles C, and `rdkafka-sys` links librdkafka through pkg-config. It rejects a librdkafka older than the version after the `+` in its `Cargo.lock` entry, and a Debian or Ubuntu package can be older than that, so there [build librdkafka from source](https://github.com/confluentinc/librdkafka#build-from-source) first.
+The build needs `protoc`, a C toolchain, `pkg-config` and an installed librdkafka. The gRPC and Prometheus Remote Write protocols compile the `.proto` files copied into `proto/`, `aws-lc-sys` compiles C, and `rdkafka-sys` links librdkafka through pkg-config. It rejects a librdkafka older than the version after the `+` in its `Cargo.lock` entry, and a Debian or Ubuntu package can be older than that, so there [build librdkafka from source](https://github.com/confluentinc/librdkafka#build-from-source) first.
 
 ```bash
 sudo apt-get install -y protobuf-compiler build-essential pkg-config   # Debian or Ubuntu
@@ -71,6 +74,7 @@ routing:
 - [docs/protocols.md](docs/protocols.md): what each protocol parses, raw capture, and flow.
 - [docs/hardening.md](docs/hardening.md): running it where it is reachable from outside.
 - [docs/sidecar-transports.md](docs/sidecar-transports.md) and [docs/webhook-setup.md](docs/webhook-setup.md): the transport options and the webhook callers.
+- [docs/relay.md](docs/relay.md): joining a remote site to a central receiver.
 - [docs/metrics.md](docs/metrics.md) and [docs/performance.md](docs/performance.md): what it reports and what it costs.
 
 The suite's published docs are at <https://dfe.docs.hyperi.io>, and this repository's pages at <https://dfe.docs.hyperi.io/dfe-receiver/>.
