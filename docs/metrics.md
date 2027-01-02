@@ -55,7 +55,8 @@ Enqueue and delivery are separate counts. librdkafka takes a record into its que
 | `receiver_kafka_send_errors_total` | Counter | | Messages librdkafka refused to queue |
 | `receiver_kafka_delivered_total` | Counter | | Messages a broker acknowledged |
 | `receiver_kafka_delivery_failures_total` | Counter | `reason` | Messages no broker confirmed, by librdkafka error code. A timed-out message may still have been written |
-| `receiver_kafka_resends_total` | Counter | | Messages answered at enqueue that librdkafka gave up on with a message timeout, a topic the cluster does not serve or an authorisation failure, queued again |
+| `receiver_kafka_resends_total` | Counter | | Messages answered at enqueue that librdkafka gave up on with a message timeout, a topic the cluster does not serve, an authorisation failure or a fatal error that ended the producer, queued again |
+| `transport_producer_rebuilds_total` | Counter | `transport` | Kafka producers rebuilt after a fatal error ended them (scalo's series, which the sink counts in) |
 | `records_dlq_total` | Counter | | Messages sent to the DLQ (scalo emits this one) |
 | `dlq_backend_start_failures_total` | Counter | `backend` | DLQ backends that failed to start (scalo emits this one). The receiver runs on with the others. It doesn't start when files are the only backend and the file can't be opened |
 | `receiver_records_rejected_total` | Counter | `outcome` | Records a destination can never take (over its size ceiling), on any sink: `dead_lettered`, `dropped` when no DLQ is configured or no DLQ backend can hold the entry (counted in `pipeline_dead_letters_dropped_total{reason}` as well), or `dlq_refused` when the DLQ did not confirm the write, so the record stays buffered or its sender is told to retry |
