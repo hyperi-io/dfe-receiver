@@ -91,8 +91,7 @@ pub async fn open(relay: &RelayConfig) -> Result<Outbound> {
     if let Some(http) = &relay.http {
         let sender = HttpTransport::builder(&http_config(http)?)
             .header_reader(read_token)
-            .start()
-            .await
+            .start_sender()
             .map_err(|e| Error::Config(format!("relay.http: {e}")))?;
         return Outbound::new(StoreForward::open(&config, Arc::new(sender)).await, &config);
     }

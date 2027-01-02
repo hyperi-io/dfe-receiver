@@ -14,14 +14,15 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::Request;
-use axum::middleware::{Next, from_fn};
+use axum::extract::{Request, State};
+use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::Response;
 use bytes::Bytes;
 use http::HeaderValue;
 use scalo::http_server::{Refusal, Service as _, ServiceLimits};
+use scalo::transport::InFlightBudget;
 use scalo::transport::grpc::{RecordHandler, RecordRequest, RecordService};
-use tonic::Status;
+use tonic::{Code, Status};
 use tracing::debug;
 
 use super::{OVERLOADED, TRANSPORT};
@@ -29,8 +30,8 @@ use crate::error::Error;
 use crate::metrics::{DropReason, Metrics};
 use crate::pipeline::{Acks, PipelineState};
 use crate::server::auth::principal_or_listener;
-use crate::server::budget::{FIXED, ROW, send_bytes};
-use crate::server::charged::{cap_here, hold_here, take_here};
+use crate::server::budget::{FIXED, send_bytes};
+use crate::server::charged::{ReserveLayer, cap_here, take_here};
 use crate::server::estimate;
 use crate::tenancy::Ingest;
 
@@ -41,13 +42,16 @@ struct Native {
     acks: Acks,
 }
 
-/// The routes of the protocol, for messages of at most `max_message_size`.
+/// The routes of the protocol, for messages of at most `max_message_size` that
+/// decode within `reserve`.
 pub(super) fn routes(
     pipeline: Arc<PipelineState>,
     metrics: Arc<Metrics>,
     acks: Acks,
     max_message_size: usize,
+    reserve: ReserveLayer,
 ) -> axum::Router {
+    let count = from_fn_with_state(Arc::clone(&metrics), count_refused);
     let handler = Native {
         pipeline,
         metrics,
@@ -57,8 +61,28 @@ pub(super) fn routes(
     let mut limits = ServiceLimits::default();
     limits.max_body_bytes = max_message_size;
     limits.body_timeout = None;
+    limits.budget = InFlightBudget::from_source(Arc::new(reserve));
     let routes = Arc::new(RecordService::native(handler).with_limits(limits)).routes();
-    routes.layer(from_fn(gzip_alone))
+    routes.layer(count).layer(from_fn(gzip_alone))
+}
+
+/// Count a message scalo refuses before [`Native::take`] runs, which is the
+/// only one answered with either code.
+async fn count_refused(
+    State(metrics): State<Arc<Metrics>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let response = next.run(request).await;
+    let code = Status::from_header_map(response.headers()).map(|status| status.code());
+    if code == Some(Code::Internal) {
+        metrics.inc_parse_failure(TRANSPORT);
+    }
+    if matches!(code, Some(Code::Internal | Code::OutOfRange)) {
+        metrics.inc_requests_total(TRANSPORT);
+        metrics.inc_requests_error(TRANSPORT);
+    }
+    response
 }
 
 /// Answer an encoding the memory charge can't unpack as Vector's service does.
@@ -78,15 +102,10 @@ async fn gzip_alone(request: Request, next: Next) -> Response {
 
 impl Native {
     async fn store(&self, request: RecordRequest) -> Result<(), Refusal> {
-        let (rows, bytes) = (request.records.len(), request.bytes);
-        let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-        let needed = (bytes.saturating_add(ROW.saturating_mul(rows)))
-            .max(send_bytes(bytes, rows))
-            .saturating_add(FIXED);
-        estimate::admit(needed, "gRPC batch", cap_here())
-            .and_then(hold_here)
-            .map_err(|e| self.refused(&e))?;
-        self.metrics.add_bytes_received(TRANSPORT, bytes as u64);
+        let bytes = usize::try_from(request.bytes).unwrap_or(usize::MAX);
+        let needed = send_bytes(bytes, request.records.len()).saturating_add(FIXED);
+        estimate::admit(needed, "gRPC batch", cap_here()).map_err(|e| self.refused(&e))?;
+        self.metrics.add_bytes_received(TRANSPORT, request.bytes);
 
         // As on `/ingest`, a bad record beside good ones is dead-lettered.
         let principal = principal_or_listener(request.extensions.get(), TRANSPORT);

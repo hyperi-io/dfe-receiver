@@ -32,7 +32,7 @@ jiff = ">=1.1.1, <2"
 picky-asn1 = "0.10.3"
 picky-asn1-der = "0.5.9"
 picky-krb = "=0.14.0"
-scalo = { version = ">=2.15.5, <3", default-features = false, features = ["memory"] }
+scalo = { version = ">=2.15.7, <3", default-features = false, features = ["memory"] }
 tokio-util = { version = "0.7.20", features = ["codec"] }
 
 [[bin]]

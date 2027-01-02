@@ -469,13 +469,19 @@ impl Wiring {
     }
 }
 
-/// What the weakest of `destinations` confirms. A record can reach any of
-/// them, so a listener confirms no more.
-fn confirms(destinations: &DestinationSet) -> SinkConfirmation {
-    destinations
-        .values()
-        .map(|destination| destination.wiring.confirms())
-        .fold(SinkConfirmation::Remote, acks::weakest)
+/// What the weakest destination `router` sends each source to confirms.
+fn confirms(router: &Router, destinations: &DestinationSet) -> acks::Reached {
+    let weakest = |names: &[Arc<str>]| {
+        names
+            .iter()
+            .filter_map(|name| destinations.get(name))
+            .map(|destination| destination.wiring.confirms())
+            .fold(SinkConfirmation::Remote, acks::weakest)
+    };
+    router
+        .reach()
+        .map(|(source, names)| (source.map(str::to_owned), weakest(names)))
+        .collect()
 }
 
 /// The first of `destinations` that doesn't confirm delivery.
@@ -516,8 +522,7 @@ impl Destination {
                 tls,
                 ..
             } => {
-                let primary =
-                    GrpcSink::new(endpoint, Some(*deadline_ms), tls.as_deref().cloned()).await?;
+                let primary = GrpcSink::new(endpoint, Some(*deadline_ms), tls.as_deref().cloned())?;
                 let spool = claim_spool(spools, grpc_spool(name))?;
                 DestinationSink::Grpc(
                     Delivery::build(primary, None, &spool, settings, rejects.clone()).await,
@@ -969,7 +974,7 @@ impl PipelineState {
 
         Ok(Self {
             shared_config,
-            reach: Mutex::new(acks::Reach::new(confirms(&destinations))),
+            reach: Mutex::new(acks::Reach::new(confirms(&router, &destinations))),
             routes: ArcSwap::from_pointee(Routes {
                 router: Arc::new(router),
                 validator: Arc::new(validator),
@@ -1027,22 +1032,20 @@ impl PipelineState {
         config: AcknowledgementsConfig,
         request_timeout: Option<Duration>,
     ) -> Acks {
-        // Held to the end, so a reload can't change it before it's published.
-        let mut reach = self.reach.lock();
-        reach.add(transport, config);
+        self.reach.lock().add(transport, config);
         Acks::new(
             transport,
             config,
             request_timeout,
             acks::max_held_bytes(self.memory_guard.limit_bytes()),
-            reach.sink(),
         )
     }
 
-    /// Have each listener report the guarantee the routes now give it.
+    /// Have each listener report the guarantees the routes now give it.
     fn publish_reach(&self) {
-        let sink = confirms(&self.routes().destinations);
-        self.reach.lock().set(sink);
+        let routes = self.routes();
+        let reached = confirms(&routes.router, &routes.destinations);
+        self.reach.lock().set(reached);
     }
 
     /// Admission check for a request: shed with 503 when this is false.
@@ -4322,30 +4325,41 @@ mod tests {
         }
     }
 
-    /// An archived source's records also reach the archiver, whose direct
-    /// listener answers on receipt, so every listener confirms only as far as
-    /// that leg does. The other legs confirming does not lift it.
+    /// A destination that answers on receipt sets what its own sources get, and
+    /// no other source's.
     #[tokio::test]
-    async fn an_archiver_leg_that_answers_on_receipt_sets_the_guarantee() {
+    async fn each_source_reports_its_own_guarantee() {
         let mut config = test_config();
         grpc_destinations(&mut config, &["loader_leg", "archiver"]);
-        let state = test_state_with(config.clone()).await;
-        assert_eq!(
-            state.reach.lock().sink(),
-            SinkConfirmation::Remote,
-            "every leg confirms"
-        );
-
-        if let Some(grpc) = config
-            .destinations
-            .named
-            .get_mut("archiver")
-            .and_then(|spec| spec.grpc.as_mut())
-        {
-            grpc.confirms_delivery = false;
+        let archiver = config.destinations.named.get_mut("archiver").unwrap();
+        archiver.grpc.as_mut().unwrap().confirms_delivery = false;
+        let to =
+            serde_json::json!({"archived": ["loader_leg", "archiver"], "loaded": "loader_leg"});
+        config.destinations.sources = serde_json::from_value(to).unwrap();
+        for (listener, default, guarantee, reason) in [
+            ("http", "loader_leg", "at_least_once", "confirmed"),
+            ("webhook", "archiver", "best_effort", "sink_cannot_confirm"),
+        ] {
+            config.destinations.default = default.into();
+            let state = test_state_with(config.clone()).await;
+            let gauges = acks::tests::GaugeKeys::of(|| {
+                let acks = AcknowledgementsConfig::default();
+                state.reach.lock().add(listener, acks);
+            });
+            let mut expected = [
+                (guarantee, reason, ""),
+                ("at_least_once", "confirmed", ",source=loaded"),
+                ("best_effort", "sink_cannot_confirm", ",source=archived"),
+            ]
+            .map(|(guarantee, reason, source)| {
+                format!(
+                    "pipeline_delivery_guarantee{{guarantee={guarantee},listener={listener},\
+                     reason={reason}{source}}}"
+                )
+            });
+            expected.sort();
+            assert_eq!(gauges, expected, "{default}");
         }
-        let state = test_state_with(config).await;
-        assert_eq!(state.reach.lock().sink(), SinkConfirmation::None);
     }
 
     /// Held, a record too large for the topic and for a Kafka-only DLQ is
@@ -5243,9 +5257,7 @@ mod tests {
         let totals = CounterTotals::default();
         let _recorder = metrics::set_default_local_recorder(&totals);
         // Port 1 on loopback refuses every connection.
-        let primary = GrpcSink::new("http://127.0.0.1:1", Some(1_000), None)
-            .await
-            .unwrap();
+        let primary = GrpcSink::new("http://127.0.0.1:1", Some(1_000), None).unwrap();
         let held = || vec![Bytes::from(r#"{"a":1}"#), Bytes::from(r#"{"a":2}"#)];
 
         let running = CancellationToken::new();

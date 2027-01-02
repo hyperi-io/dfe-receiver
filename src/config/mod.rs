@@ -1309,8 +1309,8 @@ pub struct ServerConfig {
 
     /// Most memory in bytes one request, or one Fluent Forward or GELF message,
     /// may take while it is decoded, converted and sent, estimated from its wire
-    /// form before it is decoded. A request past it gets a 400 or
-    /// `INVALID_ARGUMENT`. A Fluent Forward message with a `chunk` closes its
+    /// form before it is decoded. A request past it gets a 400, or
+    /// `INVALID_ARGUMENT` or `OUT_OF_RANGE` on gRPC. A Fluent Forward message with a `chunk` closes its
     /// connection, and any other message is dropped alone. Zero, the default, is
     /// three quarters of the memory guard's limit, which is also the most it can
     /// be.
@@ -3149,8 +3149,8 @@ pub struct GrpcDestination {
 
     /// Whether the listener answers a push only once its records are durable.
     /// Set false for one that answers on receipt, as the archiver's direct
-    /// listener does: every listener whose records can reach it then reports
-    /// `best_effort` in `pipeline_delivery_guarantee`. Delivery is unchanged.
+    /// listener does: each source sent to it then reports `best_effort` in
+    /// `pipeline_delivery_guarantee`. Delivery is unchanged.
     #[serde(default = "default_true")]
     pub confirms_delivery: bool,
 

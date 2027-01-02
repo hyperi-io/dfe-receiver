@@ -454,7 +454,8 @@ pub(crate) fn tonic_limits(
 ///
 /// tonic answers an oversized message `OUT_OF_RANGE`, and one that inflates
 /// past the limit `RESOURCE_EXHAUSTED`, before any handler runs, so this is
-/// the only place either is seen. The handlers answer neither code.
+/// the only place either is seen. A batch that decodes past its limits is
+/// `OUT_OF_RANGE` too.
 pub(crate) fn count_oversize(
     metrics: Arc<Metrics>,
     transport: &'static str,
@@ -612,7 +613,13 @@ async fn serve(
     let limit = config.grpc.max_message_size;
     let reserve = ReserveLayer::grpc(Arc::clone(&pipeline), metrics.clone(), TRANSPORT, limit);
     let relays = Gate::of(&pipeline);
-    let native = native::routes(Arc::clone(&pipeline), metrics.clone(), acks.clone(), limit);
+    let native = native::routes(
+        Arc::clone(&pipeline),
+        metrics.clone(),
+        acks.clone(),
+        limit,
+        reserve.clone(),
+    );
     let service = VectorService::new(pipeline, metrics.clone(), acks);
 
     let tls = load_server_tls(&config.grpc.tls, &config.server.connections, grpc_options()).await?;

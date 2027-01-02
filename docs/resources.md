@@ -69,7 +69,7 @@ A sender a long way off needs several connections.
 ## What a sender sees when memory runs out
 
 - No room yet: 503 with `Retry-After`, or `UNAVAILABLE` on gRPC. The sender keeps the batch and sends it again.
-- A batch past `server.max_request_memory`, or one an idle receiver couldn't hold: 400, or `INVALID_ARGUMENT`. Send smaller batches or raise the pod's memory limit. Under traffic the second can get a 503 first.
+- A batch past `server.max_request_memory`, or one an idle receiver couldn't hold: 400, or `INVALID_ARGUMENT` or `OUT_OF_RANGE` on gRPC. Send smaller batches or raise the pod's memory limit. Under traffic the second can get a 503 first.
 - A batch that doesn't fit with nothing else under way: 503 for the 2 seconds freed memory may take to go back. The receiver then takes the batch if that keeps the pod 32 MiB under its limit, which is room for the binary's own pages. Past that the answer is a 503 where an idle receiver could take it, and a 400 or `INVALID_ARGUMENT` where it couldn't.
 - Raw TCP has no such answer, so its messages wait, their connection closes, or they are dropped and counted on `receiver_records_dropped_total` ([hardening.md](hardening.md#request-memory)).
 

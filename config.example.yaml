@@ -601,8 +601,8 @@ destinations:
   # archiver:
   #   grpc:
   #     endpoint: "http://dfe-archiver:6000"
-  #     # Its direct listener answers on receipt, so a listener whose records
-  #     # can reach it reports best_effort in pipeline_delivery_guarantee.
+  #     # Its direct listener answers on receipt, so each source sent to it
+  #     # reports best_effort in pipeline_delivery_guarantee.
   #     confirms_delivery: false
   #     # scalo's client tls section, for an https:// endpoint only.
   #     # tls:

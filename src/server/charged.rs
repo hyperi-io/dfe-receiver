@@ -112,6 +112,12 @@ impl Here {
         }
     }
 
+    /// The bytes this request holds.
+    fn bytes(&self) -> usize {
+        let held = self.held.lock();
+        held.reservation.as_ref().map_or(0, Reservation::bytes)
+    }
+
     /// Raise what this request holds to `bytes`.
     fn raise(&self, bytes: usize, growth: Growth) -> Result<()> {
         let mut held = self.held.lock();
@@ -324,14 +330,22 @@ impl ByteSource for ReserveLayer {
     /// can move it on with the records.
     fn open(&self) -> Box<dyn ByteHold> {
         let here = HERE.try_with(Here::clone);
-        Box::new(here.unwrap_or_else(|_| Here::new(&self.0)))
+        Box::new(Hold {
+            here: here.unwrap_or_else(|_| Here::new(&self.0)),
+            bytes: 0,
+        })
     }
 }
 
-impl ByteHold for Here {
+/// What scalo asks for, out of a reservation the body may have grown already.
+struct Hold {
+    here: Here,
+    bytes: usize,
+}
+
+impl ByteHold for Hold {
     fn bytes(&self) -> usize {
-        let held = self.held.lock();
-        held.reservation.as_ref().map_or(0, Reservation::bytes)
+        self.bytes.min(self.here.bytes())
     }
 
     fn try_grow(&mut self, bytes: usize, kind: BytesKind) -> std::result::Result<(), NoRoom> {
@@ -339,25 +353,31 @@ impl ByteHold for Here {
             BytesKind::Arrived => Growth::Arrived,
             _ => Growth::Ahead,
         };
-        let held = self.bytes();
-        let braked = if held == 0 {
-            self.listener.pipeline.brake()
+        let needed = self.bytes().saturating_add(bytes);
+        let braked = if self.here.bytes() == 0 {
+            self.here.listener.pipeline.brake()
         } else {
             Ok(())
         };
         braked
-            .and_then(|()| self.raise(held.saturating_add(bytes), growth))
+            .and_then(|()| self.here.raise(needed, growth))
             .map_err(|e| {
-                if e.is_retryable() {
-                    NoRoom::now(NO_ROOM)
-                } else {
-                    NoRoom::never(e.public_message())
+                if !e.is_retryable() {
+                    return NoRoom::never(e.public_message());
                 }
-            })
+                // scalo decodes a gRPC message before any handler counts it.
+                if matches!(self.here.listener.reads, Reads::Message(_)) {
+                    let _ = self.here.refuse(&e);
+                }
+                NoRoom::now(NO_ROOM)
+            })?;
+        self.bytes = needed;
+        Ok(())
     }
 
     fn shrink_to(&mut self, bytes: usize) {
-        if let Some(reservation) = &mut self.held.lock().reservation {
+        self.bytes = self.bytes.min(bytes);
+        if let Some(reservation) = &mut self.here.held.lock().reservation {
             reservation.shrink(bytes);
         }
     }
@@ -1347,6 +1367,31 @@ mod tests {
                 assert_eq!(got.map(|e| e.code()), refused, "{path}");
             }
         }
+    }
+
+    /// scalo's hold counts the body it decodes once, and covers what it keeps.
+    #[tokio::test]
+    async fn a_message_scalo_decodes_is_charged_once() {
+        let pipeline = Arc::new(pipeline(4 * MB as u64, 0).await);
+        let reserved = || pipeline.memory_guard().reserved_bytes();
+        let metrics = Arc::new(Metrics::default());
+        let layer = ReserveLayer::grpc(Arc::clone(&pipeline), metrics, "grpc", 4 * MB);
+        let budget = InFlightBudget::from_source(Arc::new(layer.clone()));
+        let (held, taken) = layer.run(|| {
+            HERE.with(|here| here.charge(MB)).unwrap();
+            let mut held = budget.try_reserve(0).unwrap();
+            held.grow(MB, BytesKind::Arrived).unwrap();
+            assert_eq!(reserved(), (MB + WAITING) as u64, "as the body arrived");
+            held.grow(MB, BytesKind::ToAllocate).unwrap();
+            assert_eq!(reserved(), 2 * MB as u64, "while it decodes");
+            held.shrink_to(MB + KB);
+            assert_eq!(reserved(), (MB + KB) as u64, "what the records keep");
+            held
+        });
+        drop(held);
+        assert_eq!(reserved(), (MB + KB) as u64, "the records have it now");
+        drop(taken);
+        assert_eq!(reserved(), 0);
     }
 
     /// A message the codec can't take never reaches a handler, so it's counted

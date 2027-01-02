@@ -101,25 +101,21 @@ impl Acks {
     }
 
     /// The setting of listener `transport` (the metric label), whose own
-    /// request timeout, where it has one, bounds the hold. `sink` is what the
-    /// weakest destination its records can reach confirms.
+    /// request timeout, where it has one, bounds the hold.
     #[must_use]
     pub fn new(
         transport: &'static str,
         config: AcknowledgementsConfig,
         request_timeout: Option<Duration>,
         max_held_bytes: u64,
-        sink: SinkConfirmation,
     ) -> Self {
-        let acks = Self {
+        Self {
             tickets: config
                 .enabled
                 .then(|| Tickets::new(transport, max_held_bytes)),
             max_hold: hold_budget(max_hold(), request_timeout),
             over: None,
-        };
-        publish(transport, config, sink);
-        acks
+        }
     }
 
     /// The same setting and held-byte ceiling, holding an answer no longer
@@ -174,47 +170,50 @@ impl Acks {
     }
 }
 
-/// Publish the guarantee of `listener` in place of its last one.
-fn publish(listener: &'static str, config: AcknowledgementsConfig, sink: SinkConfirmation) {
-    let guarantee = EffectiveGuarantee::of(Some(&ListenerAcks(config.enabled)), sink);
-    EffectiveGuarantee::publish_by_source(listener, Some(guarantee), std::iter::empty());
+/// What the weakest destination of each source confirms, `None` being every
+/// source that names no destinations.
+pub(crate) type Reached = BTreeMap<Option<String>, SinkConfirmation>;
+
+/// Publish the guarantees of `listener` in place of its last ones.
+fn publish(listener: &'static str, config: AcknowledgementsConfig, reached: &Reached) {
+    let given = |sink| EffectiveGuarantee::of(Some(&ListenerAcks(config.enabled)), sink);
+    let sources = reached
+        .iter()
+        .filter_map(|(source, sink)| Some((source.as_deref()?, given(*sink))));
+    let default = reached.get(&None).map(|sink| given(*sink));
+    EffectiveGuarantee::publish_by_source(listener, default, sources);
 }
 
-/// What the weakest destination a record can reach confirms, and the listeners
-/// that report it.
+/// What the destinations confirm, and the listeners that report it.
 #[derive(Debug)]
 pub(crate) struct Reach {
-    sink: SinkConfirmation,
+    reached: Reached,
     listeners: BTreeMap<&'static str, AcknowledgementsConfig>,
 }
 
 impl Reach {
-    pub(crate) fn new(sink: SinkConfirmation) -> Self {
+    pub(crate) fn new(reached: Reached) -> Self {
         Self {
-            sink,
+            reached,
             listeners: BTreeMap::new(),
         }
     }
 
-    /// What the weakest destination confirms.
-    pub(crate) fn sink(&self) -> SinkConfirmation {
-        self.sink
-    }
-
-    /// Have `listener` report each later change.
+    /// Have `listener` report what it gives now and after each change.
     pub(crate) fn add(&mut self, listener: &'static str, config: AcknowledgementsConfig) {
+        publish(listener, config, &self.reached);
         self.listeners.insert(listener, config);
     }
 
-    /// The weakest destination now confirms `sink`.
-    pub(crate) fn set(&mut self, sink: SinkConfirmation) {
-        if self.sink == sink {
+    /// The destinations now confirm `reached`.
+    pub(crate) fn set(&mut self, reached: Reached) {
+        if self.reached == reached {
             return;
         }
-        self.sink = sink;
         for (listener, config) in &self.listeners {
-            publish(listener, *config, sink);
+            publish(listener, *config, &reached);
         }
+        self.reached = reached;
     }
 }
 
@@ -263,18 +262,12 @@ impl AckControl for ListenerAcks {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Listener `transport` holding its answers, every destination confirming.
     fn held_acks(transport: &'static str) -> Acks {
-        Acks::new(
-            transport,
-            AcknowledgementsConfig::default(),
-            None,
-            1_000,
-            SinkConfirmation::Remote,
-        )
+        Acks::new(transport, AcknowledgementsConfig::default(), None, 1_000)
     }
 
     /// How long `acks` holds an answer for a sender that sets no deadline.
@@ -310,7 +303,6 @@ mod tests {
                 AcknowledgementsConfig::default(),
                 Some(Duration::from_millis(timeout_ms)),
                 1_000,
-                SinkConfirmation::Remote,
             );
             let hold = held_for(&acks);
             assert!(hold > next_hop_deadline(), "{listener} holds {hold:?}");
@@ -342,7 +334,18 @@ mod tests {
 
     /// Records every gauge registered, as `name{label=value,...}`.
     #[derive(Default)]
-    struct GaugeKeys(std::sync::Mutex<Vec<String>>);
+    pub(crate) struct GaugeKeys(std::sync::Mutex<Vec<String>>);
+
+    impl GaugeKeys {
+        /// What `publish` registers, in order of name.
+        pub(crate) fn of(publish: impl FnOnce()) -> Vec<String> {
+            let recorder = Self::default();
+            metrics::with_local_recorder(&recorder, publish);
+            let mut gauges = recorder.0.into_inner().unwrap();
+            gauges.sort();
+            gauges
+        }
+    }
 
     impl metrics::Recorder for GaugeKeys {
         fn describe_counter(
@@ -402,20 +405,13 @@ mod tests {
     /// Each listener reports the guarantee it gives under its own label.
     #[test]
     fn each_listener_reports_its_own_guarantee() {
-        let recorder = GaugeKeys::default();
-        metrics::with_local_recorder(&recorder, || {
-            let _held = held_acks("http");
-            let _queued = Acks::new(
-                "webhook",
-                AcknowledgementsConfig::new(false),
-                None,
-                1_000,
-                SinkConfirmation::Remote,
-            );
+        let gauges = GaugeKeys::of(|| {
+            let mut reach = Reach::new(Reached::from([(None, SinkConfirmation::Remote)]));
+            reach.add("http", AcknowledgementsConfig::default());
+            reach.add("webhook", AcknowledgementsConfig::new(false));
             publish_unacknowledged_listener("syslog");
         });
 
-        let gauges = recorder.0.into_inner().unwrap();
         for expected in [
             "pipeline_delivery_guarantee{guarantee=at_least_once,listener=http,reason=confirmed}",
             "pipeline_delivery_guarantee{guarantee=best_effort,listener=webhook,reason=acks_disabled}",
@@ -426,29 +422,6 @@ mod tests {
                 "{expected} not in {gauges:?}"
             );
         }
-    }
-
-    /// A held listener whose records can reach a destination that answers on
-    /// receipt reports that weakest leg, not its own hold.
-    #[test]
-    fn a_held_listener_reports_its_weakest_leg() {
-        let recorder = GaugeKeys::default();
-        metrics::with_local_recorder(&recorder, || {
-            let _archived = Acks::new(
-                "http",
-                AcknowledgementsConfig::default(),
-                None,
-                1_000,
-                SinkConfirmation::None,
-            );
-        });
-
-        let gauges = recorder.0.into_inner().unwrap();
-        let expected = "pipeline_delivery_guarantee{guarantee=best_effort,listener=http,reason=sink_cannot_confirm}";
-        assert!(
-            gauges.iter().any(|g| g == expected),
-            "{expected} not in {gauges:?}"
-        );
     }
 
     #[test]
@@ -470,13 +443,7 @@ mod tests {
     #[test]
     fn only_an_enabled_listener_admits() {
         assert!(Acks::at_enqueue().admit(10, None).is_none());
-        let off = Acks::new(
-            "test",
-            AcknowledgementsConfig::new(false),
-            None,
-            1_000,
-            SinkConfirmation::Remote,
-        );
+        let off = Acks::new("test", AcknowledgementsConfig::new(false), None, 1_000);
         assert!(!off.holds());
         assert!(off.admit(10, None).is_none());
 
