@@ -237,6 +237,8 @@ With `acknowledgements.enabled: false` a listener answers once the record is que
 
 Records answered at enqueue have no resend behind them, so beside a held listener they get a separate producer on librdkafka's default timeout. The sink queues again every one librdkafka gives up on with a message timeout, a topic the cluster doesn't serve or an authorisation failure (`receiver_kafka_resends_total`), and later records wait in the buffer in front.
 
+A fatal error ends a producer for good, and the sink builds another after about 5 s, or up to 60 s when they keep ending (`transport_producer_rebuilds_total`). Records answered at enqueue go to the new producer, a held listener tells its sender to retry, and a record sent just before the error can arrive twice.
+
 After a size refusal each record of the batch is sent once more on its own. Any other broker refusal is final: the record goes to the DLQ, or is dropped and counted where there is none. While the DLQ rejects the write the record is kept, and later records wait once 1,000 records or 16 MiB are kept that way. The DLQ closes after the sinks flush at shutdown. What is still queued at exit is lost.
 
 ## The dead-letter queue

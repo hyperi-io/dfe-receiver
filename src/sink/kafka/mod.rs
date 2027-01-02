@@ -27,11 +27,12 @@
 //! Enqueue counters and the per-send duration histogram stay on the enqueue.
 
 pub(crate) mod brokers;
+mod producer;
 
 use crossbeam_utils::CachePadded;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -41,7 +42,7 @@ use rdkafka::ClientContext;
 use rdkafka::config::{ClientConfig, RDKafkaLogLevel};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::Message;
-use rdkafka::producer::{BaseRecord, DeliveryResult, Producer, ProducerContext, ThreadedProducer};
+use rdkafka::producer::{BaseRecord, DeliveryResult, Producer, ProducerContext};
 use rdkafka::util::Timeout;
 use rustc_hash::{FxHashMap, FxHashSet};
 use scalo::transport::kafka::{PRODUCER_HIGH_THROUGHPUT, producer_client_config};
@@ -50,6 +51,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, error, info, trace, warn};
 
 use self::brokers::BROKERS;
+use self::producer::{ProducerSlot, rebuild_ended};
 use crate::buffer::{Disposal, Keep, Rejects};
 use crate::config::KafkaConfig;
 use crate::error::{Error, Result};
@@ -337,9 +339,25 @@ struct DeliveryObserver {
     /// Set on the producer that sends one record to a request, where a size
     /// refusal names its record.
     alone: bool,
+
+    /// Where the producer it reports for is, until the next one replaces it.
+    slot: Weak<ProducerSlot>,
+
+    /// Which of the slot's producers that is, counted from 0.
+    build: u64,
 }
 
 impl DeliveryObserver {
+    /// Whether a fatal error ended the producer it reports for.
+    fn has_ended(&self) -> bool {
+        let Some(slot) = self.slot.upgrade() else {
+            return false;
+        };
+        let has_ended = slot.has_ended(self.build);
+        slot.release();
+        has_ended
+    }
+
     /// A broker took the record.
     fn delivered(&self, topic: &str) {
         metrics::counter!("receiver_kafka_delivered_total").increment(1);
@@ -400,6 +418,8 @@ impl ClientContext for DeliveryObserver {
 
     fn error(&self, error: KafkaError, reason: &str) {
         BROKERS.error(&error, reason);
+        // A fatal error comes with the broker's own code.
+        self.has_ended();
     }
 }
 
@@ -449,10 +469,11 @@ impl DeliveryObserver {
     /// queued again or dead-lettered.
     ///
     /// It is queued again after a message timeout, a topic the cluster does
-    /// not serve yet, which a new or unpropagated topic reads as, or an
-    /// authorization failure, which an ACL change clears. librdkafka retries
-    /// every other retriable failure itself until the timeout, so any other
-    /// code is a refusal no resend clears, and the record goes to the DLQ.
+    /// not serve yet, which a new or unpropagated topic reads as, an
+    /// authorization failure, which an ACL change clears, or a fatal error that
+    /// ended the producer. librdkafka retries every other retriable failure
+    /// itself until the timeout, so any other code is a refusal no resend
+    /// clears, and the record goes to the DLQ.
     fn give_up(&self, msg: &rdkafka::message::BorrowedMessage<'_>, err: &KafkaError) {
         if !self.state.resends.load(Ordering::Relaxed) {
             return;
@@ -461,7 +482,8 @@ impl DeliveryObserver {
         let payload = Bytes::copy_from_slice(msg.payload().unwrap_or_default());
         let resend = err.rdkafka_error_code() == Some(RDKafkaErrorCode::MessageTimedOut)
             || topic_missing(err)
-            || authorization_failed(err);
+            || authorization_failed(err)
+            || (!refused_for_good(err) && !size_refused(err) && self.has_ended());
         if resend {
             metrics::counter!("receiver_kafka_resends_total").increment(1);
             self.state.given_up.push(Waiter {
@@ -623,7 +645,7 @@ const RESEND_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Hand one record to librdkafka's queue, with the piece its report settles.
 fn enqueue(
-    producer: &ThreadedProducer<DeliveryObserver>,
+    producer: &ProducerSlot,
     delivery: &DeliveryState,
     topic: &str,
     payload: &Bytes,
@@ -638,7 +660,14 @@ fn enqueue(
         BaseRecord::with_opaque_to(topic, settlement).payload(payload.as_ref());
     // Counted before the enqueue, since the report can land before `send` returns.
     delivery.awaiting_report.fetch_add(1, Ordering::Relaxed);
-    match producer.send(record) {
+    let sent = match producer.current.read().as_ref() {
+        Some(current) => current.send(record),
+        None => Err((
+            KafkaError::MessageProduction(RDKafkaErrorCode::State),
+            record,
+        )),
+    };
+    match sent {
         Ok(()) => {
             let elapsed = start.elapsed();
             metrics::histogram!("receiver_kafka_send_duration_seconds")
@@ -684,10 +713,7 @@ fn enqueue(
 
 /// Queue again, oldest first, every record answered at enqueue that
 /// librdkafka gave up on, until the sink is dropped.
-async fn resend_given_up(
-    producer: ThreadedProducer<DeliveryObserver>,
-    delivery: Arc<DeliveryState>,
-) {
+async fn resend_given_up(producer: Arc<ProducerSlot>, delivery: Arc<DeliveryState>) {
     loop {
         delivery.given_up.wake.notified().await;
         while let Some(taken) = send_oldest_given_up(&producer, &delivery) {
@@ -700,10 +726,10 @@ async fn resend_given_up(
 
 /// Queue the oldest record in `given_up`: `None` when there is none, `false`
 /// when librdkafka takes none now.
-fn send_oldest_given_up(
-    producer: &ThreadedProducer<DeliveryObserver>,
-    delivery: &DeliveryState,
-) -> Option<bool> {
+fn send_oldest_given_up(producer: &ProducerSlot, delivery: &DeliveryState) -> Option<bool> {
+    if producer.is_ended() {
+        return (!delivery.given_up.is_empty()).then_some(false);
+    }
     delivery.given_up.move_oldest(|record| {
         let answered = Box::new(Settling::Answered);
         match enqueue(producer, delivery, &record.topic, &record.payload, answered) {
@@ -726,31 +752,19 @@ const BATCH_MESSAGES_KEY: &str = "batch.num.messages";
 
 /// Produce, one to a request and oldest first, every record in `oversize`,
 /// until the sink is dropped. The producer is built on the first refusal.
-async fn produce_alone(mut config: ClientConfig, delivery: Arc<DeliveryState>) {
-    config.set(BATCH_MESSAGES_KEY, "1");
-    let mut producer: Option<ThreadedProducer<DeliveryObserver>> = None;
+async fn produce_alone(producer: Arc<ProducerSlot>, delivery: Arc<DeliveryState>) {
     loop {
         delivery.oversize.wake.notified().await;
         while !delivery.oversize.is_empty() {
-            if producer.is_none() {
-                let observer = DeliveryObserver {
-                    state: Arc::clone(&delivery),
-                    alone: true,
-                };
-                match config.create_with_context(observer) {
-                    Ok(built) => producer = Some(built),
-                    Err(e) => {
-                        delivery.failures.trip();
-                        if scalo::logger::log_sampled(&NO_ALONE_PRODUCER, 100) {
-                            error!(error = %e, "No Kafka producer for size-refused records");
-                        }
-                    }
+            if !producer.is_built()
+                && let Err(e) = producer.build()
+            {
+                delivery.failures.trip();
+                if scalo::logger::log_sampled(&NO_ALONE_PRODUCER, 100) {
+                    error!(error = %e, "No Kafka producer for size-refused records");
                 }
             }
-            if !producer
-                .as_ref()
-                .is_some_and(|producer| send_oldest_alone(producer, &delivery))
-            {
+            if !producer.is_built() || !send_oldest_alone(&producer, &delivery) {
                 tokio::time::sleep(RESEND_BACKOFF).await;
             }
         }
@@ -759,10 +773,10 @@ async fn produce_alone(mut config: ClientConfig, delivery: Arc<DeliveryState>) {
 
 /// Queue the oldest record in `oversize`, or `false` when librdkafka takes
 /// none now.
-fn send_oldest_alone(
-    producer: &ThreadedProducer<DeliveryObserver>,
-    delivery: &DeliveryState,
-) -> bool {
+fn send_oldest_alone(producer: &ProducerSlot, delivery: &DeliveryState) -> bool {
+    if producer.is_ended() {
+        return false;
+    }
     let left = delivery.oversize.move_oldest(|record| {
         let Waiter {
             topic,
@@ -822,7 +836,7 @@ fn queuing_again() -> Error {
 
 /// Kafka sink backed by a `ThreadedProducer` and its delivery reports.
 pub struct KafkaSink {
-    producer: ThreadedProducer<DeliveryObserver>,
+    producer: Arc<ProducerSlot>,
     delivery: Arc<DeliveryState>,
 
     /// Queues again the records answered at enqueue that librdkafka gave up
@@ -834,6 +848,9 @@ pub struct KafkaSink {
 
     /// Produces one to a request the records of a size-refused batch.
     _alone: Option<AbortOnDropHandle<()>>,
+
+    /// Rebuild this producer and the one-record one after a fatal error.
+    _rebuilders: Option<[AbortOnDropHandle<()>; 2]>,
 
     /// The `message.timeout.ms` this producer runs with for held answers,
     /// `None` for librdkafka's own.
@@ -857,10 +874,6 @@ impl KafkaSink {
     pub fn new(config: &KafkaConfig, held_message_timeout: Option<Duration>) -> Result<Self> {
         let scalo_config = config.to_scalo_kafka_config_for_producer()?;
         let delivery = Arc::new(DeliveryState::new());
-        let observer = DeliveryObserver {
-            state: Arc::clone(&delivery),
-            alone: false,
-        };
 
         if let Some(held) = held_message_timeout
             && let Some((key, set)) = outlives_the_hold(&scalo_config.librdkafka_overrides, held)
@@ -876,8 +889,11 @@ impl KafkaSink {
         }
 
         let client = producer_config(&scalo_config, held_message_timeout)?;
-        let producer: ThreadedProducer<DeliveryObserver> = client
-            .create_with_context(observer)
+        let mut one_record = client.clone();
+        one_record.set(BATCH_MESSAGES_KEY, "1");
+        let producer = Arc::new(ProducerSlot::new(client, Arc::clone(&delivery), false));
+        producer
+            .build()
             .map_err(|e| Error::Transport(format!("failed to create Kafka producer: {e}")))?;
 
         info!(
@@ -887,17 +903,22 @@ impl KafkaSink {
             "Kafka producer initialised"
         );
 
-        let (resender, dead_letterer, alone) = tokio::runtime::Handle::try_current()
+        let (resender, dead_letterer, alone, rebuilders) = tokio::runtime::Handle::try_current()
             .ok()
             .map(|runtime| {
                 delivery.resends.store(true, Ordering::Relaxed);
-                let resender = resend_given_up(producer.clone(), Arc::clone(&delivery));
+                let resender = resend_given_up(Arc::clone(&producer), Arc::clone(&delivery));
                 let dead_letterer = dead_letter_condemned(Arc::clone(&delivery));
-                let alone = produce_alone(client, Arc::clone(&delivery));
+                let one_record =
+                    Arc::new(ProducerSlot::new(one_record, Arc::clone(&delivery), true));
+                let alone = produce_alone(Arc::clone(&one_record), Arc::clone(&delivery));
+                let rebuilders = [Arc::clone(&producer), one_record]
+                    .map(|slot| AbortOnDropHandle::new(runtime.spawn(rebuild_ended(slot))));
                 (
                     Some(AbortOnDropHandle::new(runtime.spawn(resender))),
                     Some(AbortOnDropHandle::new(runtime.spawn(dead_letterer))),
                     Some(AbortOnDropHandle::new(runtime.spawn(alone))),
+                    Some(rebuilders),
                 )
             })
             .unwrap_or_default();
@@ -908,6 +929,7 @@ impl KafkaSink {
             _resender: resender,
             _dead_letterer: dead_letterer,
             _alone: alone,
+            _rebuilders: rebuilders,
             #[cfg(test)]
             held_message_timeout,
         })
@@ -1004,11 +1026,11 @@ impl KafkaSink {
     pub(crate) async fn flush_within(&self, timeout: Duration) -> Result<()> {
         // A clone shares the producer; only the last one dropped stops the
         // polling thread, so the sink keeps its producer while this runs.
-        let producer = self.producer.clone();
+        let producer = self.producer.current.read().clone();
         let deadline = tokio::time::Instant::now() + timeout;
         tokio::task::spawn_blocking(move || {
             // An Err only says the timeout expired, so the count says how many records it stranded.
-            let _ = producer.flush(Timeout::After(timeout));
+            let _ = producer.map(|producer| producer.flush(Timeout::After(timeout)));
         })
         .await
         .map_err(|e| Error::Transport(format!("kafka flush task failed: {e}")))?;
@@ -1094,9 +1116,12 @@ impl Sink for KafkaSink {
     /// a failure of either until its next success.
     ///
     /// Two latches rather than one: an accepted enqueue says nothing about the
-    /// broker, so it must not clear a delivery failure.
+    /// broker, so it must not clear a delivery failure. Down too from a fatal
+    /// error until the producer is rebuilt.
     fn is_healthy(&self) -> bool {
-        !self.delivery.refusing.is_tripped() && !self.delivery.failures.is_tripped()
+        !self.producer.is_ended()
+            && !self.delivery.refusing.is_tripped()
+            && !self.delivery.failures.is_tripped()
     }
 }
 
@@ -1225,8 +1250,9 @@ mod tests {
         let mut unbuildable = ClientConfig::new();
         unbuildable.set("security.protocol", "no-such-protocol");
 
+        let slot = ProducerSlot::new(unbuildable, Arc::clone(&delivery), true);
         let task = AbortOnDropHandle::new(tokio::spawn(produce_alone(
-            unbuildable,
+            Arc::new(slot),
             Arc::clone(&delivery),
         )));
 
@@ -1577,6 +1603,8 @@ mod tests {
         let observer = DeliveryObserver {
             state: Arc::clone(&state),
             alone: false,
+            slot: Weak::new(),
+            build: 0,
         };
 
         observer.failed("events", &timed_out());
@@ -1601,6 +1629,8 @@ mod tests {
         let observer = DeliveryObserver {
             state: Arc::clone(&state),
             alone: false,
+            slot: Weak::new(),
+            build: 0,
         };
         let unserved = KafkaError::MessageProduction(RDKafkaErrorCode::UnknownTopicOrPartition);
 
