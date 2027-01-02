@@ -173,18 +173,18 @@ fn delivering_config(endpoint: &str) -> Config {
     config
 }
 
-/// Build the pipeline for `config` under memory pressure. Its guard counts
-/// only its own reservations, so [`lift`] ends the pressure.
-async fn pressured(config: &Config) -> Arc<PipelineState> {
+/// Build the pipeline for `config` with a guard of `limit_bytes` that counts only
+/// its own reservations.
+async fn guarded(config: &Config, limit_bytes: u64, pressure_threshold: f64) -> Arc<PipelineState> {
     let guard = MemoryGuard::with_usage_source(
         MemoryGuardConfig {
-            limit_bytes: GUARD_LIMIT,
-            pressure_threshold: 0.8,
+            limit_bytes,
+            pressure_threshold,
             ..Default::default()
         },
         UsageSource::Reservations,
     );
-    let pipeline = Arc::new(
+    Arc::new(
         PipelineState::with_governor(
             SharedConfig::new(config.clone()),
             CancellationToken::new(),
@@ -193,7 +193,12 @@ async fn pressured(config: &Config) -> Arc<PipelineState> {
         )
         .await
         .expect("pipeline init"),
-    );
+    )
+}
+
+/// Build the pipeline for `config` under memory pressure, which [`lift`] ends.
+async fn pressured(config: &Config) -> Arc<PipelineState> {
+    let pipeline = guarded(config, GUARD_LIMIT, 0.8).await;
     pipeline.memory_guard().add_bytes(GUARD_LIMIT);
     assert!(pipeline.should_apply_backpressure());
     pipeline
@@ -660,6 +665,104 @@ async fn grpc_push_under_memory_pressure_is_sent_again() {
 
     taken.expect("the pressure has lifted");
     assert!(delivered(&destination, "after the pressure").await);
+}
+
+/// A batch over scalo's protocol that isn't taken is one refused request, and its
+/// code says whether to send it again.
+#[tokio::test]
+async fn a_native_batch_is_counted_once_however_it_is_refused() {
+    use tonic::Code;
+
+    const KIB: usize = 1024;
+    const MIB: u64 = 1024 * 1024;
+    let (endpoint, _destination) = crate::common::grpc_destination().await;
+    let mut config = delivering_config(&endpoint);
+    config.server.max_request_memory = 4 * KIB * KIB;
+
+    for (size, reserved, code) in [
+        (512 * KIB, 0, Code::Ok),
+        // It decodes within the cap, and sending it takes more.
+        (1024 * KIB, 0, Code::InvalidArgument),
+        (1536 * KIB, 0, Code::OutOfRange),
+        // Its body fits beside the rest, and decoding it doesn't.
+        (1024 * KIB, 14 * MIB, Code::Unavailable),
+    ] {
+        let pipeline = guarded(&config, 16 * MIB, 0.99).await;
+        pipeline.memory_guard().add_bytes(reserved);
+        let (addr, shutdown, metrics) = grpc_listener(config.clone(), Arc::clone(&pipeline)).await;
+        let record = format!(r#"{{"message":"{}"}}"#, "x".repeat(size));
+        let answer = crate::common::push_native(addr, &[&record], None).await;
+        shutdown.cancel();
+
+        let got = answer.map_or_else(|status| status.code(), |_| Code::Ok);
+        let counted = (metrics.get_requests_total(), metrics.get_requests_error());
+        let refused = u64::from(code != Code::Ok);
+        assert_eq!((got, counted), (code, (1, refused)), "{size} bytes");
+        assert_eq!(pipeline.memory_guard().reserved_bytes(), reserved, "{size}");
+    }
+}
+
+/// A batch over scalo's protocol that isn't protobuf is one refused request and a
+/// parse failure.
+#[tokio::test]
+async fn a_native_batch_that_is_not_protobuf_counts_as_a_parse_failure() {
+    let totals = crate::record_counts::CounterTotals::default();
+    let _recorder = metrics::set_default_local_recorder(&totals);
+    let config = requiring_config();
+    let pipeline = pipeline_for(&config).await;
+    let (addr, shutdown, metrics) = grpc_listener(config, pipeline).await;
+
+    let client = reqwest::Client::builder().http2_prior_knowledge().build();
+    let answer = client
+        .unwrap()
+        .post(format!(
+            "http://{addr}/scalo.transport.v1.Transport/RouteBatch"
+        ))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        // A field that says it's longer than the message.
+        .body(vec![0, 0, 0, 0, 2, 0x0a, 5])
+        .send()
+        .await
+        .unwrap();
+    shutdown.cancel();
+
+    assert_eq!(answer.headers()["grpc-status"], "13");
+    let counted = (metrics.get_requests_total(), metrics.get_requests_error());
+    assert_eq!(counted, (1, 1));
+    assert_eq!(totals.total("receiver_parse_failures_total"), 1);
+}
+
+/// A batch holds what sending it takes until it's answered, and nothing after.
+#[tokio::test]
+async fn a_native_batch_is_reserved_in_full_while_it_is_sent() {
+    // It takes a connection and never answers.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = delivering_config(&format!("http://{}", silent.local_addr().unwrap()));
+    let pipeline = guarded(&config, 64 * 1024 * 1024, 0.99).await;
+    let (addr, shutdown, _) = grpc_listener(config, Arc::clone(&pipeline)).await;
+    let record = format!(r#"{{"message":"{}"}}"#, "x".repeat(1024 * 1024));
+    // Two copies of its records, three of the encoded batch and its row.
+    let in_full = 5 * record.len() as u64 + 768;
+    let reserves = async |bytes: u64| {
+        let reserved = || pipeline.memory_guard().reserved_bytes();
+        let reached = tokio::time::timeout(Duration::from_secs(10), async {
+            while reserved() != bytes {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let reached = reached.await;
+        assert!(reached.is_ok(), "{} reserved, not {bytes}", reserved());
+    };
+
+    let push =
+        tokio::spawn(async move { crate::common::push_native(addr, &[&record], None).await });
+    reserves(in_full).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    reserves(in_full).await;
+    push.abort();
+    reserves(0).await;
+    shutdown.cancel();
 }
 
 /// The gRPC push listener answers INVALID_ARGUMENT, which the peer drops, for

@@ -742,6 +742,15 @@ impl Router {
         self.listener_topics.values()
     }
 
+    /// The destinations of each source that names its own, and of every other
+    /// source as `None`.
+    pub(crate) fn reach(&self) -> impl Iterator<Item = (Option<&str>, &[Arc<str>])> {
+        let sources = self.source_destinations.iter();
+        sources
+            .map(|(source, to)| (Some(source.as_ref()), &*to.names))
+            .chain([(None, &*self.default_destination.names)])
+    }
+
     /// Where a record routed as `source` goes, and its topic when a destination
     /// is on the bus. A record with no source (enrichment off) takes the defaults.
     fn destination(&self, source: Option<&str>) -> RouteResult {

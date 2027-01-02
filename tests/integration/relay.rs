@@ -1587,7 +1587,9 @@ async fn a_relay_added_by_a_reload_waits_for_a_destination_that_now_confirms() {
     started.ingest_bindings.credentials.clear();
     let (receiver, addr) = start_process(&started, None).await;
     let gives = async |guarantee: &str, reason: &str| {
-        let labels = format!("guarantee=\"{guarantee}\",reason=\"{reason}\",listener=\"http\"");
+        let labels = format!(
+            "guarantee=\"{guarantee}\",reason=\"{reason}\",listener=\"http\",source=\"web\""
+        );
         let series = format!("pipeline_delivery_guarantee{{{labels}}}");
         receiver.metric(&series).await.unwrap_or_default()
     };

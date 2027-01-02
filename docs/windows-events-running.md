@@ -120,6 +120,7 @@ The short names are the `reason` in the log line and in `receiver_wec_sign_in_re
 |---|---|---|
 | Nothing from a computer | the policy hasn't reached it | `gpresult /r /scope computer` |
 | Event 105 on the computer | it can't reach the name, doesn't trust the certificate or has a WinHTTP proxy in the way | open `https://wec.corp.acme.example:5986/wsman` in its browser and look for a certificate warning, then run `netsh winhttp show proxy` |
+| Event 105 with code 1311 or 2150859193 on a domain controller as it starts | it can't sign itself in yet | nothing, it connects by itself afterwards |
 | Event 101 on the computer | it can't read one of the logs | restart it, if that log is Security |
 | `no_ticket` | the account is disabled, or the name is missing, on two accounts or a CNAME | the account script with `-Check` |
 | `key` | the password changed on one side | compare check values. If they match, follow the line about `salt` |

@@ -23,7 +23,7 @@ doctest = false
 
 [dependencies]
 # The floor moves with `release.helm.library` in .hyperi-ci.yaml.
-scalo = { version = ">=2.15.5, <3", features = [
+scalo = { version = ">=2.15.7, <3", features = [
     "config",
     "config-reload",
     "config-schema",
@@ -208,7 +208,7 @@ http-body-util = "0.1.3"
 allocation-counter = "0.8.1"
 
 # Test support: contract e2e helpers, the Vector-compat gRPC client and the shared Kafka broker.
-scalo = { version = ">=2.15.5, <3", features = [
+scalo = { version = ">=2.15.7, <3", features = [
     "deployment-test-support",
     "transport-grpc-vector-compat",
     "transport-kafka-test-support",

@@ -107,15 +107,16 @@ impl GrpcSink {
     /// takes scalo's defaults without one. A section beside an `http://`
     /// endpoint fails here.
     ///
-    /// Uses lazy connection -- does not fail until the first RPC.
-    pub async fn new(
+    /// Uses lazy connection -- does not fail until the first RPC. Fails when
+    /// called outside a Tokio runtime.
+    pub fn new(
         endpoint: &str,
         send_timeout_ms: Option<u64>,
         tls: Option<ClientTlsConfig>,
     ) -> Result<Self> {
         let config = client_config(endpoint, send_timeout_ms, tls);
-        let transport = GrpcTransport::new(&config)
-            .await
+        let transport = GrpcTransport::builder(&config)
+            .start_sender()
             .map_err(|e| Error::Transport(format!("gRPC sink init failed: {e}")))?;
 
         info!(
@@ -295,9 +296,7 @@ mod tests {
     #[tokio::test]
     async fn test_grpc_sink_lazy_connect() {
         // Lazy connection -- init succeeds even with no server at the endpoint
-        let sink = GrpcSink::new("http://localhost:19999", None, None)
-            .await
-            .unwrap();
+        let sink = GrpcSink::new("http://localhost:19999", None, None).unwrap();
         assert!(sink.is_healthy());
     }
 
@@ -314,9 +313,7 @@ mod tests {
             (|| SendResult::Backpressured, false),
         ];
         for (failure, holds_traffic) in failures {
-            let sink = GrpcSink::new("http://localhost:19999", None, None)
-                .await
-                .unwrap();
+            let sink = GrpcSink::new("http://localhost:19999", None, None).unwrap();
             for retry in 0..3 {
                 sink.note(&failure(), 1);
                 assert_eq!(sink.admits(), !holds_traffic, "retry {retry}");
@@ -356,7 +353,6 @@ mod tests {
         assert_eq!(config.tls.as_ref(), Some(&tls));
 
         GrpcSink::new("https://localhost:19997", None, Some(tls))
-            .await
             .expect("an https:// sink with a tls section builds");
     }
 
@@ -394,9 +390,7 @@ mod tests {
     #[tokio::test]
     async fn a_record_over_the_message_size_limit_is_rejected() {
         let limit = GrpcConfig::client("http://127.0.0.1:1").max_message_size;
-        let sink = GrpcSink::new("http://127.0.0.1:1", None, None)
-            .await
-            .unwrap();
+        let sink = GrpcSink::new("http://127.0.0.1:1", None, None).unwrap();
 
         let result = sink.send("t", Bytes::from(vec![b'x'; limit + 1])).await;
 
@@ -415,9 +409,7 @@ mod tests {
         let split = [small.clone(), small.clone(), oversized, small];
 
         let destination = test_destination::TestDestination::start();
-        let sink = GrpcSink::new(destination.endpoint(), None, None)
-            .await
-            .unwrap();
+        let sink = GrpcSink::new(destination.endpoint(), None, None).unwrap();
         let answers = sink.send_each("t", &whole).await;
         assert!(
             matches!(answers[..], [Ok(()), Ok(()), Ok(())]),
@@ -446,9 +438,7 @@ mod tests {
     #[tokio::test]
     async fn a_record_the_batch_cannot_frame_is_refused_up_front() {
         let limit = GrpcConfig::client("http://127.0.0.1:1").max_message_size;
-        let sink = GrpcSink::new("http://127.0.0.1:1", None, None)
-            .await
-            .unwrap();
+        let sink = GrpcSink::new("http://127.0.0.1:1", None, None).unwrap();
 
         assert!(sink.refuses(&Bytes::from(vec![b'x'; limit])).is_some());
         assert!(sink.refuses(&Bytes::from_static(b"{}")).is_none());
@@ -466,9 +456,7 @@ mod tests {
                 .unwrap()
                 .block_on(async {
                     // Port 1 on loopback refuses every connection.
-                    let sink = GrpcSink::new("http://127.0.0.1:1", None, None)
-                        .await
-                        .unwrap();
+                    let sink = GrpcSink::new("http://127.0.0.1:1", None, None).unwrap();
                     let records = [Bytes::from_static(b"{}"), Bytes::from_static(b"{}")];
                     sink.send_batch("t", &records).await
                 })
@@ -490,9 +478,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_grpc_sink_send_fails_no_server() {
-        let sink = GrpcSink::new("http://localhost:19998", None, None)
-            .await
-            .unwrap();
+        let sink = GrpcSink::new("http://localhost:19998", None, None).unwrap();
         let payload = Bytes::from(r#"{"test": "data"}"#);
 
         // Send will fail (no server) -- error is expected

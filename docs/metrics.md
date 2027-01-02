@@ -20,7 +20,7 @@ The receiver serves Prometheus metrics on its metrics listener (`metrics.address
 | `receiver_lossy_decodes_total` | Counter | `transport` | Syslog messages and Fluent Forward records kept with invalid UTF-8 replaced by U+FFFD |
 | `receiver_validation_failures_total` | Counter | `reason` | Records refused by validation: `invalid_json`, `missing_field`, `nesting_too_deep`, `not_an_object` |
 | `receiver_auth_failures_total` | Counter | `reason` | Refused credentials |
-| `receiver_request_timeouts_total`, `receiver_body_size_rejected_total` | Counter | `transport` | 408s and 413s, the second with gRPC messages over their size limit and Fluent Forward messages over a size, entry or memory limit. An OTLP export counts on `transport_message_too_large_total` instead |
+| `receiver_request_timeouts_total`, `receiver_body_size_rejected_total` | Counter | `transport` | 408s and 413s, the second with gRPC messages over their size limit, batches over scalo's protocol past an entry or memory limit, and Fluent Forward messages over a size, entry or memory limit. An OTLP export counts on `transport_message_too_large_total` instead |
 | `transport_message_too_large_total` | Counter | `transport`, `reason` | OTLP exports over a limit: `body_bytes` for the size limit, `records` for 100,000 records, `entries` for the repeated entries in one export, `in_flight_bytes` for `server.max_request_memory` |
 | `backpressure_events_total` | Counter | | Requests and frames told to retry, and each try of a message that waits for room |
 | `receiver_rate_limited_total` | Counter | `transport` | 429s from `server.rate_limit` |
@@ -132,7 +132,7 @@ A block is refused for one of these:
 
 ## Delivery and scaling
 
-`pipeline_delivery_guarantee{listener,guarantee,reason}` is 1 for what each listener gives, its weakest reachable leg ([delivery.md](delivery.md)). The `transport_ack_*` series are scalo's held answers by `transport`: `transport_ack_held` and `transport_ack_held_bytes` (gauges), `transport_ack_released_total{outcome}`, `transport_ack_refused_total{reason}` and `transport_ack_latency_seconds{outcome}`.
+`pipeline_delivery_guarantee{listener,guarantee,reason,source}` is 1 for what each listener gives the records of a source in `destinations.sources`, set by that source's weakest destination ([delivery.md](delivery.md)). The series with no `source` is for every other record. The `transport_ack_*` series are scalo's held answers by `transport`: `transport_ack_held` and `transport_ack_held_bytes` (gauges), `transport_ack_released_total{outcome}`, `transport_ack_refused_total{reason}` and `transport_ack_latency_seconds{outcome}`.
 
 | Metric | Type | Description |
 |--------|------|-------------|
