@@ -1,5 +1,5 @@
 <!--
-hyperi-io/edge-integration-windows v2.7.34, wef/hyperi-wef-medium.xml and wef/hyperi-wef-overlay-dc.xml. Written by tools/wec_queries.py.
+hyperi-io/edge-integration-windows v2.8.7, wef/hyperi-wef-medium.xml and wef/hyperi-wef-no-sysmon-medium.xml and wef/hyperi-wef-ad-ds.xml and wef/hyperi-wef-dns-server.xml. Written by tools/wec_queries.py.
 Copyright (c) HYPERI PTY LIMITED, licensed under the Apache License 2.0.
 
 Built on the sample subscriptions in MicrosoftDocs/windows-itpro-docs:
@@ -25,125 +25,237 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 <QueryList>
   <Query Id="0" Path="System">
     <!-- urgent -->
-    <!-- Anti-malware *old* events, but only detect events (cuts down noise) -->
+    <!-- win-antimalware-detections: Microsoft Antimalware detections (1116 to 1119). -->
     <Select Path="System">*[System[Provider[@Name='Microsoft Antimalware'] and (EventID &gt;= 1116 and EventID &lt;= 1119)]]</Select>
   </Query>
   <Query Id="3" Path="Microsoft-Windows-TaskScheduler/Operational">
     <!-- urgent -->
-    <!-- Task scheduler Task Registered (106),  Task Registration Deleted (141), Task Deleted (142) -->
+    <!-- win-scheduled-tasks: Task scheduler Task Registered (106),  Task Registration Deleted (141), Task Disabled (142). -->
     <Select Path="Microsoft-Windows-TaskScheduler/Operational">*[System[Provider[@Name='Microsoft-Windows-TaskScheduler'] and (EventID=106 or EventID=141 or EventID=142 )]]</Select>
     <Select Path="System">*[System[Provider[@Name='Microsoft-Windows-TaskScheduler'] and (EventID=106 or EventID=141 or EventID=142 )]]</Select>
   </Query>
   <Query Id="5" Path="System">
     <!-- urgent -->
-    <!-- Service start failure (7000), service install (7045), new service (4697) -->
+    <!-- win-services-installed: Service failed to start (7000), service installed (7045 and 4697). -->
     <Select Path="System">*[System[Provider[@Name='Service Control Manager'] and (EventID = 7000 or EventID=7045)]]</Select>
     <Select Path="Security">*[System[(EventID=4697)]]</Select>
   </Query>
   <Query Id="8" Path="Security">
     <!-- urgent -->
-    <!-- System Time Change (4616)  -->
+    <!-- win-system-time-changed: System Time Change (4616). -->
     <Select Path="Security">*[System[(EventID=4616)]]</Select>
   </Query>
   <Query Id="13" Path="System">
     <!-- urgent -->
-    <!-- Event log service events -->
+    <!-- win-event-log-service: Event log service events, a log being cleared among them (104). -->
     <Select Path="System">*[System[Provider[@Name='Microsoft-Windows-Eventlog']]]</Select>
-  </Query>
-  <Query Id="16" Path="Security">
-    <!-- urgent -->
-    <!-- Security Log cleared events (1102), EventLog Service shutdown (1100)-->
-    <Select Path="Security">*[System[(EventID=1102 or EventID = 1100)]]</Select>
-  </Query>
-  <Query Id="17" Path="System">
-    <!-- urgent -->
-    <!-- Other Log cleared events (104)-->
-    <Select Path="System">*[System[(EventID=104)]]</Select>
   </Query>
   <Query Id="23" Path="Security">
     <!-- urgent -->
-    <!-- Event log service events specific to Security channel -->
+    <!-- win-security-event-log-service: Event log service events specific to Security channel: the log cleared (1102), the service stopped (1100). -->
     <Select Path="Security">*[System[Provider[@Name='Microsoft-Windows-Eventlog']]]</Select>
   </Query>
   <Query Id="25" Path="Security">
     <!-- urgent -->
-    <!-- New user added to local security group-->
+    <!-- win-local-group-member-added: New user added to local security group. -->
     <Select Path="Security">*[System[(EventID=4732)]]</Select>
   </Query>
   <Query Id="26" Path="Security">
     <!-- urgent -->
-    <!-- New user added to global security group-->
+    <!-- win-global-group-member-added: New user added to global security group. -->
     <Select Path="Security">*[System[(EventID=4728)]]</Select>
   </Query>
   <Query Id="27" Path="Security">
     <!-- urgent -->
-    <!-- New user added to universal security group-->
+    <!-- win-universal-group-member-added: New user added to universal security group. -->
     <Select Path="Security">*[System[(EventID=4756)]]</Select>
   </Query>
   <Query Id="28" Path="Security">
     <!-- urgent -->
-    <!-- User removed from local Administrators group-->
-    <Select Path="Security">*[System[(EventID=4733)]] and (*[EventData[Data[@Name="TargetUserName"]="Administrators"]])</Select>
+    <!-- win-administrators-member-removed: User removed from local Administrators group, by its SID as Windows translates the group's name. -->
+    <Select Path="Security">*[System[(EventID=4733)]] and (*[EventData[Data[@Name="TargetSid"]="S-1-5-32-544"]])</Select>
   </Query>
   <Query Id="31" Path="Security">
     <!-- urgent -->
-    <!-- New User Account Created(4720), User Account Enabled (4722), User Account Disabled (4725), User Account Deleted (4726) -->
+    <!-- win-accounts-changed: New User Account Created(4720), User Account Enabled (4722), User Account Disabled (4725), User Account Deleted (4726). -->
     <Select Path="Security">*[System[(EventID=4720 or EventID=4722 or EventID=4725 or EventID=4726)]]</Select>
   </Query>
   <Query Id="37" Path="Microsoft-Windows-Windows Defender/Operational">
     <!-- urgent -->
-    <!-- Modern Windows Defender event provider Detection events (1006-1009) and (1116-1119) -->
+    <!-- win-defender-detections: Windows Defender detections (1006 to 1009 and 1116 to 1119). -->
     <Select Path="Microsoft-Windows-Windows Defender/Operational">*[System[( (EventID &gt;= 1006 and EventID &lt;= 1009) )]]</Select>
     <Select Path="Microsoft-Windows-Windows Defender/Operational">*[System[( (EventID &gt;= 1116 and EventID &lt;= 1119) )]]</Select>
   </Query>
   <Query Id="42" Path="Security">
     <!-- urgent -->
-    <!-- CA stop/Start events CA Service Stopped (4880), CA Service Started (4881), CA DB row(s) deleted (4896), CA Template loaded (4898) -->
+    <!-- win-certificate-service: CA stop/Start events CA Service Started (4880), CA Service Stopped (4881), CA DB row(s) deleted (4896), CA Template loaded (4898). -->
     <Select Path="Security">*[System[(EventID=4880 or EventID = 4881 or EventID = 4896 or EventID = 4898)]]</Select>
   </Query>
   <Query Id="49" Path="Security">
     <!-- urgent -->
-    <!-- Registry modified events for Operations: New Registry Value created (%%1904), Existing Registry Value modified (%%1905), Registry Value Deleted (%%1906) -->
+    <!-- win-registry-changed: Registry modified events for Operations: New Registry Value created (%%1904), Existing Registry Value modified (%%1905), Registry Value Deleted (%%1906). -->
     <Select Path="Security">*[System[(EventID=4657)]] and ((*[EventData[Data[@Name="OperationType"] = "%%1904"]]) or (*[EventData[Data[@Name="OperationType"] = "%%1905"]]) or (*[EventData[Data[@Name="OperationType"] = "%%1906"]]))</Select>
   </Query>
   <Query Id="51" Path="Microsoft-Windows-DriverFrameworks-UserMode/Operational">
     <!-- urgent -->
-    <!-- Detect User-Mode drivers loaded - for potential BadUSB detection. -->
+    <!-- win-user-mode-drivers: User-mode drivers loaded (2004), which can show a BadUSB device. -->
     <Select Path="Microsoft-Windows-DriverFrameworks-UserMode/Operational">*[System[(EventID=2004)]]</Select>
   </Query>
   <Query Id="55" Path="Security">
     <!-- urgent -->
-    <!-- Domain controllers: control access on a directory object (4662), which covers DCSync replication requests. Needs a SACL on the domain root -->
+    <!-- win-dc-directory-access: Domain controllers: control access on a directory object (4662), which covers DCSync replication requests. Needs a SACL on the domain root. -->
     <Select Path="Security">*[System[(EventID=4662)]] and *[EventData[Data[@Name="AccessMask"]="0x100"]]</Select>
   </Query>
   <Query Id="57" Path="Security">
     <!-- urgent -->
-    <!-- Domain controllers: Directory Services Restore Mode administrator password set (4794) -->
+    <!-- win-dc-restore-mode-password: Domain controllers: Directory Services Restore Mode administrator password set (4794). -->
     <Select Path="Security">*[System[(EventID=4794)]]</Select>
   </Query>
   <Query Id="58" Path="Application">
     <!-- urgent -->
-    <!-- WEF flow test: the marker event Test-HyperiWefFlow.ps1 writes on a pilot host -->
+    <!-- win-wef-flow-test: WEF flow test: the marker event Test-HyperiWefFlow.ps1 writes on a pilot host. -->
     <Select Path="Application">*[System[Provider[@Name='HyperI-WEF-Test']]]</Select>
   </Query>
   <Query Id="59" Path="Security">
     <!-- urgent -->
-    <!-- Audit policy changed (4719) -->
+    <!-- win-audit-policy-changed: Audit policy changed (4719). -->
     <Select Path="Security">*[System[(EventID=4719)]]</Select>
   </Query>
   <Query Id="63" Path="Microsoft-Windows-Windows Firewall With Advanced Security/Firewall">
     <!-- urgent -->
-    <!-- Firewall rule added, changed or deleted: 2004-2006 and 2033, and 2097, 2099 and 2052 on Windows 11 and Server 2022 onwards -->
+    <!-- win-firewall-rules: Firewall rule added, changed or deleted: 2004-2006 and 2033, and 2097, 2099 and 2052 on Windows 11 and Server 2022 onwards. -->
     <Select Path="Microsoft-Windows-Windows Firewall With Advanced Security/Firewall">*[System[(EventID=2004 or EventID=2005 or EventID=2006 or EventID=2033 or EventID=2052 or EventID=2097 or EventID=2099)]]</Select>
+    <!-- noise win-firewall-app-blocks -->
+    <Suppress Path="Microsoft-Windows-Windows Firewall With Advanced Security/Firewall">*[System[Provider[@Name="Microsoft-Windows-Windows Firewall With Advanced Security"] and (EventID=2004 or EventID=2097)]] and *[EventData[Data[@Name="ModifyingUser"]="S-1-5-80-3088073201-1464728630-1879813800-1107566885-823218052"]] and *[EventData[Data[@Name="Action"]="2"]] and *[EventData[Data[@Name="Protocol"]="256"]]</Suppress>
   </Query>
   <Query Id="65" Path="Microsoft-Windows-DNSServer/Audit">
     <!-- urgent -->
-    <!-- DNS Server Audit: zones and records created, changed and deleted through the DNS server -->
+    <!-- win-dc-dns-server: DNS Server Audit: zones and records created, changed and deleted through the DNS server. -->
     <Select Path="Microsoft-Windows-DNSServer/Audit">*</Select>
   </Query>
   <Query Id="66" Path="Security">
     <!-- urgent -->
-    <!-- Certificate Services changes: pending request denied (4868), certificate revoked (4870), CA permissions (4882), audit filter (4885), certificate manager settings (4890), CA property (4892), role separation (4897). Query 42 has database rows deleted (4896) -->
-    <Select Path="Security">*[System[(EventID=4868 or EventID=4870 or EventID=4882 or EventID=4885 or EventID=4890 or EventID=4892 or EventID=4897)]]</Select>
+    <!-- win-certificate-service-changed: Certificate Services changes: pending request denied (4868), certificate revoked (4870), CA permissions (4882), audit filter (4885), certificate manager settings (4890), CA property (4892), role separation (4897), certificate template (4899) or its permissions (4900). Query 42 has database rows deleted (4896). -->
+    <Select Path="Security">*[System[(EventID=4868 or EventID=4870 or EventID=4882 or EventID=4885 or EventID=4890 or EventID=4892 or EventID=4897 or EventID=4899 or EventID=4900)]]</Select>
+  </Query>
+  <Query Id="75" Path="Security">
+    <!-- urgent -->
+    <!-- win-account-credentials-changed: Accounts: password reset (4724), SID history added (4765) or rejected (4766), permissions of an administrator account set (4780), account renamed (4781). -->
+    <Select Path="Security">*[System[(EventID=4724 or EventID=4765 or EventID=4766 or EventID=4780 or EventID=4781)]]</Select>
+  </Query>
+  <Query Id="76" Path="Security">
+    <!-- urgent -->
+    <!-- win-domain-trusts-changed: Domain: trust created (4706), removed (4707) or changed (4716), Kerberos policy changed (4713), domain policy changed (4739), forest trust entry added, removed or changed (4865-4867). -->
+    <Select Path="Security">*[System[(EventID=4706 or EventID=4707 or EventID=4713 or EventID=4716 or EventID=4739 or EventID=4865 or EventID=4866 or EventID=4867)]]</Select>
+  </Query>
+  <Query Id="77" Path="Security">
+    <!-- urgent -->
+    <!-- win-group-member-removed: Member removed from a global (4729) or universal (4757) security group. -->
+    <Select Path="Security">*[System[(EventID=4729 or EventID=4757)]]</Select>
+  </Query>
+  <Query Id="78" Path="Security">
+    <!-- urgent -->
+    <!-- win-tasks-created-deleted: Scheduled task created (4698) or deleted (4699), with its full definition. -->
+    <Select Path="Security">*[System[(EventID=4698 or EventID=4699)]]</Select>
+  </Query>
+  <Query Id="79" Path="Security">
+    <!-- urgent -->
+    <!-- win-user-rights-changed: User right assigned (4704) or removed (4705), logon right granted (4717) or removed (4718). -->
+    <Select Path="Security">*[System[(EventID=4704 or EventID=4705 or EventID=4717 or EventID=4718)]]</Select>
+  </Query>
+  <Query Id="80" Path="Security">
+    <!-- urgent -->
+    <!-- win-audit-settings-changed: Monitored event pattern (4618), replay attack (4649), audit permissions changed (4715), CrashOnAuditFail changed (4906), audit policy of one user changed (4912), logon by a special group (4964). -->
+    <Select Path="Security">*[System[(EventID=4618 or EventID=4649 or EventID=4715 or EventID=4906 or EventID=4912 or EventID=4964)]]</Select>
+  </Query>
+  <Query Id="81" Path="Security">
+    <!-- urgent -->
+    <!-- win-ocsp-responder-changed: OCSP responder: configuration changed (5122, 5123), security setting changed (5124). -->
+    <Select Path="Security">*[System[(EventID=5122 or EventID=5123 or EventID=5124)]]</Select>
+  </Query>
+  <Query Id="82" Path="Security">
+    <!-- urgent -->
+    <!-- win-credential-manager-backup: Credential Manager backed up (5376) or restored (5377). -->
+    <Select Path="Security">*[System[(EventID=5376 or EventID=5377)]]</Select>
+  </Query>
+  <Query Id="83" Path="Microsoft-Windows-Windows Defender/Operational">
+    <!-- urgent -->
+    <!-- win-defender-turned-off: Defender: real-time protection off (5001), spyware scan off (5010), virus scan off (5012), change stopped by tamper protection (5013). -->
+    <Select Path="Microsoft-Windows-Windows Defender/Operational">*[System[(EventID=5001 or EventID=5010 or EventID=5012 or EventID=5013)]]</Select>
+  </Query>
+  <Query Id="84" Path="Microsoft-Windows-Windows Firewall With Advanced Security/Firewall">
+    <!-- urgent -->
+    <!-- win-firewall-settings-changed: Firewall setting changed, such as a profile turned off: 2002 and 2003, and 2082 and 2083 on newer Windows. -->
+    <Select Path="Microsoft-Windows-Windows Firewall With Advanced Security/Firewall">*[System[(EventID=2002 or EventID=2003 or EventID=2082 or EventID=2083)]]</Select>
+    <!-- noise win-firewall-app-blocks -->
+    <Suppress Path="Microsoft-Windows-Windows Firewall With Advanced Security/Firewall">*[System[Provider[@Name="Microsoft-Windows-Windows Firewall With Advanced Security"] and (EventID=2004 or EventID=2097)]] and *[EventData[Data[@Name="ModifyingUser"]="S-1-5-80-3088073201-1464728630-1879813800-1107566885-823218052"]] and *[EventData[Data[@Name="Action"]="2"]] and *[EventData[Data[@Name="Protocol"]="256"]]</Suppress>
+  </Query>
+  <Query Id="92" Path="Security">
+    <!-- urgent -->
+    <!-- win-dc-computer-accounts: Domain controllers: computer account created (4741), changed (4742) or deleted (4743). -->
+    <Select Path="Security">*[System[(EventID=4741 or EventID=4742 or EventID=4743)]]</Select>
+  </Query>
+  <Query Id="93" Path="DNS Server">
+    <!-- urgent -->
+    <!-- win-dc-dns-plugins: DNS server plug-in loaded (770) or not (150, 771). -->
+    <Select Path="DNS Server">*[System[(EventID=150 or EventID=770 or EventID=771)]]</Select>
+  </Query>
+  <Query Id="94" Path="System">
+    <!-- urgent -->
+    <!-- win-dc-certificate-mapping: Domain controllers: certificate with no strong mapping to the account that signs in (39, 40), or for another account (41). -->
+    <Select Path="System">*[System[Provider[@Name='Microsoft-Windows-Kerberos-Key-Distribution-Center'] and (EventID=39 or EventID=40 or EventID=41)]]</Select>
+  </Query>
+  <Query Id="95" Path="System">
+    <!-- urgent -->
+    <!-- win-dc-netlogon-denied: Domain controllers: vulnerable Netlogon connection denied from a computer (5827) or a trust (5828). -->
+    <Select Path="System">*[System[Provider[@Name='NETLOGON'] and (EventID=5827 or EventID=5828)]]</Select>
+  </Query>
+  <Query Id="96" Path="Application">
+    <!-- urgent -->
+    <!-- win-dc-database-copied: Domain controllers: database location changed (216), created (325) or detached (327), as a copy of the directory made with ntdsutil does. -->
+    <Select Path="Application">*[System[Provider[@Name='ESENT'] and (EventID=216 or EventID=325 or EventID=327)]]</Select>
+  </Query>
+  <Query Id="98" Path="System">
+    <!-- urgent -->
+    <!-- win-filter-driver-unloaded: File system driver unloaded (1), such as Sysmon's or an antivirus's, which stops it recording with its service still running. -->
+    <Select Path="System">*[System[Provider[@Name='Microsoft-Windows-FilterManager'] and (EventID=1)]]</Select>
+  </Query>
+  <Query Id="99" Path="Microsoft-Windows-WMI-Activity/Operational">
+    <!-- urgent -->
+    <!-- win-wmi-consumer: WMI event consumer registered to run something by itself (5861). -->
+    <Select Path="Microsoft-Windows-WMI-Activity/Operational">*[System[(EventID=5861)]]</Select>
+  </Query>
+  <Query Id="100" Path="Microsoft-Windows-PowerShell/Operational">
+    <!-- urgent -->
+    <!-- win-powershell-warning: First part of a script block PowerShell itself finds suspicious (4104 at the warning level), written with script block logging off too. -->
+    <Select Path="Microsoft-Windows-PowerShell/Operational">*[System[(EventID=4104) and (Level=3)]] and *[EventData[Data[@Name="MessageNumber"]="1"]]</Select>
+  </Query>
+  <Query Id="101" Path="Security">
+    <!-- urgent -->
+    <!-- win-account-locked-out: Account locked out (4740). -->
+    <Select Path="Security">*[System[(EventID=4740)]]</Select>
+  </Query>
+  <Query Id="102" Path="Security">
+    <!-- urgent -->
+    <!-- win-task-updated: Scheduled task updated (4702). -->
+    <Select Path="Security">*[System[(EventID=4702)]]</Select>
+  </Query>
+  <Query Id="104" Path="Microsoft-Windows-Windows Defender/Operational">
+    <!-- urgent -->
+    <!-- win-defender-blocked: Defender blocked by an attack surface rule (1121), a protected folder (1123) or network protection (1126). -->
+    <Select Path="Microsoft-Windows-Windows Defender/Operational">*[System[(EventID=1121 or EventID=1123 or EventID=1126)]]</Select>
+  </Query>
+  <Query Id="106" Path="Microsoft-Windows-CodeIntegrity/Operational">
+    <!-- urgent -->
+    <!-- win-app-control-blocked: App Control or the driver blocklist blocked a file (3033, 3077), a kernel file has no valid signature (3004). -->
+    <Select Path="Microsoft-Windows-CodeIntegrity/Operational">*[System[(EventID=3004 or EventID=3033 or EventID=3077)]]</Select>
+  </Query>
+  <Query Id="109" Path="Microsoft-Windows-AppLocker/EXE and DLL">
+    <!-- urgent -->
+    <!-- win-applocker-blocked: AppLocker or App Control blocked a program (8004), a script or installer (8007, 8029, 8036, 8040) or a packaged app (8022, 8025, 8027). -->
+    <Select Path="Microsoft-Windows-AppLocker/EXE and DLL">*[System[(EventID=8004)]]</Select>
+    <Select Path="Microsoft-Windows-AppLocker/MSI and Script">*[System[(EventID=8007 or EventID=8029 or EventID=8036 or EventID=8040)]]</Select>
+    <Select Path="Microsoft-Windows-AppLocker/Packaged app-Execution">*[System[(EventID=8022 or EventID=8027)]]</Select>
+    <Select Path="Microsoft-Windows-AppLocker/Packaged app-Deployment">*[System[(EventID=8025)]]</Select>
   </Query>
 </QueryList>
